@@ -9,6 +9,7 @@
 
 use super::{Compiler, CompilerError, Result};
 use crate::interpreter::Interpreter;
+use crate::lexer::Source;
 use crate::rvm::program::{Program, RuleType, SpanInfo};
 use crate::rvm::Instruction;
 use crate::Rc;
@@ -159,7 +160,7 @@ impl<'a> Compiler<'a> {
             .collect();
 
         for (rule_path, rule_index) in rule_paths_to_evaluate {
-            if let Some(default_literal_index) = self.evaluate_default_rule(&rule_path) {
+            if let Some(default_literal_index) = self.evaluate_default_rule(&rule_path)? {
                 if let Some(rule_info) = rule_infos_map.get_mut(&rule_index) {
                     rule_info.set_default_literal_index(default_literal_index);
                 }
@@ -168,10 +169,31 @@ impl<'a> Compiler<'a> {
 
         self.program.rule_infos = rule_infos_map.into_values().collect();
 
-        for module in self.policy.get_modules().iter() {
-            let source = &module.package.refr.span().source;
-            let source_path = source.get_path().to_string();
-            let source_content = source.get_contents().to_string();
+        // Spans refer to sources by the index assigned on first use, so the
+        // sources that spans refer to come first, in that order.
+        let mut referenced: Vec<(usize, &Source)> = self
+            .source_to_index
+            .iter()
+            .map(|(source, &index)| (index, source))
+            .collect();
+        referenced.sort_unstable_by_key(|&(index, _)| index);
+        let modules = self.policy.get_modules();
+        let unreferenced = modules
+            .iter()
+            .map(|module| &module.package.refr.span().source)
+            .filter(|source| !self.source_to_index.contains_key(*source));
+        let sources: Vec<(String, String)> = referenced
+            .into_iter()
+            .map(|(_, source)| source)
+            .chain(unreferenced)
+            .map(|source| {
+                (
+                    source.get_path().to_string(),
+                    source.get_contents().to_string(),
+                )
+            })
+            .collect();
+        for (source_path, source_content) in sources {
             self.program.add_source(source_path, source_content);
         }
 
@@ -191,9 +213,9 @@ impl<'a> Compiler<'a> {
         Ok(self.program)
     }
 
-    fn evaluate_default_rule(&mut self, rule_path: &str) -> Option<u16> {
+    fn evaluate_default_rule(&mut self, rule_path: &str) -> Result<Option<u16>> {
         if !self.policy.inner.default_rules.contains_key(rule_path) {
-            return None;
+            return Ok(None);
         }
 
         let mut interpreter = Interpreter::new_from_compiled_policy(self.policy.inner.clone());
@@ -202,13 +224,16 @@ impl<'a> Compiler<'a> {
             Ok(computed_value) => {
                 if computed_value != Value::Undefined {
                     let literal_index = self.add_literal(computed_value);
-                    return Some(literal_index);
+                    return Ok(Some(literal_index));
                 }
             }
-            Err(_e) => {}
+            Err(error) if crate::interpreter::is_evaluation_limit_error(&error) => {
+                return Err(CompilerError::from(error).into());
+            }
+            Err(_) => {}
         }
 
-        None
+        Ok(None)
     }
 
     fn extract_destructuring_blocks(&self, rule_index: u16) -> Vec<Option<u32>> {

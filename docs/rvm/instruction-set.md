@@ -61,6 +61,12 @@ must have been allocated by the current frame.
 `handle_condition` routes through `loops.rs` to propagate failures to loop and
 comprehension contexts. Outside loops it aborts the current rule.
 
+Rego rule yields guard against undefined values (and object keys) before
+updating the accumulator. A missing candidate contributes no answer and cannot
+overwrite an earlier result; `false` and `null` remain valid output values.
+These guards do not change the generic `Move`, `ObjectSet`, or `Index`
+instructions.
+
 ---
 
 ## Collection and indexing instructions
@@ -78,7 +84,7 @@ comprehension contexts. Outside loops it aborts the current rule.
 | `Index`                    | `dest, container, key`        | Indexes container with runtime key.                         |
 | `IndexLiteral`             | `dest, container, literal_idx`| Indexes container using literal stored in program.          |
 | `ChainedIndex`             | `params_index=pN`             | Resolves multi-hop path from root register.                 |
-| `Contains`                 | `dest, collection, value`     | Checks membership; returns `Value::Bool`.                   |
+| `Contains`                 | `dest, collection, value`     | Checks membership; returns undefined if either operand is undefined, otherwise `Value::Bool`. |
 | `Count`                    | `dest, collection`            | Returns length or `Value::Undefined` for unsupported types. |
 | `VirtualDataDocumentLookup`| `params_index=pN`             | Evaluates `data` path, invoking rules lazily.               |
 
@@ -128,7 +134,7 @@ both execution modes. In suspendable mode, loops own their own `ExecutionFrame`.
 | Mnemonic             | Operands / Params       | Behaviour                                          |
 | :------------------- | :---------------------- | :------------------------------------------------- |
 | `ComprehensionBegin` | `params_index=pN`       | Allocates collection builder and iteration context. |
-| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits value (and optional key) into builder.        |
+| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits defined values/keys into builder; skips undefined candidates. |
 | `ComprehensionEnd`   | —                       | Finalises collection and stores result.             |
 
 `ComprehensionBeginParams` captures:
@@ -138,6 +144,12 @@ both execution modes. In suspendable mode, loops own their own `ExecutionFrame`.
 - `result_reg`: register that will hold the final collection
 - `key_reg` / `value_reg`: iteration registers
 - `body_start` / `comprehension_end`: branch targets
+
+Skipping an undefined comprehension yield still advances any automatic
+iteration. It does not fail an enclosing loop: for example,
+`p := [x.missing | true] if some x in [{}]` produces `[]`, not undefined.
+This yield-local handling applies in both execution modes and retains `false`
+and `null`.
 
 Comprehensions manage their own stack (`ComprehensionContext`) to maintain
 ordering guarantees (arrays), uniqueness (sets) or key/value pairing (objects).
@@ -161,6 +173,9 @@ Parameter tables:
 - `BuiltinCallParams` / `FunctionCallParams` store destination register, index
   into builtin table / rule index, argument count and up to eight argument
   register numbers.
+- `FunctionCall` returns undefined without invoking the function if any input
+  argument is undefined. Defined values such as `false` and `null` remain valid
+  arguments.
 - The VM dynamically resizes registers when a callee requires a larger window
   using program metadata (`max_rule_window_size`).
 
@@ -193,18 +208,39 @@ let program = Compiler::compile_from_policy_with_host_await(
 )?;
 ```
 
-Each registered name is a `(name, arg_count)` pair. When the compiler
-encounters a call to a registered name, it emits a `HostAwait` instruction
-with:
-- `arg` = the first argument register
-- `id` = a register loaded with a string literal containing the function name
+Each registered name is a `(name, arg_count)` pair. The count is the exact
+number of input arguments; the optional Rego output parameter is excluded.
+When the compiler encounters a registered call, it evaluates inputs once in
+order, packs their native values into an array, and skips the call and its
+output-binding epilogue if any input is undefined:
+
+| Registered policy call | `HostAwait` argument |
+| :--------------------- | :------------------ |
+| `lookup()` | `[]` |
+| `lookup(x)` | `[x]` |
+| `lookup(x, y)` | `[x, y]` |
+| `lookup(x, {"nested": [y]})` | `[x, {"nested": [y]}]` |
+
+The optional Rego output parameter does not appear in these arrays. Host
+responses remain unwrapped: the value supplied by the host is the value
+returned or bound by the policy.
 
 Both the explicit `__builtin_host_await(arg, id)` call and a registered
-builtin call produce the **same `HostAwait` bytecode instruction**. The only
-difference is how the `id` register is populated: explicit calls take it from
-the second user-supplied argument, while registered calls auto-generate a
-`Load` instruction for the function name string. The VM cannot distinguish
-between the two at runtime.
+builtin call converge on the same `HostAwait` bytecode instruction, but their
+payload construction differs. Explicit calls pass the supplied `arg` value
+and `id` register through unchanged. Registered calls create the ordered input
+array, guard against undefined inputs, and load the registered name as the
+identifier. Previously compiled programs retain their original raw
+registered-call payloads after deserialization. Since an old raw payload may
+itself be an array, payload shape cannot identify the program generation.
+Applications must deploy a matching program/handler/native/managed bundle or
+provide their own explicit legacy routing; no runtime format inference or
+compatibility handshake is provided.
+
+The public low-level Rust method `Compiler::alloc_register` now returns
+`Result<Register, SpannedCompilerError>` so callers must handle register-window
+overflow. This is a source-level API break; the
+`Compiler::register_host_await_builtin` signature is unchanged.
 
 **Resolution order** in `determine_call_target()`:
 1. `__builtin_host_await` (magic 2-argument form)
@@ -241,10 +277,10 @@ if a rule exists at that path it is called, otherwise compilation fails with
 all, so `data.pkg.count(x)` is always an `Unknown function` error, registered
 or not.)
 
-**Argument handling**: The `HostAwait` instruction carries a single `arg`
-register. Registered builtins must use `arg_count: 1`; the compiler rejects
-`arg_count > 1` at registration time. To pass multiple values, use object
-packing: `lookup({"user": x, "resource": y})`.
+**Undefined handling**: Registered inputs are evaluated under normal Rego
+semantics. If any input is undefined, the registered host call is skipped and
+no response is consumed. Explicit `__builtin_host_await` calls retain their
+existing raw-payload behavior.
 
 ---
 
@@ -304,4 +340,3 @@ artifacts. Some contain `Vec` fields; the compiler is responsible for ensuring
 indices remain valid and stable across serialization boundaries.
 
 ---
-

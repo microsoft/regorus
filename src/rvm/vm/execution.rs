@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 use crate::rvm::instructions::Instruction;
 use crate::rvm::program::Program;
+use crate::utils::diagnostic::bounded;
 use crate::value::Value;
 use alloc::string::String;
 use core::convert::TryFrom as _;
@@ -16,127 +17,134 @@ use super::machine::RegoVM;
 
 impl RegoVM {
     pub fn execute(&mut self) -> Result<Value> {
-        self.ensure_memory_budget_execution_mode()?;
-        match self.execution_mode {
-            ExecutionMode::RunToCompletion => self.execute_run_to_completion(),
-            ExecutionMode::Suspendable => self.execute_suspendable(),
-        }
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            self.execution_mode = self.next_execution_mode;
+            match self.execution_mode {
+                ExecutionMode::RunToCompletion => self.execute_run_to_completion(),
+                ExecutionMode::Suspendable => self.execute_suspendable(),
+            }
+        })
     }
 
     pub fn execute_entry_point_by_index(&mut self, index: usize) -> Result<Value> {
-        self.ensure_memory_budget_execution_mode()?;
-        let (entry_point_name, entry_point_pc) = {
-            let (name, &pc) = self.program.entry_points.get_index(index).ok_or(
-                VmError::InvalidEntryPointIndex {
-                    index,
-                    max_index: self.program.entry_points.len().saturating_sub(1),
-                    pc: self.pc,
-                },
-            )?;
-            (name.clone(), pc)
-        };
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            let (entry_point_name, entry_point_pc) = {
+                let (name, &pc) = self.program.entry_points.get_index(index).ok_or(
+                    VmError::InvalidEntryPointIndex {
+                        index,
+                        max_index: self.program.entry_points.len().saturating_sub(1),
+                        pc: self.pc,
+                    },
+                )?;
+                (name.clone(), pc)
+            };
 
-        if entry_point_pc >= self.program.instructions.len() {
-            return Err(VmError::EntryPointPcOutOfBounds {
-                pc: entry_point_pc,
-                instruction_count: self.program.instructions.len(),
-                entry_point: entry_point_name,
-            });
-        }
+            if entry_point_pc >= self.program.instructions.len() {
+                return Err(VmError::EntryPointPcOutOfBounds {
+                    pc: entry_point_pc,
+                    instruction_count: self.program.instructions.len(),
+                    entry_point: entry_point_name,
+                });
+            }
 
-        match self.execution_mode {
-            ExecutionMode::RunToCompletion => {
-                let result = (|| {
-                    self.reset_run_to_completion_state()?;
-                    self.reset_execution_timer_state();
-                    self.validate_vm_state()?;
-                    let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
-                        VmError::EntryPointPcOutOfBounds {
-                            pc: entry_point_pc,
-                            instruction_count: self.program.instructions.len(),
-                            entry_point: entry_point_name.clone(),
+            self.execution_mode = self.next_execution_mode;
+            match self.execution_mode {
+                ExecutionMode::RunToCompletion => {
+                    let result = (|| {
+                        self.reset_run_to_completion_state()?;
+                        self.reset_execution_timer_state();
+                        #[cfg(feature = "explanations")]
+                        if self.explain_enabled() {
+                            self.explain_reset();
                         }
-                    })?;
+                        self.validate_vm_state()?;
+                        let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
+                            VmError::EntryPointPcOutOfBounds {
+                                pc: entry_point_pc,
+                                instruction_count: self.program.instructions.len(),
+                                entry_point: entry_point_name.clone(),
+                            }
+                        })?;
 
-                    let result = self
-                        .jump_to(entry_point_pc_u32)
-                        .map_err(|err| self.apply_memory_budget_precedence(err))?;
-                    self.check_memory_budget()?;
-                    Ok(result)
-                })();
-                match result {
-                    Ok(value) => {
-                        self.finish_implicit_memory_budget_execution();
-                        Ok(value)
+                        self.check_initial_memory_limit()?;
+                        let result = self
+                            .jump_to(entry_point_pc_u32)
+                            .map_err(|err| self.apply_memory_budget_precedence(err))?;
+                        self.check_memory_budget()?;
+                        Ok(result)
+                    })();
+                    match result {
+                        Ok(value) => {
+                            self.finish_implicit_memory_budget_execution();
+                            Ok(value)
+                        }
+                        Err(err) => Err(self.fail_run_to_completion(err)),
                     }
-                    Err(err) => Err(self.fail_run_to_completion(err)),
                 }
+                ExecutionMode::Suspendable => self.execute_suspendable_entry(entry_point_pc),
             }
-            ExecutionMode::Suspendable => {
-                self.reset_execution_state();
-                self.reset_execution_timer_state();
-
-                self.validate_vm_state()?;
-                self.execute_suspendable_entry(entry_point_pc)
-            }
-        }
+        })
     }
 
     pub fn execute_entry_point_by_name(&mut self, name: &str) -> Result<Value> {
-        self.ensure_memory_budget_execution_mode()?;
-        let entry_point_pc =
-            self.program
-                .get_entry_point(name)
-                .ok_or_else(|| VmError::EntryPointNotFound {
-                    name: String::from(name),
-                    available: self.program.entry_points.keys().cloned().collect(),
-                    pc: self.pc,
-                })?;
-
-        if entry_point_pc >= self.program.instructions.len() {
-            return Err(VmError::EntryPointPcOutOfBounds {
-                pc: entry_point_pc,
-                instruction_count: self.program.instructions.len(),
-                entry_point: String::from(name),
-            });
-        }
-
-        match self.execution_mode {
-            ExecutionMode::RunToCompletion => {
-                let result = (|| {
-                    self.reset_run_to_completion_state()?;
-                    self.reset_execution_timer_state();
-                    self.validate_vm_state()?;
-                    let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
-                        VmError::EntryPointPcOutOfBounds {
-                            pc: entry_point_pc,
-                            instruction_count: self.program.instructions.len(),
-                            entry_point: String::from(name),
-                        }
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            let entry_point_pc =
+                self.program
+                    .get_entry_point(name)
+                    .ok_or_else(|| VmError::EntryPointNotFound {
+                        name: String::from(name),
+                        available: self.program.entry_points.keys().cloned().collect(),
+                        pc: self.pc,
                     })?;
 
-                    let result = self
-                        .jump_to(entry_point_pc_u32)
-                        .map_err(|err| self.apply_memory_budget_precedence(err))?;
-                    self.check_memory_budget()?;
-                    Ok(result)
-                })();
-                match result {
-                    Ok(value) => {
-                        self.finish_implicit_memory_budget_execution();
-                        Ok(value)
-                    }
-                    Err(err) => Err(self.fail_run_to_completion(err)),
-                }
+            if entry_point_pc >= self.program.instructions.len() {
+                return Err(VmError::EntryPointPcOutOfBounds {
+                    pc: entry_point_pc,
+                    instruction_count: self.program.instructions.len(),
+                    entry_point: String::from(name),
+                });
             }
-            ExecutionMode::Suspendable => {
-                self.reset_execution_state();
-                self.reset_execution_timer_state();
 
-                self.validate_vm_state()?;
-                self.execute_suspendable_entry(entry_point_pc)
+            self.execution_mode = self.next_execution_mode;
+            match self.execution_mode {
+                ExecutionMode::RunToCompletion => {
+                    let result = (|| {
+                        self.reset_run_to_completion_state()?;
+                        self.reset_execution_timer_state();
+                        #[cfg(feature = "explanations")]
+                        if self.explain_enabled() {
+                            self.explain_reset();
+                        }
+                        self.validate_vm_state()?;
+                        let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
+                            VmError::EntryPointPcOutOfBounds {
+                                pc: entry_point_pc,
+                                instruction_count: self.program.instructions.len(),
+                                entry_point: String::from(name),
+                            }
+                        })?;
+
+                        self.check_initial_memory_limit()?;
+                        let result = self
+                            .jump_to(entry_point_pc_u32)
+                            .map_err(|err| self.apply_memory_budget_precedence(err))?;
+                        self.check_memory_budget()?;
+                        Ok(result)
+                    })();
+                    match result {
+                        Ok(value) => {
+                            self.finish_implicit_memory_budget_execution();
+                            Ok(value)
+                        }
+                        Err(err) => Err(self.fail_run_to_completion(err)),
+                    }
+                }
+                ExecutionMode::Suspendable => self.execute_suspendable_entry(entry_point_pc),
             }
-        }
+        })
     }
 
     pub(super) fn jump_to(&mut self, target: u32) -> Result<Value> {
@@ -193,7 +201,13 @@ impl RegoVM {
         let result = (|| {
             self.reset_run_to_completion_state()?;
             self.reset_execution_timer_state();
+            #[cfg(feature = "explanations")]
+            if self.explain_enabled() {
+                self.explain_reset();
+            }
             self.execution_state = ExecutionState::Running;
+            self.validate_program_tree()?;
+            self.check_initial_memory_limit()?;
             self.jump_to(0_u32)
                 .map_err(|err| self.apply_memory_budget_precedence(err))
                 .and_then(|value| {
@@ -214,52 +228,149 @@ impl RegoVM {
     }
 
     fn execute_suspendable(&mut self) -> Result<Value> {
-        self.reset_execution_state();
-        self.reset_execution_timer_state();
-        self.execution_state = ExecutionState::Running;
-        match self.run_stackless_from(0) {
-            Ok(result) => Ok(result),
-            Err(err) => {
-                self.execution_state = ExecutionState::Error { error: err.clone() };
-                Err(err)
-            }
-        }
+        self.execute_new_suspendable_execution(0, false)
     }
 
     fn execute_suspendable_entry(&mut self, entry_point_pc: usize) -> Result<Value> {
-        // Precondition: callers (execute_entry_point_by_{index,name}) reset the
-        // VM before invoking this method, so the VM must be in a clean state.
-        #[cfg(debug_assertions)]
-        self.debug_assert_state_is_clean();
-        self.execution_state = ExecutionState::Running;
-        self.reset_execution_timer_state();
-        match self.run_stackless_from(entry_point_pc) {
-            Ok(result) => Ok(result),
-            Err(err) => {
-                self.execution_state = ExecutionState::Error { error: err.clone() };
-                Err(err)
+        self.execute_new_suspendable_execution(entry_point_pc, true)
+    }
+
+    fn execute_new_suspendable_execution(
+        &mut self,
+        start_pc: usize,
+        validate_vm_state: bool,
+    ) -> Result<Value> {
+        self.release_previous_execution_state();
+        #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+        self.begin_suspendable_memory_budget_execution();
+        let run = |vm: &mut Self| {
+            vm.initialize_execution_state();
+            #[cfg(debug_assertions)]
+            vm.debug_assert_state_is_clean();
+            vm.execution_state = ExecutionState::Running;
+            vm.reset_execution_timer_state();
+            #[cfg(feature = "explanations")]
+            if vm.explain_enabled() {
+                vm.explain_reset();
             }
+
+            vm.pc = start_pc;
+            let result = (|| {
+                vm.validate_program_tree()?;
+                if validate_vm_state {
+                    vm.validate_vm_state()?;
+                }
+                vm.check_initial_memory_limit()
+            })()
+            .and_then(|()| vm.run_stackless_from(start_pc))
+            .and_then(|value| {
+                vm.check_memory_budget()?;
+                Ok(value)
+            });
+            match result {
+                Ok(value) => {
+                    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+                    if !vm.ffi_memory_budget_scope_active
+                        && !matches!(vm.execution_state, ExecutionState::Suspended { .. })
+                    {
+                        vm.finish_active_memory_budget_execution();
+                    }
+                    Ok(value)
+                }
+                Err(err) => {
+                    let err = vm.apply_memory_budget_precedence(err);
+                    Err(vm.fail_initial_suspendable_execution(err))
+                }
+            }
+        };
+
+        #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+        {
+            self.with_suspendable_memory_budget_scope(run)
+        }
+        #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
+        {
+            run(self)
         }
     }
 
     pub fn resume(&mut self, resume_value: Option<Value>) -> Result<Value> {
-        self.ensure_memory_budget_resume_supported()?;
+        Self::ensure_memory_budget_resume_supported()?;
+        #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+        {
+            if self.ffi_memory_budget_scope_active {
+                self.resume_in_memory_budget_scope(resume_value)
+            } else {
+                self.with_suspendable_memory_budget_scope(|vm| {
+                    vm.resume_in_memory_budget_scope(resume_value)
+                })
+            }
+        }
+        #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
+        {
+            crate::utils::limits::without_memory_budget_scope(|| {
+                self.resume_in_memory_budget_scope(resume_value)
+            })
+        }
+    }
 
+    fn resume_in_memory_budget_scope(&mut self, resume_value: Option<Value>) -> Result<Value> {
+        let result = self
+            .resume_suspendable_segment(resume_value)
+            .and_then(|value| {
+                self.check_memory_budget()?;
+                Ok(value)
+            });
+        match result {
+            Ok(value) => {
+                #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+                if !self.ffi_memory_budget_scope_active
+                    && !matches!(self.execution_state, ExecutionState::Suspended { .. })
+                {
+                    self.finish_active_memory_budget_execution();
+                }
+                Ok(value)
+            }
+            Err(err)
+                if matches!(
+                    err,
+                    VmError::MissingResumeValue { .. }
+                        | VmError::UnexpectedResumeValue { .. }
+                        | VmError::InvalidResumeState { .. }
+                ) =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                let err = self.apply_memory_budget_precedence(err);
+                Err(self.fail_suspendable_execution(err))
+            }
+        }
+    }
+
+    fn resume_suspendable_segment(&mut self, resume_value: Option<Value>) -> Result<Value> {
         // Precondition is enforced below by returning `VmError::InvalidResumeState`
         // for any non-`Suspended` state. A `debug_assert!` here would diverge
         // debug vs release behavior and, when invoked via FFI, would trip the
         // unwind guard and poison the engine on a recoverable misuse.
-        let (reason, mut last_result) = match self.execution_state.clone() {
+        let (reason, mut last_result) = match self.execution_state {
             ExecutionState::Suspended {
-                reason,
-                last_result,
+                ref reason,
+                ref last_result,
                 ..
-            } => (reason, last_result),
-            current_state => {
-                return Err(VmError::InvalidResumeState {
-                    state: alloc::format!("{:?}", current_state),
-                    pc: self.pc,
-                });
+            } => (reason.clone(), last_result.clone()),
+            ref current_state => {
+                let state = match *current_state {
+                    ExecutionState::Completed { ref result } => alloc::format!(
+                        "{}",
+                        bounded(format_args!(
+                            "Completed {{ result: {} }}",
+                            result.diagnostic()
+                        ))
+                    ),
+                    _ => alloc::format!("{}", bounded(format_args!("{current_state:?}"))),
+                };
+                return Err(VmError::InvalidResumeState { state, pc: self.pc });
             }
         };
 
@@ -286,6 +397,7 @@ impl RegoVM {
                 if let Some(slot) = self.registers.get_mut(dest_index) {
                     *slot = value;
                 }
+                self.check_memory_budget()?;
             }
             other_reason => {
                 if resume_value.is_some() {
@@ -488,6 +600,13 @@ impl RegoVM {
                     }
                 }
                 Ok(InstructionOutcome::Suspend { reason }) => {
+                    // Only an explicit suspension leaves the frame on its own instruction;
+                    // Continue already advanced it, and a pushed callee frame owns its pc.
+                    if let Some(frame) = self.execution_stack.last_mut() {
+                        if !self.frame_pc_overridden && frame.pc <= self.pc {
+                            frame.pc = self.pc.saturating_add(1);
+                        }
+                    }
                     self.handle_instruction_suspend(reason, last_result);
                     return Ok(());
                 }
@@ -508,12 +627,6 @@ impl RegoVM {
     }
 
     fn handle_instruction_suspend(&mut self, reason: SuspendReason, last_result: &Value) {
-        if let Some(frame) = self.execution_stack.last_mut() {
-            if !self.frame_pc_overridden && frame.pc <= self.pc {
-                frame.pc = self.pc.saturating_add(1);
-            }
-        }
-
         self.snapshot_execution_timer_on_suspend();
         self.execution_state = ExecutionState::Suspended {
             reason,
@@ -630,7 +743,7 @@ impl RegoVM {
         // They represent engine-level constraints, not rule-level failures.
         // Returning Ok(false) causes the caller to clear execution_stack and
         // propagate the error, terminating the evaluation entirely.
-        if RegoVM::is_fatal_vm_error(&err) {
+        if self.is_fatal_vm_error(&err) {
             return Ok(false);
         }
 
@@ -879,6 +992,35 @@ mod tests {
         assert_eq!(vm.executed_instructions, 2);
         assert_eq!(vm.execute(), Ok(Value::Bool(true)));
         assert_eq!(vm.executed_instructions, 2);
+    }
+
+    #[test]
+    fn completed_resume_diagnostics_do_not_expand_shared_results() {
+        let value = (0..12).fold(Value::Null, |value, _| {
+            Value::from(alloc::vec![value.clone(), value])
+        });
+        let mut program = Program::new();
+        program.add_instruction(Instruction::LoadInput { dest: 0 }, None);
+        program.add_instruction(Instruction::Return { value: 0 }, None);
+        let mut vm = RegoVM::new();
+        vm.set_execution_mode(ExecutionMode::Suspendable);
+        vm.load_program(Arc::new(program));
+        vm.set_input(value.clone());
+        assert_eq!(vm.execute(), Ok(value.clone()));
+
+        for resume_value in [None, Some(Value::Null)] {
+            assert!(matches!(
+                vm.resume(resume_value),
+                Err(VmError::InvalidResumeState { ref state, .. })
+                    if state.len() <= 259
+                        && state.contains("Completed")
+                        && state.contains("Array(len=2)")
+            ));
+            assert!(matches!(
+                *vm.execution_state(),
+                ExecutionState::Completed { ref result } if result == &value
+            ));
+        }
     }
 
     #[test]

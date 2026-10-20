@@ -77,9 +77,7 @@ pub struct Program {
     #[serde(default)]
     pub has_host_await: bool,
 
-    /// Flag indicating that recompilation is needed due to partial deserialization failure
-    /// This is set to true when the artifact section was successfully read but the extensible
-    /// section failed to deserialize (e.g., due to version incompatibility)
+    /// Flag indicating that a legacy binary format or unresolved builtin requires recompilation.
     #[serde(default)]
     pub needs_recompilation: bool,
 
@@ -161,6 +159,8 @@ impl Program {
 
     /// Validate that the program stays within supported bounds
     pub fn validate_limits(&self) -> Result<(), String> {
+        crate::utils::depth::check_value(&self.rule_tree, Self::MAX_PATH_DEPTH)
+            .map_err(|error| error.to_string())?;
         if self.instructions.len() > Self::MAX_INSTRUCTIONS {
             return Err(format!(
                 "Program exceeds max instructions ({} > {})",
@@ -236,6 +236,18 @@ impl Program {
             }
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn validate_serialization_depth(&self) -> Result<(), String> {
+        for value in self
+            .literals
+            .iter()
+            .chain(self.metadata.annotations.values())
+        {
+            crate::utils::depth::check_value(value, crate::utils::depth::MAX_DEPTH)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
@@ -433,7 +445,7 @@ impl Program {
         &self.entry_points
     }
 
-    /// Check if recompilation is needed due to partial deserialization failure
+    /// Check if a legacy binary format or unresolved builtin requires recompilation.
     pub const fn needs_recompilation(&self) -> bool {
         self.needs_recompilation
     }

@@ -34,6 +34,8 @@ fields to responsibilities.
 | `step_mode`                           | Enables single-step suspension after each instruction.      | `execution.rs` |
 | `host_await_responses`                | Pre-scripted responses keyed by identifier (run-to-completion). | `dispatch.rs` |
 | `execution_mode`                      | `RunToCompletion` or `Suspendable`.                         | `execution.rs` |
+| `next_execution_mode`                 | Mode selected for the next initial execution.                | `machine.rs` |
+| memory-budget usage scalar            | Per-VM requested-byte total retained across suspendable segments. | `machine.rs`, allocator shim |
 | `frame_pc_overridden`                 | Tracks manual PC updates inside frames.                     | `execution.rs`, `loops.rs`, `comprehension.rs` |
 | `strict_builtin_errors`               | Configures builtin failure handling (error vs `undefined`).  | `machine.rs`, `arithmetic.rs`, `dispatch.rs` |
 
@@ -49,7 +51,8 @@ fields to responsibilities.
   runtime policy. `set_max_instructions` replaces the limit without resetting
   the current execution's counter.
 - `set_host_await_responses`: pre-loads responses per identifier, consumed in
-  FIFO order when `HostAwait` executes in run-to-completion mode.
+  FIFO order when `HostAwait` executes in run-to-completion mode. A registered
+  call with an undefined input skips `HostAwait` and leaves the queue untouched.
 - `set_builtin_policy`: atomically replaces the exact native builtin names
   disabled for this VM. The policy is instance-local and is not stored on the
   shared `Arc<Program>`.
@@ -60,7 +63,10 @@ fields to responsibilities.
 - `get_host_await_argument`: when the VM is suspended on a `HostAwait`, returns
   the argument value passed by the policy. Returns `None` if not suspended or
   suspended for a different reason. At the serialization boundary the argument
-  uses the same `Value`→JSON encoding as evaluation results.
+  uses the same `Value`→JSON encoding as evaluation results. Newly compiled
+  registered calls return the complete ordered input array (including a
+  one-element array); explicit raw calls and previously compiled programs keep
+  their original payload shape.
 - `get_host_await_identifier`: when the VM is suspended on a `HostAwait`, returns
   the identifier that triggered the suspension. Returns `None` if not applicable.
   The identifier is an arbitrary `Value` chosen by the policy — for a registered
@@ -109,6 +115,170 @@ into the emitted program without retaining a native call in
 
 ## 2. Execution modes
 
+### Value comparisons and output
+
+Direct comparison instructions (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, and
+`AssertEq`) use iterative Value traversal. With an execution timer enabled,
+the traversal checkpoints each continuation frame and each 256-byte string chunk, including
+same-type comparisons and array, object-value, and set membership. Deadline
+errors remain errors in strict and non-strict execution, including resumed
+segments, which publish terminal error state and release execution values.
+Traversal work counts toward the existing timer's `check_interval`, not the
+instruction count. The deadline is not restarted for each comparison.
+Equality retains length checks at every nested container, including direct
+Array/Set/Object equality and comparisons with resource checks disabled.
+Equality and ordering both checkpoint
+before skipping pointer-identical strings and containers, including shared DAGs.
+With allocator limits enabled, traversal also checks the active execution budget
+and global memory ceiling while scratch storage is live, even without a timer.
+Without a timer or applicable memory limit, comparisons use native iterative
+Value comparisons.
+
+The traversal does not memoize shared substructures. Compact shared DAGs can
+still require exponential work to finish, but covered comparisons can stop
+at a timer checkpoint instead of expanding the entire structure first.
+
+Depth admission is separate from those traversals: the shared Value depth
+validator memoizes completed container subtree heights by pointer identity.
+Its active stack is path-sized and its memo has one entry per distinct
+container, with cooperative memory checkpoints. Reusing a subtree at a deeper
+path still checks its full height. This avoids expanding every DAG occurrence
+just to admit a Value; it does not memoize `walk`, comparison, or output
+traversals, which may still expand shared occurrences.
+
+Program loading records rule-tree admission errors for execution to report.
+Structural depth failures stay rejected. Resource failures are checked again
+before execution: lifting a memory limit lets the same VM run a valid program
+without loading it again. A successful retry clears the saved error; a retry
+can still discover an actual depth violation.
+
+With memory limits but no timer, scalar set membership retains native O(log n)
+B-tree lookup, checking limits before and after the lookup. Scalar probes cannot
+descend into stored containers. Timed membership and resource-checked compound
+probes use a sorted O(n) scan, since a B-tree comparator cannot return a resource
+error mid-traversal. Unchecked membership retains the native lookup.
+Other implicit B-tree comparisons remain infallible: iterative Value traits
+prevent nesting-dependent stack growth but do not checkpoint the execution timer.
+Scalar number comparison is also an indivisible checkpoint unit. This is not
+a hard interruption guarantee: builtins and other internal VM comparisons
+are not wired to these checks, and interpreter comparisons do not gain timer
+checks here.
+
+Strict comparison and shared builtin argument diagnostics report structural
+summaries such as `Array(len=1)` or `String(bytes=4096)`, without rendering the
+contents. Public Value Debug and successful JSON output are unchanged.
+Display, `to_json_str`, `to_json_str_compact`, `QueryResults::to_json_str`, and
+native returned-value JSON use the upstream iterative
+encoder. It checks the global memory ceiling during traversal, buffer growth,
+scalar output, and indentation; native VM result formatting also checks the
+active execution budget before completing the output. These are cooperative
+checks, not a physical-OOM guarantee. Generic Serde callbacks have a separate
+64-container nesting budget; this is not an input admission limit. Program JSON
+serialization also preserves the separate 32-container program limit for
+literals, rule trees, and annotations, returning an error rather than panicking.
+
+The FFI query-result endpoint uses `QueryResults::to_json_str`, preserving the
+pretty-JSON field order and omit-empty rules while accepting deep expression
+values and bindings. Host-await argument output uses compact iterative JSON,
+preserving whitespace within strings, escaping, and the original payload shape.
+Neither endpoint inherits the generic Serde nesting budget.
+
+Serialization-budget errors, and memory-limit errors while encoding non-string
+object keys, retain typed resource identity through builtin
+calls and interpreter function evaluation, including default-function
+comprehensions and function-valued `with` replacement expressions. They cannot
+select a successful alternative, default, or
+negated branch in non-strict mode. Ordinary builtin type errors keep their
+existing strict/non-strict semantics.
+Azure Policy `string`, `format`, and `join` use fallible compact JSON for
+container-to-string conversions. Formatting exhaustion is an error, not a
+successful string containing Display's diagnostic text. Public Display remains
+diagnostic on failure; successful JSON and scalar-conversion conventions remain
+unchanged.
+
+JSON schema and document conversion use checked compact JSON output and the
+bounded structural reader, including objects with non-string keys. Memory
+exhaustion remains a typed error, not an invalid-schema Boolean or undefined
+document. For example, `not json.verify_schema({0: input, 1: true})[0]` cannot
+succeed just because copying a large input exhausts the memory budget.
+
+Collection destruction uses the upstream iterative final-owner drain. Shared
+owners are not cloned to release them, and exhausted object iterators are freed
+before descending into their final pair. Single-child array/set chains need no
+continuation allocation; branching shapes and object key/value continuations can
+allocate. Cooperative memory limits do not prohibit cleanup allocations, and
+successful destruction under physical allocator exhaustion is not guaranteed.
+
+### Interpreter statement continuations
+
+The tree-walking interpreter retains its separate native evaluation nesting
+budget of 64. Recursive expression, rule/function, nested-query, and output-loop
+evaluation remain guarded; a resource error is not undefined, a rule default,
+or a successful negation, even with non-strict builtin errors.
+
+Sequential statement continuations, including `some .. in` and hoisted index
+or `walk` loops, use explicit heap-backed backtracking frames instead of nested
+native calls. Body width therefore does not consume that native budget.
+Frames retain collection cursors and binding plans, restore iteration scopes
+and cached loop values, and unwind active `with` state on success or error.
+Array traversal stays lazy. Object/set continuations take shallow, shared-Value
+snapshots using borrowed iteration, with memory/time checkpoints before and
+after each entry/member is accumulated. Advancing these snapshots does not
+search, hash, or structurally compare keys/members; shared DAG prefixes therefore
+do not turn cursor advancement into an unchecked structural traversal. Snapshot
+storage is proportional to the collection's entry count, not its expanded tree.
+Hoisted collection evaluation restores the complete saved state before
+propagating an error. Function-value `with` replacement also propagates typed
+resource errors instead of falling back to function-name lookup.
+Default evaluation restores the caller's scopes on every result path. Error
+unwinding attempts every frame's scope, cached-value, and saved-state cleanup:
+cleanup failures cannot downgrade an original fatal evaluation error, and an
+independent cleanup failure is returned even if evaluation otherwise succeeded.
+
+This is not an unlimited-width or constant-memory guarantee: live choice points
+and scope snapshots consume memory, and combinations can require exponential
+work. The RVM's independent 255-register window still rejects some wide bodies
+with register overflow; `with` remains unsupported by its compiler. Tests cover
+128-statement interpreter bodies, shared-backend 24-hoisted-loop and 40-some-in
+bodies with eight helper calls, and real native-nesting rejection/recovery in
+isolated 1,500,000-byte workers. These are bounded measurements, not a universal
+host-stack guarantee.
+
+### Native rule-call depth limit
+
+By default, the VM allows at most 16 active rule calls that use the native thread
+stack. The next call returns `VmError::RuleCallDepthExceeded`, not undefined or a
+rule default. The VM clears the failed execution's state and can be used again.
+
+The limit applies to run-to-completion calls and synchronous virtual-document
+lookups in either mode, including during resume. Explicit suspendable rule
+frames do not count toward it.
+
+Rust callers can change the per-VM limit with
+`vm.set_max_native_rule_call_depth(max)` and read it with
+`vm.max_native_rule_call_depth()`. It is checked before each new native rule
+evaluation, including during resume, and survives evaluation resets and program
+loads. Zero rejects calls that need a native rule frame; cached results and
+default-only rules can still return without one. There is no new binding API.
+The private supported native ceiling is 17. Larger settings are retained by the
+setter, but a synchronous uncached rule evaluation rejects them with
+`RuleCallDepthExceeded { limit: 17, .. }` before entering its body. The configured
+setting is not clamped or reset. Explicit suspendable frames remain independent
+of this setting; synchronous virtual-document lookups still check it.
+
+This VM resource limit can reject valid, nonrecursive policies. It is separate
+from instruction, time, and memory limits. Depth 16 was tested on Windows in
+debug and release with a 2 MiB test-thread stack; other stack sizes and call
+patterns may behave differently. The limit does not guarantee stack safety.
+
+`tests/rvm/rego/cases/native_depth.yaml` covers results and errors. Rust tests
+reuse those cases to check typed errors, cleanup, VM reuse, and stepping. Both
+run in subprocesses with a timeout and a 2 MiB test-thread stack.
+These subprocess-backed tests are excluded under Miri.
+Additional boundary/configuration and frontend/interpreter regressions use
+explicit 1,500,000-byte workers inside isolated subprocesses. These bounded
+checks do not establish a universal host-stack guarantee.
+
 ### Run-to-completion
 
 - Entry path: `execute()` or `execute_entry_point_by_*` when
@@ -142,6 +312,24 @@ into the emitted program without retaining a native call in
   `resume(resume_value)` to continue.
 - Completion: when `execution_stack` becomes empty the VM sets
   `ExecutionState::Completed { result }`.
+- With `allocator-memory-limits`, the VM retains a checked requested-byte
+  scalar across suspendable segments. The allocator shim selects it in
+  thread-local state only while a synchronous segment runs, charging every
+  successful allocation, zeroed allocation, and reallocation; frees do not
+  refund it. Segment boundaries persist the scalar to the VM and restore the
+  prior selector, so resumes may migrate between threads without resetting
+  consumption. Updating the configured budget or execution mode affects only
+  the next initial execution. Native FFI resume parsing, inner resume, and
+  immediate result serialization share one accounting window.
+- An independent unbudgeted VM entry, resume, or native conversion nested inside
+  a budgeted callback temporarily selects no usage and restores the caller's
+  selector on return or unwind. This does not alter run-to-completion
+  thread-baseline accounting. Initial suspendable failures publish
+  `ExecutionState::Error`; unbudgeted failures retain the legacy register
+  contents.
+- With `allocator-memory-limits`, each valid initial entry point checks the
+  global memory ceiling after setup and validation, immediately before dispatch.
+  Per-instruction checks remain throttled, and resume behavior is unchanged.
 
 `execution_model.rs` defines the frame types and state machine:
 
@@ -261,6 +449,12 @@ of the global `data` namespace.
 - `RuleDataConflict`
 - `HostAwaitResponseMissing`
 - `Internal(String)` for invariant violations
+
+Value-bearing error fields use `regorus::DiagnosticValue`. Construct them with
+`value.into()`; Display and Debug summarize the value without expanding shared
+containers or oversized scalar payloads. Use `as_value()` to inspect the original
+`Value`, or `into_value()` to recover it. The wrapper preserves the original
+payload and does not guarantee PII redaction.
 
 `execution.rs::handle_instruction_error` centralises error propagation. In
 suspendable mode it unwinds frames while preserving partial results where

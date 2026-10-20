@@ -9,21 +9,12 @@ use super::execution_model::ExecutionState;
 use super::machine::RegoVM;
 
 impl RegoVM {
-    /// Reset all execution state and return objects to pools for reuse
-    pub(super) fn reset_execution_state(&mut self) {
-        self.release_previous_execution_state();
-        self.initialize_execution_state();
-    }
-
     /// Release values retained by the previous execution before capturing a new memory baseline.
     pub(super) fn reset_run_to_completion_state(&mut self) -> Result<()> {
         self.release_previous_execution_state();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
-        if matches!(
-            self.memory_budget_lifecycle,
-            super::machine::MemoryBudgetLifecycle::FfiResultSerialization
-        ) {
-            // The internal FFI serialization window owns the baseline. Observe the
+        if self.memory_budget_lifecycle.extends_execution() {
+            // The surrounding result-production scope owns the baseline. Observe the
             // post-release trough before initialization so fresh state allocations are
             // charged to that execution.
             self.check_memory_budget()?;
@@ -34,7 +25,9 @@ impl RegoVM {
         Ok(())
     }
 
-    fn release_previous_execution_state(&mut self) {
+    pub(super) fn release_previous_execution_state(&mut self) {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
         self.evaluated = Value::Undefined;
         self.execution_state = ExecutionState::Ready;
         self.execution_stack.clear();
@@ -51,7 +44,9 @@ impl RegoVM {
         self.release_previous_execution_state();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         {
-            self.finish_active_memory_budget_execution();
+            if !self.memory_budget_lifecycle.extends_execution() {
+                self.finish_active_memory_budget_execution();
+            }
         }
         self.execution_state = ExecutionState::Error {
             error: error.clone(),
@@ -59,7 +54,76 @@ impl RegoVM {
         error
     }
 
-    fn initialize_execution_state(&mut self) {
+    /// Publish an initial suspendable execution error without discarding legacy unbudgeted state.
+    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+    pub(super) fn fail_initial_suspendable_execution(&mut self, error: VmError) -> VmError {
+        if self.active_memory_budget_config.is_some() {
+            return self.fail_suspendable_execution(error);
+        }
+
+        let error = self.fail_suspendable_execution(error);
+        self.execution_state = ExecutionState::Error {
+            error: error.clone(),
+        };
+        error
+    }
+
+    #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
+    pub(super) fn fail_initial_suspendable_execution(&mut self, error: VmError) -> VmError {
+        let error = self.fail_suspendable_execution(error);
+        self.execution_state = ExecutionState::Error {
+            error: error.clone(),
+        };
+        error
+    }
+
+    /// Release state after a failed budgeted suspendable execution.
+    ///
+    /// Resource failures also release state; other unbudgeted errors preserve legacy state.
+    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+    pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
+        if matches!(
+            error,
+            VmError::RuleCallDepthExceeded { .. }
+                | VmError::SerializationDepthExceeded { .. }
+                | VmError::TimeLimitExceeded { .. }
+                | VmError::MemoryLimitExceeded { .. }
+        ) {
+            return self.fail_run_to_completion(error);
+        }
+        if self.active_memory_budget_config.is_none() {
+            return error;
+        }
+
+        self.release_previous_execution_state();
+        self.finish_active_memory_budget_execution();
+        self.execution_state = ExecutionState::Error {
+            error: error.clone(),
+        };
+        error
+    }
+
+    #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
+    pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
+        if matches!(
+            error,
+            VmError::RuleCallDepthExceeded { .. }
+                | VmError::SerializationDepthExceeded { .. }
+                | VmError::TimeLimitExceeded { .. }
+        ) {
+            return self.fail_run_to_completion(error);
+        }
+        error
+    }
+
+    pub(super) fn initialize_execution_state(&mut self) {
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
+        self.builtin_limit_exceeded = false;
         // Reset basic execution state
         self.executed_instructions = 0;
         self.pc = 0;
@@ -231,7 +295,8 @@ impl RegoVM {
     }
 
     /// Validate VM state consistency for debugging
-    pub(super) fn validate_vm_state(&self) -> Result<()> {
+    pub(super) fn validate_vm_state(&mut self) -> Result<()> {
+        self.validate_program_tree()?;
         // Check register bounds
         if self.registers.len() < self.base_register_count {
             return Err(VmError::RegisterCountBelowBase {
@@ -259,6 +324,53 @@ impl RegoVM {
         }
 
         Ok(())
+    }
+
+    pub(super) fn validate_program_tree(&mut self) -> Result<()> {
+        if matches!(
+            self.program_tree_error,
+            Some(crate::utils::depth::DepthCheckError::Limit(_))
+        ) {
+            self.program_tree_error = crate::utils::depth::check_value(
+                &self.program.rule_tree,
+                crate::rvm::program::Program::MAX_PATH_DEPTH,
+            )
+            .err();
+        }
+        match self.program_tree_error {
+            None => Ok(()),
+            Some(crate::utils::depth::DepthCheckError::Depth(_)) => {
+                Err(VmError::RuleDataConflict {
+                    message: alloc::format!(
+                        "rule tree exceeds supported nesting limit {}",
+                        crate::rvm::program::Program::MAX_PATH_DEPTH
+                    ),
+                    pc: self.pc,
+                })
+            }
+            Some(crate::utils::depth::DepthCheckError::Limit(error)) => Err(match error {
+                crate::LimitError::MemoryLimitExceeded { usage, limit } => {
+                    VmError::MemoryLimitExceeded {
+                        usage,
+                        limit,
+                        pc: self.pc,
+                    }
+                }
+                crate::LimitError::TimeLimitExceeded { elapsed, limit } => {
+                    VmError::TimeLimitExceeded {
+                        elapsed,
+                        limit,
+                        pc: self.pc,
+                    }
+                }
+                crate::LimitError::RegexSizeLimitExceeded { limit } => {
+                    VmError::RegexSizeLimitExceeded { limit, pc: self.pc }
+                }
+                crate::LimitError::SerializationDepthExceeded { limit } => {
+                    VmError::SerializationDepthExceeded { limit, pc: self.pc }
+                }
+            }),
+        }
     }
 }
 

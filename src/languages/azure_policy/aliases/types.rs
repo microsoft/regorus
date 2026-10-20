@@ -389,6 +389,10 @@ pub struct PrecomputedRemap {
     pub source_field: String,
     /// Field to write within each element.
     pub target_field: String,
+    /// Whether the keys the remap reads are lowercase, so it can look them
+    /// up exactly. The normalizer lowercases every key except those below
+    /// the first level of `tags` and `identity`.
+    pub exact: bool,
 }
 
 /// A precomputed reverse remap for denormalization, including the forward
@@ -401,8 +405,13 @@ pub struct PrecomputedReverseRemap {
     pub source_field: String,
     /// Field to write within each element (was the forward source).
     pub target_field: String,
-    /// The forward target field to remove after remapping.
+    /// The forward target field, which the remap removes from each element as
+    /// it moves the value (the same path as `source_field`).
     pub cleanup_field: String,
+    /// Whether the alias's arrays sit at the resource root rather than under
+    /// `properties` (any ASCII case, quoted or not), with the same names as
+    /// in its normalized short name once sub-resource elements are flattened.
+    pub at_root: bool,
 }
 
 /// A resolved alias entry with its default path and optional versioned paths.
@@ -421,7 +430,10 @@ pub struct ResolvedEntry {
     pub metadata: Option<AliasPathMetadata>,
 
     // ── Precomputed fields (derived at registry-load time) ──────────────
-    /// Whether `short_name` contains `[*]` (i.e., this is a wildcard/array alias).
+    /// Whether the parsed `short_name` contains an array wildcard segment.
+    ///
+    /// Quoted keys such as `['[*]']` are not wildcards. A short name that does
+    /// not parse falls back to a textual `[*]` check.
     pub is_wildcard: bool,
     /// Pre-lowercased short name as `Rc<str>` for allocation-free common-case inserts.
     pub(crate) short_name_lc: Rc<str>,
@@ -440,7 +452,10 @@ impl ResolvedEntry {
         versioned_paths: Vec<(String, String)>,
         metadata: Option<AliasPathMetadata>,
     ) -> Self {
-        let is_wildcard = short_name.contains("[*]");
+        let is_wildcard = super::path::parse(&short_name).map_or_else(
+            || short_name.contains("[*]"),
+            |path| path.segments.contains(&super::path::Segment::Wildcard),
+        );
         let short_name_lc = if short_name.bytes().all(|b| !b.is_ascii_uppercase()) {
             Rc::from(short_name.as_str())
         } else {

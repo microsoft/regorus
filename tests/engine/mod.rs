@@ -5,6 +5,19 @@ use anyhow::{bail, Result};
 use regorus::*;
 
 #[test]
+fn numbers_range_extremes_return_errors() -> Result<()> {
+    let mut engine = Engine::new();
+    engine.set_strict_builtin_errors(true);
+    for endpoint in [i64::MAX, i64::MIN] {
+        let error = engine
+            .eval_query(format!("numbers.range(0, {endpoint})"), false)
+            .expect_err("an unrepresentable range must return an error");
+        assert!(error.to_string().contains("could not"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn package_components_distinguish_literal_dots_from_nested_namespaces() -> Result<()> {
     let mut engine = Engine::new();
     let literal = engine.add_policy(
@@ -1783,5 +1796,45 @@ fn get_policy_parameters() -> Result<()> {
     assert_eq!(1, test_policy2_parameters.modifiers.len());
     assert_eq!("c", test_policy2_parameters.modifiers[0].name);
 
+    Ok(())
+}
+
+#[test]
+fn sprintf_copilot_regressions() -> Result<()> {
+    let cases = [
+        (r#"sprintf("%q", [1.23456789])"#, "%!q(float64=1.23456789)"),
+        (r#"sprintf("%#q", [1.23456789])"#, "%!q(float64=1.23456789)"),
+        (r#"sprintf("%08q", [-65.5])"#, "%!q(float64=-00065.5)"),
+        (r#"sprintf("%+q", [65.5])"#, "%!q(float64=+65.5)"),
+        (r#"sprintf("%#q", [0.0])"#, "%!q(float64=0.00000)"),
+        (r#"sprintf("%.1q", [9.99])"#, "%!q(float64=1e+01)"),
+        (r#"sprintf("%.2q", [0.000099999])"#, "%!q(float64=0.0001)"),
+        (r#"sprintf("%#.1q", [1.5])"#, "%!q(float64=2.)"),
+        (r#"sprintf("%q", [set()])"#, "\"set()\""),
+        (r#"sprintf("%q", [["\u0007"]])"#, "\"[\\\"\\\\a\\\"]\""),
+        (r#"sprintf("%[3]*q", [])"#, "%!(BADWIDTH)%!q(BADINDEX)"),
+        (r#"sprintf("%.[3]*q", [])"#, "%!(BADPREC)%!q(BADINDEX)"),
+        (
+            r#"sprintf("%[3]*.[4]*q", [])"#,
+            "%!(BADWIDTH)%!(BADPREC)%!q(BADINDEX)",
+        ),
+        (r#"sprintf("%[0]q %q", ["x"])"#, "%!q(BADINDEX) \"x\""),
+        (r#"sprintf("%[2]q %q", ["x"])"#, "%!q(BADINDEX) \"x\""),
+        (r#"sprintf("%*q", ["wide", "x"])"#, "%!(BADWIDTH)\"x\""),
+        (r#"sprintf("%.*q", [true, "x"])"#, "%!(BADPREC)\"x\""),
+        (r#"sprintf("%[2]2q %q", ["x", "y"])"#, "%!q(BADINDEX) \"y\""),
+    ];
+    let mut engine = Engine::new();
+    for (query, expected) in cases {
+        let result = engine.eval_query(query.to_string(), false)?;
+        assert_eq!(
+            result.result[0].expressions[0].value.as_string()?.as_ref(),
+            expected,
+            "{query}"
+        );
+    }
+    assert!(engine
+        .eval_query(r#"sprintf("%.70000q", [65.5])"#.to_string(), false)
+        .is_err());
     Ok(())
 }

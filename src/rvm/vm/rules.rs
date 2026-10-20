@@ -19,16 +19,20 @@ use super::machine::RegoVM;
 impl RegoVM {
     /// Returns true if the error represents a resource-limit violation that
     /// must never be silently absorbed by rule evaluation.
-    pub(super) const fn is_fatal_vm_error(err: &VmError) -> bool {
-        matches!(
-            err,
-            VmError::TimeLimitExceeded { .. }
-                | VmError::MemoryLimitExceeded { .. }
-                | VmError::MemoryBudgetExceeded { .. }
-                | VmError::RegexSizeLimitExceeded { .. }
-                | VmError::InstructionLimitExceeded { .. }
-                | VmError::BuiltinDisabled { .. }
-        )
+    pub(super) const fn is_fatal_vm_error(&self, err: &VmError) -> bool {
+        self.builtin_limit_exceeded
+            || matches!(
+                err,
+                VmError::TimeLimitExceeded { .. }
+                    | VmError::RuleCallDepthExceeded { .. }
+                    | VmError::MemoryLimitExceeded { .. }
+                    | VmError::MemoryBudgetExceeded { .. }
+                    | VmError::RegexSizeLimitExceeded { .. }
+                    | VmError::SerializationDepthExceeded { .. }
+                    | VmError::InstructionLimitExceeded { .. }
+                    | VmError::BuiltinDisabled { .. }
+                    | VmError::NumericOverflow { .. }
+            )
     }
 
     /// Restore VM state that was swapped out for rule execution.
@@ -105,13 +109,30 @@ impl RegoVM {
                 self.registers
                     .resize(num_retained_registers, Value::Undefined);
                 self.registers.resize(num_registers, Value::Undefined);
+                // A body that failed with an error inside a loop or
+                // comprehension leaves its entries behind.
+                self.loop_stack.clear();
+                self.comprehension_stack.clear();
+                #[cfg(feature = "explanations")]
+                if self.pe.is_some() {
+                    self.pe_body_start();
+                }
 
                 if let Some(destructuring_entry_point) =
                     rule_info.destructuring_blocks.get(def_idx).and_then(|x| *x)
                 {
-                    match self.jump_to(destructuring_entry_point) {
+                    #[cfg(feature = "explanations")]
+                    let outer_parameters = self
+                        .explain_enabled()
+                        .then(|| self.explain_enter_parameters());
+                    let destructuring_result = self.jump_to(destructuring_entry_point);
+                    #[cfg(feature = "explanations")]
+                    if let Some(outer) = outer_parameters {
+                        self.explain_leave_parameters(outer);
+                    }
+                    match destructuring_result {
                         Ok(_result) => {}
-                        Err(e) if Self::is_fatal_vm_error(&e) => {
+                        Err(e) if self.is_fatal_vm_error(&e) => {
                             self.restore_rule_state(
                                 &mut previous_loop_stack,
                                 &mut previous_comprehension_stack,
@@ -124,8 +145,31 @@ impl RegoVM {
                     }
                 }
 
-                match self.jump_to(*body_entry_point) {
+                let body_result = self.jump_to(*body_entry_point);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    match body_result {
+                        Ok(_) => self.explain_body_end(
+                            true,
+                            (matches!(rule_info.rule_type, RuleType::Complete) || is_function_call)
+                                .then_some(result_reg),
+                        ),
+                        Err(ref e) if !self.is_fatal_vm_error(e) => {
+                            // An error inside a loop or comprehension leaves
+                            // its entries, which would misplace the body end.
+                            self.loop_stack.clear();
+                            self.comprehension_stack.clear();
+                            self.explain_body_end(false, None);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                match body_result {
                     Ok(_) => {
+                        #[cfg(feature = "explanations")]
+                        if self.pe.is_some() {
+                            self.pe_body_succeeded(result_reg);
+                        }
                         if matches!(rule_info.rule_type, RuleType::Complete) || is_function_call {
                             let current_result = self.get_register(result_reg)?.clone();
                             if current_result != Value::Undefined {
@@ -167,7 +211,7 @@ impl RegoVM {
                             break;
                         }
                     }
-                    Err(e) if Self::is_fatal_vm_error(&e) => {
+                    Err(e) if self.is_fatal_vm_error(&e) => {
                         self.restore_rule_state(
                             &mut previous_loop_stack,
                             &mut previous_comprehension_stack,
@@ -205,11 +249,45 @@ impl RegoVM {
         Ok((final_result, rule_failed_due_to_inconsistency))
     }
 
+    #[cfg_attr(not(feature = "explanations"), inline(always))]
     pub(super) fn execute_call_rule_common(
         &mut self,
         dest: u8,
         rule_index: u16,
         function_call_params: Option<&FunctionCallParams>,
+    ) -> Result<()> {
+        // Leave invalid-index diagnostics to the evaluator.
+        #[cfg(feature = "explanations")]
+        let call = if self.explain_enabled() && usize::from(rule_index) < self.rule_cache.len() {
+            self.explain_begin_call(rule_index)?
+        } else {
+            None
+        };
+        let result = self.execute_call_rule_common_inner(
+            dest,
+            rule_index,
+            function_call_params,
+            #[cfg(feature = "explanations")]
+            call,
+        );
+        #[cfg(feature = "explanations")]
+        if let Some(id) = call {
+            let value = result
+                .as_ref()
+                .ok()
+                .and_then(|&()| self.registers.get(usize::from(dest)))
+                .cloned();
+            self.explain_end_call(id, value.as_ref());
+        }
+        result
+    }
+
+    fn execute_call_rule_common_inner(
+        &mut self,
+        dest: u8,
+        rule_index: u16,
+        function_call_params: Option<&FunctionCallParams>,
+        #[cfg(feature = "explanations")] call: Option<u64>,
     ) -> Result<()> {
         let rule_idx = usize::from(rule_index);
 
@@ -261,6 +339,15 @@ impl RegoVM {
                 .default_literal_index
                 .and_then(|idx| self.program.literals.get(usize::from(idx)).cloned())
                 .unwrap_or(Value::Undefined);
+            #[cfg(feature = "explanations")]
+            if self.explain_enabled()
+                && rule_info
+                    .default_literal_index
+                    .and_then(|idx| self.program.literals.get(usize::from(idx)))
+                    .is_some()
+            {
+                self.explain_call_default(call);
+            }
             if !is_function_rule {
                 let available = self.rule_cache.len();
                 let entry =
@@ -277,6 +364,24 @@ impl RegoVM {
             return Ok(());
         }
 
+        // Explicit suspendable frames do not retain native dispatch frames.
+        const MAX_SUPPORTED_NATIVE_RULE_DEPTH: usize = 17;
+        if self.max_native_rule_call_depth > MAX_SUPPORTED_NATIVE_RULE_DEPTH {
+            return Err(VmError::RuleCallDepthExceeded {
+                limit: MAX_SUPPORTED_NATIVE_RULE_DEPTH,
+                pc: self.pc,
+            });
+        }
+        if self.register_stack.len() >= self.max_native_rule_call_depth {
+            return Err(VmError::RuleCallDepthExceeded {
+                limit: self.max_native_rule_call_depth,
+                pc: self.pc,
+            });
+        }
+        #[cfg(feature = "explanations")]
+        if self.explain_enabled() {
+            self.explain_rule_call();
+        }
         self.call_rule_stack.push(CallRuleContext {
             return_pc: self.pc,
             dest_reg: dest,
@@ -287,15 +392,16 @@ impl RegoVM {
             current_body_index: 0,
         });
 
-        let (final_result, rule_failed_due_to_inconsistency) = self
-            .execute_rule_definitions_common(&rule_definitions, &rule_info, function_call_params)?;
+        let execution_result = self.execute_rule_definitions_common(
+            &rule_definitions,
+            &rule_info,
+            function_call_params,
+        );
 
-        self.set_register(dest, Value::Undefined)?;
-
-        let call_context = self
-            .call_rule_stack
-            .pop()
-            .ok_or(VmError::CallRuleStackUnderflow { pc: self.pc })?;
+        let call_context = self.call_rule_stack.pop();
+        // A cleanup diagnostic must not replace a fatal execution error.
+        let (final_result, rule_failed_due_to_inconsistency) = execution_result?;
+        let call_context = call_context.ok_or(VmError::CallRuleStackUnderflow { pc: self.pc })?;
         // Stack discipline: the context we just popped must belong to the
         // rule we are finalizing. A mismatch indicates a missing push or an
         // extra pop somewhere in this rule's execution and would otherwise
@@ -310,6 +416,7 @@ impl RegoVM {
             });
         }
         self.pc = call_context.return_pc;
+        self.set_register(dest, Value::Undefined)?;
 
         let result_from_rule = if !rule_failed_due_to_inconsistency {
             final_result
@@ -340,6 +447,10 @@ impl RegoVM {
                                 .get(usize::from(default_literal_index))
                                 .cloned()
                             {
+                                #[cfg(feature = "explanations")]
+                                if self.explain_enabled() {
+                                    self.explain_call_default(call);
+                                }
                                 self.set_register(dest, default_value)?;
                             }
                         }
@@ -401,6 +512,13 @@ impl RegoVM {
 
         let is_function_rule = rule_info.function_info.is_some();
 
+        #[cfg(feature = "explanations")]
+        let call = if self.explain_enabled() {
+            self.explain_begin_call(rule_index)?
+        } else {
+            None
+        };
+
         if !is_function_rule {
             let (ref computed, ref cached_result) =
                 *self
@@ -423,6 +541,15 @@ impl RegoVM {
                 .default_literal_index
                 .and_then(|idx| self.program.literals.get(usize::from(idx)).cloned())
                 .unwrap_or(Value::Undefined);
+            #[cfg(feature = "explanations")]
+            if self.explain_enabled()
+                && rule_info
+                    .default_literal_index
+                    .and_then(|idx| self.program.literals.get(usize::from(idx)))
+                    .is_some()
+            {
+                self.explain_call_default(call);
+            }
             if !is_function_rule {
                 let available = self.rule_cache.len();
                 let entry =
@@ -441,7 +568,13 @@ impl RegoVM {
                     self.checked_add_one(dest_index, "register capacity for destination")?;
                 self.registers.resize(new_len, Value::Undefined);
             }
+            #[cfg(feature = "explanations")]
+            let captured_result = call.map(|id| (id, result.clone()));
             self.set_register(dest, result)?;
+            #[cfg(feature = "explanations")]
+            if let Some((id, value)) = captured_result {
+                self.explain_end_call(id, Some(&value));
+            }
             return Ok(());
         }
 
@@ -495,6 +628,8 @@ impl RegoVM {
         });
 
         let mut frame_data = RuleFrameData {
+            #[cfg(feature = "explanations")]
+            explain_call: call,
             return_pc: self.pc,
             dest_reg: dest,
             rule_index,
@@ -831,6 +966,10 @@ impl RegoVM {
                                 },
                             )?;
                             *slot = default_value;
+                            #[cfg(feature = "explanations")]
+                            if self.explain_enabled() {
+                                self.explain_call_default(frame_data.explain_call);
+                            }
                         }
                     }
                 }
@@ -872,6 +1011,10 @@ impl RegoVM {
 
         self.pc = return_pc;
 
+        #[cfg(feature = "explanations")]
+        if let Some(id) = frame_data.explain_call {
+            self.explain_end_call(id, Some(&final_value));
+        }
         Ok(final_value)
     }
 
@@ -880,6 +1023,12 @@ impl RegoVM {
         frame_data: &mut RuleFrameData,
     ) -> Result<Option<usize>> {
         let rule_info = self.get_rule_info(frame_data.rule_index)?;
+        #[cfg(feature = "explanations")]
+        if self.explain_enabled() && frame_data.phase == RuleFramePhase::ExecutingBody {
+            let has_result =
+                matches!(frame_data.rule_type, RuleType::Complete) || frame_data.is_function_rule;
+            self.explain_body_end(true, has_result.then_some(frame_data.result_reg));
+        }
         match frame_data.phase {
             RuleFramePhase::ExecutingDestructuring => {
                 self.rule_frame_after_destructuring_success(frame_data, &rule_info)
@@ -894,6 +1043,10 @@ impl RegoVM {
         frame_data: &mut RuleFrameData,
     ) -> Result<Option<usize>> {
         let rule_info = self.get_rule_info(frame_data.rule_index)?;
+        #[cfg(feature = "explanations")]
+        if self.explain_enabled() && frame_data.phase == RuleFramePhase::ExecutingBody {
+            self.explain_body_end(false, None);
+        }
         self.rule_frame_after_failure(frame_data, &rule_info)
     }
 

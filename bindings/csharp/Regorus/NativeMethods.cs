@@ -131,6 +131,12 @@ namespace Regorus.Internal
         internal static extern RegorusResult regorus_program_serialize_binary(RegorusProgram* program);
 
         /// <summary>
+        /// Get the builtin names recorded in a program.
+        /// </summary>
+        [DllImport(LibraryName, EntryPoint = "regorus_program_get_builtin_names", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern RegorusResult regorus_program_get_builtin_names(RegorusProgram* program);
+
+        /// <summary>
         /// Deserialize a program from binary format.
         /// </summary>
         [DllImport(LibraryName, EntryPoint = "regorus_program_deserialize_binary", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -895,7 +901,7 @@ namespace Regorus.Internal
         /// </summary>
         MemoryBudgetExceeded,
         /// <summary>
-        /// An RVM memory budget was used with suspendable execution.
+        /// Reserved for native ABI compatibility.
         /// </summary>
         MemoryBudgetUnsupportedInSuspendableExecution,
     }
@@ -1059,6 +1065,7 @@ namespace Regorus.Internal
     internal unsafe partial struct RegorusHostAwaitBuiltin
     {
         public byte* name;
+        public UIntPtr arg_count;
     }
 
     /// <summary>

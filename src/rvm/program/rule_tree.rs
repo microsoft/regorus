@@ -43,6 +43,12 @@ impl Program {
     /// Check for conflicts between rule tree and data
     /// Returns an error if any rule path conflicts with data paths
     pub fn check_rule_data_conflicts(&self, data: &Value) -> Result<(), crate::rvm::vm::VmError> {
+        crate::utils::depth::check_value(&self.rule_tree, Self::MAX_PATH_DEPTH).map_err(
+            |error| crate::rvm::vm::VmError::RuleDataConflict {
+                message: error.to_string(),
+                pc: 0,
+            },
+        )?;
         let actual_rule_tree = &self.rule_tree["data"];
 
         match *actual_rule_tree {
@@ -52,6 +58,16 @@ impl Program {
         }
 
         Self::check_conflicts_recursive(actual_rule_tree, data, &mut Vec::new())
+    }
+
+    /// Packages without rules leave empty objects in the rule tree; base data
+    /// that is not an object takes precedence over them.
+    fn contains_rule(node: &Value) -> bool {
+        match *node {
+            Value::Number(_) => true,
+            Value::Object(ref obj) => obj.values().any(Self::contains_rule),
+            _ => false,
+        }
     }
 
     fn check_conflicts_recursive(
@@ -86,7 +102,9 @@ impl Program {
                                         data_value,
                                         current_path,
                                     )?;
-                                } else if data_value != &Value::Undefined {
+                                } else if data_value != &Value::Undefined
+                                    && Self::contains_rule(rule_value)
+                                {
                                     return Err(crate::rvm::vm::VmError::RuleDataConflict {
                                         message: format!(
                                             "Conflict: rule defines subpaths under '{}' but data provides a non-object value at this path",

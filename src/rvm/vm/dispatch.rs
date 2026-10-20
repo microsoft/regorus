@@ -26,7 +26,26 @@ impl RegoVM {
         program: &Program,
         instruction: Instruction,
     ) -> Result<InstructionOutcome> {
-        self.execute_load_and_move(program, instruction)
+        #[cfg(feature = "explanations")]
+        if self.pe.is_some() {
+            if let Some(outcome) = self.pe_execute(program, &instruction)? {
+                return Ok(outcome);
+            }
+        }
+        // Native call edges must not retain unrelated opcode-dispatch frames.
+        match instruction {
+            Instruction::CallRule { dest, rule_index } => {
+                self.execute_call_rule(dest, rule_index)?;
+            }
+            Instruction::FunctionCall { params_index } => {
+                self.execute_function_call(params_index)?;
+            }
+            Instruction::VirtualDataDocumentLookup { params_index } => {
+                self.execute_virtual_data_document_lookup(params_index)?;
+            }
+            _ => return self.execute_load_and_move(program, instruction),
+        }
+        Ok(InstructionOutcome::Continue)
     }
 
     fn execute_load_and_move(
@@ -104,8 +123,12 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                let result = self.add_values(a, b)?;
-                self.set_register(dest, result)?;
+                let result = self.add_values(a, b);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_arithmetic("plus", &result);
+                }
+                self.set_register(dest, result?)?;
                 Ok(InstructionOutcome::Continue)
             }
             Sub { dest, left, right } => {
@@ -117,8 +140,12 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                let result = self.sub_values(a, b)?;
-                self.set_register(dest, result)?;
+                let result = self.sub_values(a, b);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_arithmetic("minus", &result);
+                }
+                self.set_register(dest, result?)?;
                 Ok(InstructionOutcome::Continue)
             }
             Mul { dest, left, right } => {
@@ -130,8 +157,12 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                let result = self.mul_values(a, b)?;
-                self.set_register(dest, result)?;
+                let result = self.mul_values(a, b);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_arithmetic("mul", &result);
+                }
+                self.set_register(dest, result?)?;
                 Ok(InstructionOutcome::Continue)
             }
             Div { dest, left, right } => {
@@ -143,8 +174,12 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                let result = self.div_values(a, b)?;
-                self.set_register(dest, result)?;
+                let result = self.div_values(a, b);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_arithmetic("div", &result);
+                }
+                self.set_register(dest, result?)?;
                 Ok(InstructionOutcome::Continue)
             }
             Mod { dest, left, right } => {
@@ -156,8 +191,12 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                let result = self.mod_values(a, b)?;
-                self.set_register(dest, result)?;
+                let result = self.mod_values(a, b);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_arithmetic("rem", &result);
+                }
+                self.set_register(dest, result?)?;
                 Ok(InstructionOutcome::Continue)
             }
             other => self.execute_comparison_instruction(program, other),
@@ -180,7 +219,8 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                self.set_register(dest, Value::Bool(a == b))?;
+                let result = self.compare_registers(left, right, true)?.is_eq();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             Ne { dest, left, right } => {
@@ -192,7 +232,8 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                self.set_register(dest, Value::Bool(a != b))?;
+                let result = !self.compare_registers(left, right, true)?.is_eq();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             Lt { dest, left, right } => {
@@ -205,15 +246,28 @@ impl RegoVM {
                 }
 
                 if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    return Err(VmError::ArithmeticError {
+                    let error = VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={a:?}, right={b:?})"
+                            "#undefined: cannot compare values of different types (left={}, right={})",
+                            a.summary(), b.summary()
                         ),
                         pc: self.pc,
-                    });
+                    };
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_comparison_error(
+                            program,
+                            crate::explain::Operator::Lt,
+                            dest,
+                            left,
+                            right,
+                        );
+                    }
+                    return Err(error);
                 }
 
-                self.set_register(dest, Value::Bool(a < b))?;
+                let result = self.compare_registers(left, right, false)?.is_lt();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             Le { dest, left, right } => {
@@ -226,15 +280,28 @@ impl RegoVM {
                 }
 
                 if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    return Err(VmError::ArithmeticError {
+                    let error = VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={a:?}, right={b:?})"
+                            "#undefined: cannot compare values of different types (left={}, right={})",
+                            a.summary(), b.summary()
                         ),
                         pc: self.pc,
-                    });
+                    };
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_comparison_error(
+                            program,
+                            crate::explain::Operator::Le,
+                            dest,
+                            left,
+                            right,
+                        );
+                    }
+                    return Err(error);
                 }
 
-                self.set_register(dest, Value::Bool(a <= b))?;
+                let result = self.compare_registers(left, right, false)?.is_le();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             Gt { dest, left, right } => {
@@ -247,15 +314,28 @@ impl RegoVM {
                 }
 
                 if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    return Err(VmError::ArithmeticError {
+                    let error = VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={a:?}, right={b:?})"
+                            "#undefined: cannot compare values of different types (left={}, right={})",
+                            a.summary(), b.summary()
                         ),
                         pc: self.pc,
-                    });
+                    };
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_comparison_error(
+                            program,
+                            crate::explain::Operator::Gt,
+                            dest,
+                            left,
+                            right,
+                        );
+                    }
+                    return Err(error);
                 }
 
-                self.set_register(dest, Value::Bool(a > b))?;
+                let result = self.compare_registers(left, right, false)?.is_gt();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             Ge { dest, left, right } => {
@@ -268,15 +348,28 @@ impl RegoVM {
                 }
 
                 if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    return Err(VmError::ArithmeticError {
+                    let error = VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={a:?}, right={b:?})"
+                            "#undefined: cannot compare values of different types (left={}, right={})",
+                            a.summary(), b.summary()
                         ),
                         pc: self.pc,
-                    });
+                    };
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_comparison_error(
+                            program,
+                            crate::explain::Operator::Ge,
+                            dest,
+                            left,
+                            right,
+                        );
+                    }
+                    return Err(error);
                 }
 
-                self.set_register(dest, Value::Bool(a >= b))?;
+                let result = self.compare_registers(left, right, false)?.is_ge();
+                self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
             }
             And { dest, left, right } => {
@@ -295,7 +388,9 @@ impl RegoVM {
                     }
                     _ => Err(VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: logical AND expects booleans (left={left_value:?}, right={right_value:?})"
+                            "#undefined: logical AND expects booleans (left={}, right={})",
+                            left_value.summary(),
+                            right_value.summary()
                         ),
                         pc: self.pc,
                     }),
@@ -317,7 +412,9 @@ impl RegoVM {
                     }
                     _ => Err(VmError::ArithmeticError {
                         message: alloc::format!(
-                            "#undefined: logical OR expects booleans (left={left_value:?}, right={right_value:?})"
+                            "#undefined: logical OR expects booleans (left={}, right={})",
+                            left_value.summary(),
+                            right_value.summary()
                         ),
                         pc: self.pc,
                     }),
@@ -336,7 +433,13 @@ impl RegoVM {
             AssertEq { left, right } => {
                 let a = self.get_register(left)?;
                 let b = self.get_register(right)?;
-                let passed = a != &Value::Undefined && b != &Value::Undefined && a == b;
+                let passed = a != &Value::Undefined
+                    && b != &Value::Undefined
+                    && self.compare_registers(left, right, true)?.is_eq();
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_assert_eq(left, right, passed);
+                }
                 self.handle_condition(passed)?;
                 Ok(InstructionOutcome::Continue)
             }
@@ -355,6 +458,10 @@ impl RegoVM {
                     },
                     GuardMode::NotUndefined => !matches!(value, Value::Undefined),
                 };
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_guard(program, register, mode, passed);
+                }
                 self.handle_condition(passed)?;
                 Ok(InstructionOutcome::Continue)
             }
@@ -389,11 +496,7 @@ impl RegoVM {
                 Ok(InstructionOutcome::Continue)
             }
             HostAwait { dest, arg, id } => {
-                let identifier = self
-                    .registers
-                    .get(usize::from(id))
-                    .cloned()
-                    .unwrap_or(Value::Undefined);
+                let identifier = self.get_register(id).cloned().unwrap_or(Value::Undefined);
                 if let Ok(name) = identifier.as_string() {
                     let name = name.as_ref();
                     if self.builtin_policy.is_disabled(name) {
@@ -419,17 +522,9 @@ impl RegoVM {
                     }),
                 }
             }
-            FunctionCall { params_index } => {
-                self.execute_function_call(params_index)?;
-                Ok(InstructionOutcome::Continue)
-            }
             Return { value } => {
                 let result = self.get_register(value)?.clone();
                 Ok(InstructionOutcome::Return(result))
-            }
-            CallRule { dest, rule_index } => {
-                self.execute_call_rule(dest, rule_index)?;
-                Ok(InstructionOutcome::Continue)
             }
             RuleInit {
                 result_reg,
@@ -457,6 +552,11 @@ impl RegoVM {
             ObjectSet { obj, key, value } => {
                 let key_value = self.get_register(key)?.clone();
                 let value_value = self.get_register(value)?.clone();
+                // The operands may alias `obj`, which the write replaces.
+                #[cfg(feature = "explanations")]
+                let emitted = self
+                    .explain_enabled()
+                    .then(|| (key_value.clone(), value_value.clone()));
 
                 // Take ownership so Rc refcount stays at 1 and make_mut is a no-op.
                 let mut obj_value = self.take_register(obj)?;
@@ -464,12 +564,16 @@ impl RegoVM {
                 if let Ok(obj_mut) = obj_value.as_object_mut() {
                     obj_mut.insert(key_value, value_value);
                     self.set_register(obj, obj_value)?;
+                    #[cfg(feature = "explanations")]
+                    if let Some((emitted_key, emitted_value)) = emitted {
+                        self.explain_emission(obj, Some(&emitted_key), &emitted_value);
+                    }
                 } else {
                     let offending = obj_value.clone();
                     self.set_register(obj, obj_value)?;
                     return Err(VmError::RegisterNotObject {
                         register: obj,
-                        value: offending,
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
@@ -553,7 +657,7 @@ impl RegoVM {
                         }
                     } else {
                         return Err(VmError::ObjectCreateInvalidTemplate {
-                            template: obj_value,
+                            template: obj_value.into(),
                             pc: self.pc,
                         });
                     }
@@ -610,7 +714,7 @@ impl RegoVM {
                     self.set_register(arr, arr_value)?;
                     return Err(VmError::RegisterNotArray {
                         register: arr,
-                        value: offending,
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
@@ -637,7 +741,7 @@ impl RegoVM {
                     self.set_register(arr, arr_value)?;
                     return Err(VmError::RegisterNotArray {
                         register: arr,
-                        value: offending,
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
@@ -684,6 +788,9 @@ impl RegoVM {
             }
             SetAdd { set, value } => {
                 let value_to_add = self.get_register(value)?.clone();
+                // The operand may alias `set`, which the write replaces.
+                #[cfg(feature = "explanations")]
+                let emitted = self.explain_enabled().then(|| value_to_add.clone());
 
                 // Take ownership so Rc refcount stays at 1 and make_mut is a no-op.
                 let mut set_value = self.take_register(set)?;
@@ -693,12 +800,16 @@ impl RegoVM {
                         set_mut.insert(value_to_add);
                     }
                     self.set_register(set, set_value)?;
+                    #[cfg(feature = "explanations")]
+                    if let Some(emitted_value) = emitted {
+                        self.explain_emission(set, None, &emitted_value);
+                    }
                 } else {
                     let offending = set_value.clone();
                     self.set_register(set, set_value)?;
                     return Err(VmError::RegisterNotSet {
                         register: set,
-                        value: offending,
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
@@ -739,21 +850,14 @@ impl RegoVM {
                 collection,
                 value,
             } => {
-                let value_to_check = self.get_register(value)?;
                 let collection_value = self.get_register(collection)?;
-
-                let result = match *collection_value {
-                    Value::Set(ref set_elements) => {
-                        Value::Bool(set_elements.contains(value_to_check))
-                    }
-                    Value::Array(ref array_items) => {
-                        Value::Bool(array_items.contains(value_to_check))
-                    }
-                    Value::Object(ref object_fields) => {
-                        Value::Bool(object_fields.values().any(|v| v == value_to_check))
-                    }
-                    _ => Value::Bool(false),
-                };
+                let value_value = self.get_register(value)?;
+                let result =
+                    if collection_value == &Value::Undefined || value_value == &Value::Undefined {
+                        Value::Undefined
+                    } else {
+                        Value::Bool(self.contains_registers(collection, value)?)
+                    };
 
                 self.set_register(dest, result)?;
                 Ok(InstructionOutcome::Continue)
@@ -813,6 +917,19 @@ impl RegoVM {
                 self.execute_loop_next(body_start, loop_end)?;
                 Ok(InstructionOutcome::Continue)
             }
+            AnyOfNext {
+                check,
+                result,
+                end_pc,
+            } => {
+                let val = self.get_register(check)?;
+                if matches!(val, Value::Bool(true)) {
+                    // Child succeeded — short-circuit.
+                    self.set_register(result, Value::Bool(true))?;
+                    self.pc = usize::from(end_pc);
+                }
+                Ok(InstructionOutcome::Continue)
+            }
             Halt {} => {
                 let result = self.get_register(0)?.clone();
                 Ok(InstructionOutcome::Return(result))
@@ -831,8 +948,7 @@ impl RegoVM {
             instruction @ (Instruction::PolicyCondition { .. }
             | Instruction::LogicalBlockStart { .. }
             | Instruction::LogicalBlockEnd { .. }
-            | Instruction::AllOfNext { .. }
-            | Instruction::AnyOfNext { .. }) => Err(VmError::UnhandledInstruction {
+            | Instruction::AllOfNext { .. }) => Err(VmError::UnhandledInstruction {
                 instruction: alloc::format!("{:?} requires the azure_policy feature", instruction),
                 pc: self.pc,
             }),
@@ -1082,19 +1198,6 @@ impl RegoVM {
                 }
                 Ok(InstructionOutcome::Continue)
             }
-            AnyOfNext {
-                check,
-                result,
-                end_pc,
-            } => {
-                let val = self.get_register(check)?;
-                if matches!(val, Value::Bool(true)) {
-                    // Child succeeded — short-circuit.
-                    self.set_register(result, Value::Bool(true))?;
-                    self.pc = usize::from(end_pc);
-                }
-                Ok(InstructionOutcome::Continue)
-            }
             LogicalBlockEnd { mode, result } => {
                 match mode {
                     LogicalBlockMode::AllOf => {
@@ -1154,10 +1257,6 @@ impl RegoVM {
                 self.set_register(params.dest, current_value)?;
                 Ok(InstructionOutcome::Continue)
             }
-            VirtualDataDocumentLookup { params_index } => {
-                self.execute_virtual_data_document_lookup(params_index)?;
-                Ok(InstructionOutcome::Continue)
-            }
             ComprehensionBegin { params_index } => {
                 let params = program
                     .instruction_data
@@ -1168,6 +1267,10 @@ impl RegoVM {
                         available: program.instruction_data.comprehension_begin_params.len(),
                     })?
                     .clone();
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_comprehension();
+                }
                 self.execute_comprehension_begin(&params)?;
                 Ok(InstructionOutcome::Continue)
             }

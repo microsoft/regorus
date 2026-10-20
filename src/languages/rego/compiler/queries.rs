@@ -17,12 +17,13 @@ use alloc::vec::Vec;
 impl<'a> Compiler<'a> {
     pub(super) fn compile_query(&mut self, query: &Query) -> Result<()> {
         self.push_scope();
+        let saved_roots = (self.current_input_register, self.current_data_register);
 
-        let result = {
-            let schedule = match &self.policy.inner.schedule {
+        let result = self.with_soft_assert_mode(false, |compiler| {
+            let schedule = match &compiler.policy.inner.schedule {
                 Some(s) => s
                     .queries
-                    .get_checked(self.current_module_index, query.qidx)
+                    .get_checked(compiler.current_module_index, query.qidx)
                     .map_err(|err| {
                         CompilerError::General {
                             message: format!("schedule out of bounds: {err}"),
@@ -40,9 +41,11 @@ impl<'a> Compiler<'a> {
                     .collect(),
                 None => query.stmts.iter().collect(),
             };
-            self.hoist_loops_and_compile_statements(&ordered_stmts)
-        };
+            compiler.hoist_loops_and_compile_statements(&ordered_stmts)
+        });
 
+        // A rejected filter can skip root loads in later statements or the yield.
+        (self.current_input_register, self.current_data_register) = saved_roots;
         self.pop_scope();
 
         result
@@ -152,7 +155,7 @@ impl<'a> Compiler<'a> {
             let value_register = match context.value_expr {
                 Some(expr) => self.compile_rego_expr(&expr)?,
                 None => {
-                    let value_reg = self.alloc_register();
+                    let value_reg = self.alloc_register()?;
                     self.emit_instruction(
                         Instruction::LoadBool {
                             dest: value_reg,
@@ -168,6 +171,25 @@ impl<'a> Compiler<'a> {
                 .key_expr
                 .map(|key_expr| self.compile_rego_expr(&key_expr))
                 .unwrap_or(Ok(value_register))?;
+
+            if matches!(context.context_type, ContextType::Rule(_)) {
+                self.emit_instruction(
+                    Instruction::Guard {
+                        register: value_register,
+                        mode: GuardMode::NotUndefined,
+                    },
+                    span,
+                );
+                if key_register != value_register {
+                    self.emit_instruction(
+                        Instruction::Guard {
+                            register: key_register,
+                            mode: GuardMode::NotUndefined,
+                        },
+                        span,
+                    );
+                }
+            }
 
             match context.context_type {
                 ContextType::Comprehension(ComprehensionType::Array) => {
@@ -262,7 +284,7 @@ impl<'a> Compiler<'a> {
                     compiler.compile_rego_expr_with_span(expr, expr.span(), false)
                 })?;
 
-                let negated_reg = self.alloc_register();
+                let negated_reg = self.alloc_register()?;
                 self.emit_instruction(
                     Instruction::Not {
                         dest: negated_reg,

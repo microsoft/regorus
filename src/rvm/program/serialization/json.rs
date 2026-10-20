@@ -16,6 +16,15 @@ use indexmap::IndexMap;
 impl Program {
     /// Serialize to JSON format with complete program information and proper field names
     pub fn serialize_json(&self) -> Result<String, String> {
+        self.validate_limits()?;
+        self.validate_serialization_depth()?;
+        // json! unwraps serialization errors, so convert fallible Value fields first.
+        let annotations = serde_json::to_value(&self.metadata.annotations)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let literals = serde_json::to_value(&self.literals)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let rule_tree = serde_json::to_value(&self.rule_tree)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
         let json_data = serde_json::json!({
             "metadata": {
                 "compiler_version": self.metadata.compiler_version,
@@ -27,7 +36,7 @@ impl Program {
                 "has_host_await": self.has_host_await,
                 "needs_recompilation": self.needs_recompilation,
                 "language": self.metadata.language,
-                "annotations": self.metadata.annotations
+                "annotations": annotations
             },
             "program_structure": {
                 "main_entry_point": self.main_entry_point,
@@ -46,13 +55,13 @@ impl Program {
                 "chained_index_params": self.instruction_data.chained_index_params,
                 "comprehension_begin_params": self.instruction_data.comprehension_begin_params
             },
-            "literals": self.literals,
+            "literals": literals,
             "builtin_info_table": self.builtin_info_table,
             "entry_points": self.entry_points,
             "sources": self.sources,
             "rule_infos": self.rule_infos,
             "instruction_spans": self.instruction_spans,
-            "rule_tree": self.rule_tree
+            "rule_tree": rule_tree
         });
 
         serde_json::to_string_pretty(&json_data)
@@ -61,8 +70,10 @@ impl Program {
 
     /// Deserialize program from JSON format
     pub fn deserialize_json(data: &str) -> Result<Program, String> {
-        let json_data: serde_json::Value =
-            serde_json::from_str(data).map_err(|e| format!("JSON parsing failed: {}", e))?;
+        // Leave room for the format envelope around independently bounded values.
+        let json_data =
+            crate::utils::json::from_str(data, crate::utils::depth::MAX_DEPTH.saturating_add(8))
+                .map_err(|e| format!("JSON parsing failed: {e}"))?;
 
         let metadata = json_data
             .get("metadata")
@@ -160,7 +171,9 @@ impl Program {
 
         let literals: Vec<Value> = json_data
             .get("literals")
-            .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|e| format!("Literals deserialization failed: {e}"))?
             .unwrap_or_default();
 
         let builtin_info_table: Vec<BuiltinInfo> = json_data
@@ -190,7 +203,9 @@ impl Program {
 
         let rule_tree: Value = json_data
             .get("rule_tree")
-            .map(|v| serde_json::from_value(v.clone()).unwrap_or_else(|_| Value::new_object()))
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|e| format!("Rule tree deserialization failed: {e}"))?
             .unwrap_or_else(Value::new_object);
 
         let mut program = Program {
@@ -231,10 +246,46 @@ impl Program {
             program.recompute_host_await_presence();
         }
 
+        program.validate_limits()?;
+        program.validate_serialization_depth()?;
         if !program.builtin_info_table.is_empty() {
             let _ = program.initialize_resolved_builtins();
         }
 
         Ok(program)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn deep_program_values_return_serialization_errors_without_panicking() {
+        for field in 0..3 {
+            for depth in [32, 33, 64, 65] {
+                let mut value = Value::Null;
+                for _ in 0..depth {
+                    value = Value::from(vec![value]);
+                }
+                let mut program = Program::new();
+                match field {
+                    0 => program.literals.push(value),
+                    1 => program.rule_tree = value,
+                    _ => {
+                        program.metadata.annotations.insert("deep".into(), value);
+                    }
+                }
+                let result = program.serialize_json();
+                if depth == 32 {
+                    assert!(result.is_ok(), "depth {depth} failed");
+                } else {
+                    assert!(
+                        matches!(result, Err(error) if error.contains("supported nesting limit 32"))
+                    );
+                }
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@
 )] // value helpers index paths directly for performance
 
 mod array;
+mod dom;
 mod object;
 mod set;
 
@@ -19,11 +20,12 @@ mod set;
 mod interning;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[allow(unused_imports)] // surface for downstream PRs
 pub use array::{Array, ArrayCursor, ArrayIntoIter, ArrayIter, ArrayIterMut};
 pub use object::{IntoIter, Iter, IterMut, Object};
+pub(crate) use set::Iter as SetIter;
 #[allow(unused_imports)] // surface for downstream PRs
 pub use set::Set;
 
@@ -37,7 +39,11 @@ use crate::number::Number;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+use core::cell::Cell;
 use core::fmt;
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+use core::marker::PhantomData;
 use core::ops;
 
 use core::convert::AsRef;
@@ -60,7 +66,19 @@ use crate::*;
 ///    - [`Value::Number`] has at least 100 digits of precision for computations.
 ///
 /// Value can be efficiently cloned due to the use of reference counting.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Container release, comparisons, Debug formatting, and JSON output through
+/// [`Display`](fmt::Display) and [`Value::to_json_str`] use iterative traversal.
+/// Generic serde serialization accepts up to 64 simultaneously active Regorus array,
+/// set, or object serializers (inclusive), counting a directly serialized container
+/// as well. Scalars consume no budget. Non-string object keys use iterative JSON
+/// encoding and consume no callback budget. This is not a Value nesting/admission
+/// limit and does not restrict the iterative output methods above. Stack use by
+/// the surrounding caller and serializer remains implementation-dependent.
+///
+/// Generic serde deserialization and the JSON/YAML text readers accept up to
+/// 32 nested containers, including structured keys. `Value::from(dom)` for an
+/// owned JSON/YAML DOM uses iterative traversal instead of this reader limit.
+#[derive(Clone)]
 pub enum Value {
     /// JSON null.
     Null,
@@ -92,6 +110,797 @@ pub enum Value {
     Undefined,
 }
 
+// Drain final owners explicitly. `into_inner` also handles concurrent Arc
+// releases: exactly one caller receives the payload, unlike try_unwrap().ok().
+// Iterator continuations bound scratch space by depth rather than container width;
+// exhausted iterators are released before descending into their final child.
+enum ReleaseFrame {
+    Value(Value),
+    Array(ArrayIntoIter),
+    Set(set::IntoIter),
+    Object(IntoIter),
+}
+
+fn release_values(first: ReleaseFrame) {
+    let mut pending = Vec::new();
+    let mut current = Some(first);
+    while let Some(frame) = current.take().or_else(|| pending.pop()) {
+        match frame {
+            ReleaseFrame::Value(value) => match value {
+                Value::Array(a) => {
+                    if let Some(a) = Rc::into_inner(a) {
+                        current = Some(ReleaseFrame::Array(a.into_iter()));
+                    }
+                }
+                Value::Set(s) => {
+                    if let Some(s) = Rc::into_inner(s) {
+                        current = Some(ReleaseFrame::Set(s.into_iter()));
+                    }
+                }
+                Value::Object(o) => {
+                    if let Some(o) = Rc::into_inner(o) {
+                        current = Some(ReleaseFrame::Object(o.into_iter()));
+                    }
+                }
+                _ => {}
+            },
+            ReleaseFrame::Array(mut iter) => {
+                if let Some(value) = iter.next() {
+                    current = Some(ReleaseFrame::Value(value));
+                    if iter.len() != 0 {
+                        pending.push(ReleaseFrame::Array(iter));
+                    }
+                }
+            }
+            ReleaseFrame::Set(mut iter) => {
+                if let Some(value) = iter.next() {
+                    current = Some(ReleaseFrame::Value(value));
+                    if iter.len() != 0 {
+                        pending.push(ReleaseFrame::Set(iter));
+                    }
+                }
+            }
+            ReleaseFrame::Object(mut iter) => {
+                if let Some((key, value)) = iter.next() {
+                    if iter.len() != 0 {
+                        pending.push(ReleaseFrame::Object(iter));
+                    }
+                    pending.push(ReleaseFrame::Value(value));
+                    current = Some(ReleaseFrame::Value(key));
+                }
+            }
+        }
+    }
+}
+
+enum CompareFrame<'a> {
+    Value(&'a Value, &'a Value),
+    Array(ArrayIter<'a>, ArrayIter<'a>),
+    Set(set::Iter<'a>, set::Iter<'a>),
+    Object(Iter<'a>, Iter<'a>),
+}
+
+fn compare_values(first: CompareFrame<'_>, equality: Option<bool>) -> core::cmp::Ordering {
+    match compare_frames(first, equality, &mut || {
+        Ok::<(), core::convert::Infallible>(())
+    }) {
+        Ok(order) => order,
+        Err(never) => match never {},
+    }
+}
+
+#[cfg(feature = "rvm")]
+pub(crate) fn compare_unchecked(
+    left: &Value,
+    right: &Value,
+    equality: bool,
+) -> core::cmp::Ordering {
+    compare_values(CompareFrame::Value(left, right), equality.then_some(true))
+}
+
+#[cfg(feature = "rvm")]
+pub(crate) fn compare_checked<E>(
+    left: &Value,
+    right: &Value,
+    equality: bool,
+    checkpoint: &mut impl FnMut() -> core::result::Result<(), E>,
+) -> core::result::Result<core::cmp::Ordering, E> {
+    compare_frames(CompareFrame::Value(left, right), Some(equality), checkpoint)
+}
+
+fn compare_frames<E>(
+    first: CompareFrame<'_>,
+    equality: Option<bool>,
+    checkpoint: &mut impl FnMut() -> core::result::Result<(), E>,
+) -> core::result::Result<core::cmp::Ordering, E> {
+    use core::cmp::Ordering;
+    let mut pending = Vec::new();
+    let mut current = Some(first);
+    while let Some(frame) = current.take().or_else(|| pending.pop()) {
+        checkpoint()?;
+        let order = match frame {
+            CompareFrame::Value(a, b) => match (a, b) {
+                (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => {
+                    Ordering::Equal
+                }
+                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                (Value::Number(a), Value::Number(b)) => a.cmp(b),
+                (Value::String(a), Value::String(b)) => {
+                    if equality.is_none() {
+                        a.cmp(b)
+                    } else if Rc::ptr_eq(a, b) {
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        return Ok(Ordering::Less);
+                    } else {
+                        for (a, b) in a.as_bytes().chunks(256).zip(b.as_bytes().chunks(256)) {
+                            checkpoint()?;
+                            let order = a.cmp(b);
+                            if !order.is_eq() {
+                                return Ok(order);
+                            }
+                        }
+                        a.len().cmp(&b.len())
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        return Ok(Ordering::Less);
+                    } else {
+                        pending.push(CompareFrame::Array(a.iter(), b.iter()));
+                        Ordering::Equal
+                    }
+                }
+                (Value::Set(a), Value::Set(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        return Ok(Ordering::Less);
+                    } else {
+                        pending.push(CompareFrame::Set(a.iter_sorted(), b.iter_sorted()));
+                        Ordering::Equal
+                    }
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        return Ok(Ordering::Less);
+                    } else {
+                        pending.push(CompareFrame::Object(a.iter_sorted(), b.iter_sorted()));
+                        Ordering::Equal
+                    }
+                }
+                _ => value_rank(a).cmp(&value_rank(b)),
+            },
+            CompareFrame::Array(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    pending.push(CompareFrame::Array(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Set(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    pending.push(CompareFrame::Set(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Object(mut a, mut b) => match (a.next(), b.next()) {
+                (Some((ak, av)), Some((bk, bv))) => {
+                    pending.push(CompareFrame::Object(a, b));
+                    pending.push(CompareFrame::Value(av, bv));
+                    pending.push(CompareFrame::Value(ak, bk));
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+        };
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// An owned policy value with bounded diagnostic Display and Debug formatting.
+///
+/// The original value is retained for explicit inspection. This type does not
+/// guarantee PII redaction.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DiagnosticValue(Value);
+
+impl DiagnosticValue {
+    /// Borrow the original, unsummarized value.
+    pub const fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    /// Recover the original, unsummarized value.
+    pub fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+impl From<Value> for DiagnosticValue {
+    fn from(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for DiagnosticValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.diagnostic().fmt(f)
+    }
+}
+
+impl fmt::Debug for DiagnosticValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+pub(crate) struct ValueSummary<'a>(&'a Value);
+pub(crate) struct ValueDiagnostic<'a>(&'a Value);
+
+impl Value {
+    pub(crate) const fn summary(&self) -> ValueSummary<'_> {
+        ValueSummary(self)
+    }
+
+    pub(crate) const fn diagnostic(&self) -> ValueDiagnostic<'_> {
+        ValueDiagnostic(self)
+    }
+}
+
+impl fmt::Display for ValueDiagnostic<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Null | Value::Bool(_) | Value::Undefined => self.0.fmt(f),
+            Value::Number(Number::Int(_) | Number::UInt(_) | Number::Float(_)) => self.0.fmt(f),
+            Value::String(s) if s.len() <= 64 => self.0.fmt(f),
+            _ => self.0.summary().fmt(f),
+        }
+    }
+}
+
+impl fmt::Display for ValueSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Null => f.write_str("Null"),
+            Value::Bool(_) => f.write_str("Bool"),
+            Value::Number(_) => f.write_str("Number"),
+            Value::String(s) => write!(f, "String(bytes={})", s.len()),
+            Value::Array(a) => write!(f, "Array(len={})", a.len()),
+            Value::Set(s) => write!(f, "Set(len={})", s.len()),
+            Value::Object(o) => write!(f, "Object(len={})", o.len()),
+            Value::Undefined => f.write_str("Undefined"),
+        }
+    }
+}
+
+const fn value_rank(value: &Value) -> u8 {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Set(_) => 5,
+        Value::Object(_) => 6,
+        Value::Undefined => 7,
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        compare_values(CompareFrame::Value(self, other), Some(true)).is_eq()
+    }
+}
+
+impl Eq for Value {}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        compare_values(CompareFrame::Value(self, other), None)
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+enum JsonFrame<'a> {
+    Value(&'a Value, Option<usize>),
+    Array(ArrayIter<'a>, Option<usize>, bool),
+    Set(set::Iter<'a>, Option<usize>, bool),
+    Object(Iter<'a>, Option<usize>, bool),
+    Key(&'a Value),
+    EndKey(Vec<u8>),
+    Text(&'static str),
+    QueryResults(&'a QueryResults),
+    Results(core::slice::Iter<'a, QueryResult>, bool),
+    Result(&'a QueryResult),
+    Expressions(core::slice::Iter<'a, Expression>, bool),
+    Expression(&'a Expression),
+    ExpressionMetadata(&'a Expression),
+}
+
+struct JsonOutput<'a, E> {
+    bytes: Vec<u8>,
+    checkpoint: &'a mut dyn FnMut() -> core::result::Result<(), E>,
+    #[cfg(feature = "std")]
+    error: Option<E>,
+}
+
+impl<E: From<anyhow::Error>> JsonOutput<'_, E> {
+    fn append(&mut self, bytes: &[u8]) -> core::result::Result<(), E> {
+        for chunk in bytes.chunks(4096) {
+            (self.checkpoint)()?;
+            let needed = self
+                .bytes
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| anyhow::anyhow!("JSON output capacity overflow"))?;
+            if needed > self.bytes.capacity() {
+                let growing = needed.max(self.bytes.capacity().saturating_mul(2));
+                #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+                let growing = {
+                    use crate::utils::limits::check_memory_allocation;
+                    if check_memory_allocation(growing).is_ok() {
+                        growing
+                    } else {
+                        check_memory_allocation(needed).map_err(anyhow::Error::new)?;
+                        needed
+                    }
+                };
+                self.bytes
+                    .try_reserve_exact(growing.saturating_sub(self.bytes.len()))
+                    .map_err(anyhow::Error::new)?;
+                (self.checkpoint)()?;
+            }
+            self.bytes.extend_from_slice(chunk);
+            (self.checkpoint)()?;
+        }
+        Ok(())
+    }
+
+    fn indent(&mut self, depth: Option<usize>) -> core::result::Result<(), E> {
+        if let Some(depth) = depth {
+            self.append(b"\n")?;
+            let mut remaining = depth
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("JSON indentation size overflow"))?;
+            const SPACES: [u8; 128] = [b' '; 128];
+            while remaining != 0 {
+                let count = remaining.min(SPACES.len());
+                self.append(&SPACES[..count])?;
+                remaining = remaining.saturating_sub(count);
+            }
+        }
+        Ok(())
+    }
+
+    fn scalar<T: Serialize + ?Sized>(&mut self, value: &T) -> core::result::Result<(), E> {
+        #[cfg(feature = "std")]
+        {
+            let result = value.serialize(&mut serde_json::Serializer::new(&mut *self));
+            if let Some(error) = self.error.take() {
+                return Err(error);
+            }
+            result.map_err(anyhow::Error::new)?;
+            Ok(())
+        }
+        // serde_json does not expose its writer-based Serializer without std.
+        #[cfg(not(feature = "std"))]
+        {
+            self.append(&serde_json::to_vec(value).map_err(anyhow::Error::new)?)
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<E: From<anyhow::Error>> std::io::Write for JsonOutput<'_, E> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.append(bytes).map_err(|error| {
+            self.error = Some(error);
+            std::io::Error::other("JSON output resource failure")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Value {
+    // Keep JSON-specific traversal independent of serde's recursive callbacks.
+    // Key frames capture JSON before quoting non-string object keys, including
+    // objects whose keys themselves contain non-string keys.
+    pub(crate) fn json_string(&self, pretty: bool) -> Result<String> {
+        self.json_string_with_checkpoint(pretty, &mut || {
+            crate::utils::limits::enforce_memory_limit().map_err(anyhow::Error::new)
+        })
+    }
+
+    fn json_string_with_checkpoint<E: From<anyhow::Error>>(
+        &self,
+        pretty: bool,
+        checkpoint: &mut dyn FnMut() -> core::result::Result<(), E>,
+    ) -> core::result::Result<String, E> {
+        Self::json_frames_with_checkpoint(JsonFrame::Value(self, pretty.then_some(0)), checkpoint)
+    }
+
+    fn json_frames_with_checkpoint<E: From<anyhow::Error>>(
+        first: JsonFrame<'_>,
+        checkpoint: &mut dyn FnMut() -> core::result::Result<(), E>,
+    ) -> core::result::Result<String, E> {
+        let mut output = JsonOutput {
+            bytes: Vec::new(),
+            checkpoint,
+            #[cfg(feature = "std")]
+            error: None,
+        };
+        let mut pending = vec![first];
+        while let Some(frame) = pending.pop() {
+            (output.checkpoint)()?;
+            match frame {
+                JsonFrame::Value(value, depth) => match value {
+                    Value::Array(a) => {
+                        output.append(b"[")?;
+                        pending.push(JsonFrame::Array(a.iter(), depth, true));
+                    }
+                    Value::Set(s) => {
+                        output.append(b"[")?;
+                        pending.push(JsonFrame::Set(s.iter_sorted(), depth, true));
+                    }
+                    Value::Object(o) => {
+                        output.append(b"{")?;
+                        pending.push(JsonFrame::Object(o.iter_sorted(), depth, true));
+                    }
+                    _ => output.scalar(value)?,
+                },
+                JsonFrame::Array(mut iter, depth, first) => {
+                    if let Some(value) = iter.next() {
+                        if !first {
+                            output.append(b",")?;
+                        }
+                        let child_depth = depth.map(|d| d.saturating_add(1));
+                        output.indent(child_depth)?;
+                        pending.push(JsonFrame::Array(iter, depth, false));
+                        pending.push(JsonFrame::Value(value, child_depth));
+                    } else {
+                        if !first {
+                            output.indent(depth)?;
+                        }
+                        output.append(b"]")?;
+                    }
+                }
+                JsonFrame::Set(mut iter, depth, first) => {
+                    if let Some(value) = iter.next() {
+                        if !first {
+                            output.append(b",")?;
+                        }
+                        let child_depth = depth.map(|d| d.saturating_add(1));
+                        output.indent(child_depth)?;
+                        pending.push(JsonFrame::Set(iter, depth, false));
+                        pending.push(JsonFrame::Value(value, child_depth));
+                    } else {
+                        if !first {
+                            output.indent(depth)?;
+                        }
+                        output.append(b"]")?;
+                    }
+                }
+                JsonFrame::Object(mut iter, depth, first) => {
+                    if let Some((key, value)) = iter.next() {
+                        if !first {
+                            output.append(b",")?;
+                        }
+                        let child_depth = depth.map(|d| d.saturating_add(1));
+                        output.indent(child_depth)?;
+                        pending.push(JsonFrame::Object(iter, depth, false));
+                        pending.push(JsonFrame::Value(value, child_depth));
+                        pending.push(JsonFrame::Text(if depth.is_some() { ": " } else { ":" }));
+                        pending.push(JsonFrame::Key(key));
+                    } else {
+                        if !first {
+                            output.indent(depth)?;
+                        }
+                        output.append(b"}")?;
+                    }
+                }
+                JsonFrame::Key(Value::String(key)) => {
+                    output.scalar(key)?;
+                }
+                JsonFrame::Key(key) => {
+                    pending.push(JsonFrame::EndKey(core::mem::take(&mut output.bytes)));
+                    pending.push(JsonFrame::Value(key, None));
+                }
+                JsonFrame::EndKey(parent) => {
+                    let key = String::from_utf8(core::mem::take(&mut output.bytes))
+                        .map_err(anyhow::Error::new)?;
+                    output.bytes = parent;
+                    output.scalar(&key)?;
+                }
+                JsonFrame::Text(text) => output.append(text.as_bytes())?,
+                // Query wrappers keep Serde's field order and omit-empty rules;
+                // their Value fields share the iterative encoder and resource checks.
+                JsonFrame::QueryResults(results) => {
+                    output.append(b"{")?;
+                    if results.result.is_empty() {
+                        output.append(b"}")?;
+                    } else {
+                        output.indent(Some(1))?;
+                        output.append(b"\"result\": [")?;
+                        pending.push(JsonFrame::Text("\n}"));
+                        pending.push(JsonFrame::Results(results.result.iter(), true));
+                    }
+                }
+                JsonFrame::Results(mut iter, first) => {
+                    if let Some(result) = iter.next() {
+                        if !first {
+                            output.append(b",")?;
+                        }
+                        output.indent(Some(2))?;
+                        pending.push(JsonFrame::Results(iter, false));
+                        pending.push(JsonFrame::Result(result));
+                    } else {
+                        if !first {
+                            output.indent(Some(1))?;
+                        }
+                        output.append(b"]")?;
+                    }
+                }
+                JsonFrame::Result(result) => {
+                    output.append(b"{")?;
+                    output.indent(Some(3))?;
+                    output.append(b"\"expressions\": [")?;
+                    pending.push(JsonFrame::Text("\n    }"));
+                    if !result.bindings.is_empty_object() {
+                        pending.push(JsonFrame::Value(&result.bindings, Some(3)));
+                        pending.push(JsonFrame::Text(",\n      \"bindings\": "));
+                    }
+                    pending.push(JsonFrame::Expressions(result.expressions.iter(), true));
+                }
+                JsonFrame::Expressions(mut iter, first) => {
+                    if let Some(expression) = iter.next() {
+                        if !first {
+                            output.append(b",")?;
+                        }
+                        output.indent(Some(4))?;
+                        pending.push(JsonFrame::Expressions(iter, false));
+                        pending.push(JsonFrame::Expression(expression));
+                    } else {
+                        if !first {
+                            output.indent(Some(3))?;
+                        }
+                        output.append(b"]")?;
+                    }
+                }
+                JsonFrame::Expression(expression) => {
+                    output.append(b"{")?;
+                    output.indent(Some(5))?;
+                    output.append(b"\"value\": ")?;
+                    pending.push(JsonFrame::ExpressionMetadata(expression));
+                    pending.push(JsonFrame::Value(&expression.value, Some(5)));
+                }
+                JsonFrame::ExpressionMetadata(expression) => {
+                    output.append(b",")?;
+                    output.indent(Some(5))?;
+                    output.append(b"\"text\": ")?;
+                    output.scalar(expression.text.as_ref())?;
+                    output.append(b",")?;
+                    output.indent(Some(5))?;
+                    output.append(b"\"location\": {")?;
+                    output.indent(Some(6))?;
+                    output.append(b"\"row\": ")?;
+                    output.scalar(&expression.location.row)?;
+                    output.append(b",")?;
+                    output.indent(Some(6))?;
+                    output.append(b"\"col\": ")?;
+                    output.scalar(&expression.location.col)?;
+                    output.indent(Some(5))?;
+                    output.append(b"}")?;
+                    output.indent(Some(4))?;
+                    output.append(b"}")?;
+                }
+            }
+        }
+        String::from_utf8(output.bytes)
+            .map_err(anyhow::Error::new)
+            .map_err(E::from)
+    }
+}
+
+pub(crate) fn query_results_to_json(results: &QueryResults) -> Result<String> {
+    Value::json_frames_with_checkpoint(JsonFrame::QueryResults(results), &mut || {
+        crate::utils::limits::enforce_memory_limit().map_err(anyhow::Error::new)
+    })
+}
+
+enum DebugFrame<'a> {
+    Value(&'a Value),
+    Array(ArrayIter<'a>, bool),
+    Set(set::Iter<'a>, bool),
+    Object(Iter<'a>, bool),
+    Text(&'static str),
+    EndTuple,
+}
+
+fn debug_indent(f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    for _ in 0..depth {
+        f.write_str("    ")?;
+    }
+    Ok(())
+}
+
+fn debug_leaf(
+    name: &str,
+    value: &dyn fmt::Debug,
+    depth: usize,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    struct Leaf<'a>(&'a str, &'a dyn fmt::Debug);
+    impl fmt::Debug for Leaf<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple(self.0).field(self.1).finish()
+        }
+    }
+    if !f.alternate() {
+        return fmt::Debug::fmt(&Leaf(name, value), f);
+    }
+    let text = format!("{:#?}", Leaf(name, value));
+    for (index, line) in text.split('\n').enumerate() {
+        if index != 0 {
+            f.write_str("\n")?;
+            debug_indent(f, depth)?;
+        }
+        f.write_str(line)?;
+    }
+    Ok(())
+}
+
+fn debug_values(first: DebugFrame<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let pretty = f.alternate();
+    let mut pending = vec![(first, 0_usize)];
+    while let Some((frame, depth)) = pending.pop() {
+        match frame {
+            DebugFrame::Value(value) => match value {
+                Value::Null => f.write_str("Null")?,
+                Value::Undefined => f.write_str("Undefined")?,
+                Value::Bool(v) => debug_leaf("Bool", v, depth, f)?,
+                Value::Number(v) => debug_leaf("Number", v, depth, f)?,
+                Value::String(v) => debug_leaf("String", v, depth, f)?,
+                Value::Array(a) => {
+                    f.write_str("Array(")?;
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::EndTuple, depth));
+                    pending.push((DebugFrame::Array(a.iter(), true), child_depth));
+                }
+                Value::Set(s) => {
+                    f.write_str("Set(")?;
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::EndTuple, depth));
+                    pending.push((DebugFrame::Set(s.iter_sorted(), true), child_depth));
+                }
+                Value::Object(o) => {
+                    f.write_str("Object(")?;
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::EndTuple, depth));
+                    pending.push((DebugFrame::Object(o.iter_sorted(), true), child_depth));
+                }
+            },
+            DebugFrame::Array(mut iter, first) => {
+                if first {
+                    f.write_str("[")?;
+                }
+                if let Some(value) = iter.next() {
+                    if !first {
+                        f.write_str(if pretty { "," } else { ", " })?;
+                    }
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::Array(iter, false), depth));
+                    pending.push((DebugFrame::Value(value), child_depth));
+                } else {
+                    if pretty && !first {
+                        f.write_str(",\n")?;
+                        debug_indent(f, depth)?;
+                    }
+                    f.write_str("]")?;
+                }
+            }
+            DebugFrame::Set(mut iter, first) => {
+                if first {
+                    f.write_str("{")?;
+                }
+                if let Some(value) = iter.next() {
+                    if !first {
+                        f.write_str(if pretty { "," } else { ", " })?;
+                    }
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::Set(iter, false), depth));
+                    pending.push((DebugFrame::Value(value), child_depth));
+                } else {
+                    if pretty && !first {
+                        f.write_str(",\n")?;
+                        debug_indent(f, depth)?;
+                    }
+                    f.write_str("}")?;
+                }
+            }
+            DebugFrame::Object(mut iter, first) => {
+                if first {
+                    f.write_str("{")?;
+                }
+                if let Some((key, value)) = iter.next() {
+                    if !first {
+                        f.write_str(if pretty { "," } else { ", " })?;
+                    }
+                    let child_depth = depth.saturating_add(1);
+                    if pretty {
+                        f.write_str("\n")?;
+                        debug_indent(f, child_depth)?;
+                    }
+                    pending.push((DebugFrame::Object(iter, false), depth));
+                    pending.push((DebugFrame::Value(value), child_depth));
+                    pending.push((DebugFrame::Text(": "), child_depth));
+                    pending.push((DebugFrame::Value(key), child_depth));
+                } else {
+                    if pretty && !first {
+                        f.write_str(",\n")?;
+                        debug_indent(f, depth)?;
+                    }
+                    f.write_str("}")?;
+                }
+            }
+            DebugFrame::Text(text) => f.write_str(text)?,
+            DebugFrame::EndTuple => {
+                if pretty {
+                    f.write_str(",\n")?;
+                    debug_indent(f, depth)?;
+                }
+                f.write_str(")")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_values(DebugFrame::Value(self), f)
+    }
+}
+
 #[inline]
 fn enforce_limit_anyhow() -> Result<()> {
     crate::utils::limits::check_memory_limit_if_needed().map_err(|err| anyhow!(err))
@@ -99,7 +908,128 @@ fn enforce_limit_anyhow() -> Result<()> {
 
 #[inline]
 fn enforce_limit_for<E: DeError>() -> core::result::Result<(), E> {
-    crate::utils::limits::check_memory_limit_if_needed().map_err(|err| E::custom(err.to_string()))
+    crate::utils::limits::check_memory_limit_if_needed().map_err(|err| {
+        #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+        record_resume_deserialization_limit_error(err);
+        E::custom(err.to_string())
+    })
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+#[derive(Clone, Copy)]
+struct ResumeDeserializationLimitErrorCaptureState {
+    active: bool,
+    error: Option<crate::utils::limits::LimitError>,
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+std::thread_local! {
+    static RESUME_DESERIALIZATION_LIMIT_ERROR_CAPTURE: Cell<ResumeDeserializationLimitErrorCaptureState> =
+        const {
+            Cell::new(ResumeDeserializationLimitErrorCaptureState {
+                active: false,
+                error: None,
+            })
+        };
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+struct ResumeDeserializationLimitErrorCapture {
+    previous: ResumeDeserializationLimitErrorCaptureState,
+    _thread_bound: PhantomData<alloc::rc::Rc<()>>,
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+impl ResumeDeserializationLimitErrorCapture {
+    fn new() -> Self {
+        let previous = RESUME_DESERIALIZATION_LIMIT_ERROR_CAPTURE.with(|capture| {
+            let previous = capture.get();
+            capture.set(ResumeDeserializationLimitErrorCaptureState {
+                active: true,
+                error: None,
+            });
+            previous
+        });
+        Self {
+            previous,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    fn take(_capture: &Self) -> Option<crate::utils::limits::LimitError> {
+        RESUME_DESERIALIZATION_LIMIT_ERROR_CAPTURE.with(|capture| {
+            let mut state = capture.get();
+            let error = state.error.take();
+            capture.set(state);
+            error
+        })
+    }
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+impl Drop for ResumeDeserializationLimitErrorCapture {
+    fn drop(&mut self) {
+        RESUME_DESERIALIZATION_LIMIT_ERROR_CAPTURE.with(|capture| capture.set(self.previous));
+    }
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+fn record_resume_deserialization_limit_error(error: crate::utils::limits::LimitError) {
+    RESUME_DESERIALIZATION_LIMIT_ERROR_CAPTURE.with(|capture| {
+        let mut state = capture.get();
+        if state.active && state.error.is_none() {
+            state.error = Some(error);
+            capture.set(state);
+        }
+    });
+}
+
+const MAX_SERIALIZATION_CONTAINERS: usize = 64;
+
+pub(crate) struct SerializeWithBudget<'a, T> {
+    value: &'a T,
+    remaining: usize,
+    limit_error: Option<&'a core::cell::Cell<Option<crate::LimitError>>>,
+}
+
+fn serialization_child_budget<E: serde::ser::Error>(
+    remaining: usize,
+    limit_error: Option<&core::cell::Cell<Option<crate::LimitError>>>,
+) -> Result<usize, E> {
+    remaining.checked_sub(1).ok_or_else(|| {
+        let error = crate::LimitError::SerializationDepthExceeded {
+            limit: MAX_SERIALIZATION_CONTAINERS,
+        };
+        if let Some(witness) = limit_error {
+            if witness.get().is_none() {
+                witness.set(Some(error));
+            }
+        }
+        E::custom(error)
+    })
+}
+
+// Serde's custom errors erase their source type. Keep a per-call witness so
+// builtins can restore resource-error identity without parsing error strings.
+pub(crate) fn serialize_with_limits<T, E>(
+    value: &Value,
+    serialize: impl FnOnce(&SerializeWithBudget<'_, Value>) -> Result<T, E>,
+) -> Result<T>
+where
+    E: core::error::Error + Send + Sync + 'static,
+{
+    let limit_error = core::cell::Cell::new(None);
+    let value = SerializeWithBudget {
+        value,
+        remaining: MAX_SERIALIZATION_CONTAINERS,
+        limit_error: Some(&limit_error),
+    };
+    let result = serialize(&value);
+    if let Some(error) = limit_error.get() {
+        Err(anyhow!(error))
+    } else {
+        result.map_err(anyhow::Error::new)
+    }
 }
 
 #[doc(hidden)]
@@ -108,18 +1038,40 @@ impl Serialize for Value {
     where
         S: Serializer,
     {
-        match self {
+        SerializeWithBudget {
+            value: self,
+            remaining: MAX_SERIALIZATION_CONTAINERS,
+            limit_error: None,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for SerializeWithBudget<'_, Value> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.value {
             Value::Null => serializer.serialize_unit(),
             Value::Bool(b) => serializer.serialize_bool(*b),
             Value::String(s) => serializer.serialize_str(s.as_ref()),
             Value::Number(n) => n.serialize(serializer),
-            Value::Array(a) => a.serialize(serializer),
-            // Delegate to the Object/Set serializers — single canonical path,
-            // handles non-string-key stringification internally.
-            Value::Object(fields) => fields.serialize(serializer),
-
-            // display set as an array
-            Value::Set(s) => s.serialize(serializer),
+            Value::Array(a) => SerializeWithBudget {
+                value: a.as_ref(),
+                remaining: self.remaining,
+                limit_error: self.limit_error,
+            }
+            .serialize(serializer),
+            Value::Object(fields) => SerializeWithBudget {
+                value: fields.as_ref(),
+                remaining: self.remaining,
+                limit_error: self.limit_error,
+            }
+            .serialize(serializer),
+            Value::Set(s) => SerializeWithBudget {
+                value: s.as_ref(),
+                remaining: self.remaining,
+                limit_error: self.limit_error,
+            }
+            .serialize(serializer),
 
             // display undefined as a special string
             Value::Undefined => serializer.serialize_str("<undefined>"),
@@ -127,9 +1079,37 @@ impl Serialize for Value {
     }
 }
 
-struct ValueVisitor;
+struct ValueVisitor<'a>(ValueSeed<'a>);
 
-impl<'de> Visitor<'de> for ValueVisitor {
+#[derive(Clone, Copy)]
+pub(crate) struct ValueSeed<'a>(
+    pub(crate) usize,
+    pub(crate) Option<&'a core::cell::Cell<bool>>,
+);
+
+impl<'a> ValueSeed<'a> {
+    fn child<E: de::Error>(self) -> Result<Self, E> {
+        match crate::utils::depth::descend(self.0) {
+            Ok(remaining) => Ok(Self(remaining, self.1)),
+            Err(error) => {
+                if let Some(exceeded) = self.1 {
+                    exceeded.set(true);
+                }
+                Err(E::custom(error))
+            }
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor(self))
+    }
+}
+
+impl<'de> Visitor<'de> for ValueVisitor<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -161,7 +1141,8 @@ impl<'de> Visitor<'de> for ValueVisitor {
     where
         D: Deserializer<'de>,
     {
-        Value::deserialize(deserializer)
+        use serde::de::DeserializeSeed as _;
+        self.0.child::<D::Error>()?.deserialize(deserializer)
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
@@ -226,8 +1207,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
     where
         V: SeqAccess<'de>,
     {
+        let seed = self.0.child::<V::Error>()?;
         let mut arr = vec![];
-        while let Some(v) = visitor.next_element()? {
+        while let Some(v) = visitor.next_element_seed(seed)? {
             arr.push(v);
             // Enforce allocator limit while expanding a deserialized array.
             enforce_limit_for::<V::Error>()?;
@@ -239,7 +1221,27 @@ impl<'de> Visitor<'de> for ValueVisitor {
     where
         V: MapAccess<'de>,
     {
-        if let Some((key, value)) = visitor.next_entry()? {
+        if self.0 .0 == 0 {
+            if let Some(exceeded) = self.0 .1 {
+                exceeded.set(true);
+            }
+            // serde_json presents arbitrary-precision numeric scalars as a
+            // private one-field map. Read only scalar callbacks at this boundary.
+            if visitor.next_key::<String>()?.as_deref() == Some("$serde_json::private::Number") {
+                let text = visitor.next_value::<String>()?;
+                let number = Number::from_str(&text)
+                    .map_err(|_| V::Error::custom("failed to read big number"))?;
+                if let Some(exceeded) = self.0 .1 {
+                    exceeded.set(false);
+                }
+                return Ok(Value::from(number));
+            }
+            return Err(V::Error::custom(crate::utils::depth::DepthExceeded(
+                crate::utils::depth::MAX_DEPTH,
+            )));
+        }
+        let seed = self.0.child::<V::Error>()?;
+        if let Some((key, value)) = visitor.next_entry_seed(seed, seed)? {
             if let (Value::String(k), Value::String(v)) = (&key, &value) {
                 if k.as_ref() == "$serde_json::private::Number" {
                     match Number::from_str(v) {
@@ -252,7 +1254,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
             map.insert(intern_object_key(key), value);
             // Enforce allocator limit while expanding a deserialized object.
             enforce_limit_for::<V::Error>()?;
-            while let Some((key, value)) = visitor.next_entry()? {
+            while let Some((key, value)) = visitor.next_entry_seed(seed, seed)? {
                 map.insert(intern_object_key(key), value);
                 // Enforce allocator limit while expanding a deserialized object.
                 enforce_limit_for::<V::Error>()?;
@@ -291,14 +1293,16 @@ impl<'de> Deserialize<'de> for Value {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(ValueVisitor)
+        use serde::de::DeserializeSeed as _;
+        ValueSeed(crate::utils::depth::MAX_DEPTH, None).deserialize(deserializer)
     }
 }
 
 impl fmt::Display for Value {
     /// Display a value.
     ///
-    /// A value is displayed by serializing it to JSON using serde_json::to_string.
+    /// A value is displayed as compact JSON.
+    /// If JSON serialization fails, an explicit serialization diagnostic is displayed.
     ///
     /// ```
     /// # use regorus::*;
@@ -309,9 +1313,9 @@ impl fmt::Display for Value {
     /// # }
     /// ```
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match serde_json::to_string(self) {
+        match self.json_string(false) {
             Ok(s) => write!(f, "{s}"),
-            Err(_e) => Err(fmt::Error),
+            Err(e) => write!(f, "<value cannot be serialized: {e}>"),
         }
     }
 }
@@ -360,6 +1364,19 @@ impl Value {
     }
 }
 
+pub(crate) enum ResumeJsonError {
+    Malformed(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl ResumeJsonError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Malformed(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 impl Value {
     /// Deserialize a [`Value`] from JSON.
     /// ```
@@ -391,25 +1408,70 @@ impl Value {
     /// # }
     /// ```
     pub fn from_json_str(json: &str) -> Result<Value> {
+        Self::parse_json_str(json, false).map_err(ResumeJsonError::into_anyhow)
+    }
+
+    #[cfg(all(feature = "rvm", feature = "allocator-memory-limits", not(miri)))]
+    pub(crate) fn from_json_str_for_resume(
+        json: &str,
+    ) -> core::result::Result<Value, ResumeJsonError> {
+        Self::parse_json_str(json, true)
+    }
+
+    fn parse_json_str(
+        json: &str,
+        keep_malformed_retryable: bool,
+    ) -> core::result::Result<Value, ResumeJsonError> {
         // Intern object keys for the duration of the parse: a homogeneous array
         // of N objects sharing K keys allocates K key strings instead of N * K.
         #[cfg(feature = "std")]
         let _guard = interning::InternGuard::install();
-        match serde_json::from_str::<Value>(json) {
+        #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+        let limit_error_capture =
+            keep_malformed_retryable.then(ResumeDeserializationLimitErrorCapture::new);
+        use serde::de::DeserializeSeed as _;
+        let exceeded = core::cell::Cell::new(false);
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let decoded = ValueSeed(crate::utils::depth::MAX_DEPTH, Some(&exceeded))
+            .deserialize(&mut deserializer)
+            .and_then(|value| deserializer.end().map(|()| value));
+        match decoded {
             Ok(value) => Ok(value),
             Err(err) => {
+                if exceeded.get() {
+                    return Err(ResumeJsonError::Other(
+                        crate::utils::depth::DepthExceeded(crate::utils::depth::MAX_DEPTH).into(),
+                    ));
+                }
+                if keep_malformed_retryable
+                    && matches!(
+                        err.classify(),
+                        serde_json::error::Category::Syntax | serde_json::error::Category::Eof
+                    )
+                {
+                    return Err(ResumeJsonError::Malformed(anyhow!(err)));
+                }
+
+                #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+                if let Some(limit_error) = limit_error_capture
+                    .as_ref()
+                    .and_then(ResumeDeserializationLimitErrorCapture::take)
+                {
+                    return Err(ResumeJsonError::Other(anyhow!(limit_error)));
+                }
+
                 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
                 {
                     // Re-validate allocator limits when serde parsing fails to surface LimitError.
                     match crate::utils::limits::check_global_memory_limit() {
-                        Err(limit_err) => Err(anyhow!(limit_err)),
-                        Ok(_) => Err(anyhow!(err)),
+                        Err(limit_err) => Err(ResumeJsonError::Other(anyhow!(limit_err))),
+                        Ok(_) => Err(ResumeJsonError::Other(anyhow!(err))),
                     }
                 }
 
                 #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
                 {
-                    Err(anyhow!(err))
+                    Err(ResumeJsonError::Other(anyhow!(err)))
                 }
             }
         }
@@ -500,7 +1562,23 @@ impl Value {
     /// # }
     /// ```
     pub fn to_json_str(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).map_err(anyhow::Error::msg)
+        self.json_string(true)
+    }
+
+    /// Serialize a value as compact JSON using iterative traversal.
+    ///
+    /// Unlike generic Serde serialization, this has no container nesting budget.
+    /// Resource failures are returned as errors rather than Display diagnostics.
+    pub fn to_json_str_compact(&self) -> Result<String> {
+        self.json_string(false)
+    }
+
+    #[cfg(all(feature = "rvm", feature = "allocator-memory-limits", not(miri)))]
+    pub(crate) fn to_json_str_with_checkpoint<E: From<anyhow::Error>>(
+        &self,
+        checkpoint: &mut dyn FnMut() -> core::result::Result<(), E>,
+    ) -> core::result::Result<String, E> {
+        self.json_string_with_checkpoint(true, checkpoint)
     }
 
     /// Deserialize a value from YAML.
@@ -508,9 +1586,14 @@ impl Value {
     #[cfg(feature = "yaml")]
     #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     pub fn from_yaml_str(yaml: &str) -> Result<Value> {
-        let value = yaml_serde::from_str(yaml)
-            .map_err(|err| anyhow::anyhow!("Failed to parse YAML: {}", err))?;
-        Ok(value)
+        use serde::de::DeserializeSeed as _;
+        let exceeded = core::cell::Cell::new(false);
+        let result = ValueSeed(crate::utils::depth::MAX_DEPTH, Some(&exceeded))
+            .deserialize(yaml_serde::Deserializer::from_str(yaml));
+        if exceeded.get() {
+            return Err(crate::utils::depth::DepthExceeded(crate::utils::depth::MAX_DEPTH).into());
+        }
+        result.map_err(|err| anyhow::anyhow!("Failed to parse YAML: {}", err))
     }
 
     /// Deserialize a value from a file containing YAML.
@@ -721,6 +1804,9 @@ impl From<f64> for Value {
 impl From<serde_json::Value> for Value {
     /// Create a [`Value`] from [`serde_json::Value`].
     ///
+    /// Containers are traversed iteratively; numeric scalars retain Serde's
+    /// integer or floating-point interpretation without a text round-trip.
+    ///
     /// Returns [`Value::Undefined`] in case of error.
     /// ```
     /// # use regorus::*;
@@ -733,10 +1819,7 @@ impl From<serde_json::Value> for Value {
     /// # Ok(())
     /// # }
     fn from(v: serde_json::Value) -> Self {
-        match serde_json::from_value(v) {
-            Ok(v) => v,
-            _ => Value::Undefined,
-        }
+        dom::convert(dom::Dom::Json(v))
     }
 }
 
@@ -744,6 +1827,9 @@ impl From<serde_json::Value> for Value {
 #[cfg_attr(docsrs, doc(cfg(feature = "yaml")))]
 impl From<yaml_serde::Value> for Value {
     /// Create a [`Value`] from [`yaml_serde::Value`].
+    ///
+    /// Containers are traversed iteratively; numeric scalars retain Serde's
+    /// integer or floating-point interpretation without a text round-trip.
     ///
     /// Returns [`Value::Undefined`] in case of error.
     /// ```
@@ -761,10 +1847,7 @@ impl From<yaml_serde::Value> for Value {
     /// # Ok(())
     /// # }
     fn from(v: yaml_serde::Value) -> Self {
-        match yaml_serde::from_value(v) {
-            Ok(v) => v,
-            _ => Value::Undefined,
-        }
+        dom::convert(dom::Dom::Yaml(v))
     }
 }
 
@@ -1460,9 +2543,9 @@ impl Value {
                         // Same key, different value: the rule produced two outputs for one path.
                         Some(pv) if *pv != *v => bail!(
                             "value for key `{}` generated multiple times: `{}` and `{}`",
-                            serde_json::to_string_pretty(&k).map_err(anyhow::Error::msg)?,
-                            serde_json::to_string_pretty(&pv).map_err(anyhow::Error::msg)?,
-                            serde_json::to_string_pretty(&v).map_err(anyhow::Error::msg)?,
+                            k.to_json_str()?,
+                            pv.to_json_str()?,
+                            v.to_json_str()?,
                         ),
                         _ => {
                             Rc::make_mut(map).insert(k.clone(), v.clone());
@@ -1553,10 +2636,9 @@ impl Value {
                             })?;
                             bail!(
                                 "value for key `{}` generated multiple times: `{}` and `{}`",
-                                serde_json::to_string_pretty(&k).map_err(anyhow::Error::msg)?,
-                                serde_json::to_string_pretty(&existing)
-                                    .map_err(anyhow::Error::msg)?,
-                                serde_json::to_string_pretty(&v).map_err(anyhow::Error::msg)?,
+                                k.to_json_str()?,
+                                existing.to_json_str()?,
+                                v.to_json_str()?,
                             )
                         }
                     }
@@ -1568,7 +2650,7 @@ impl Value {
     }
 
     /// Read-only check that [`deep_merge`](Value::deep_merge)-ing `other` into `self` would not
-    /// conflict, without mutating or allocating.
+    /// conflict, without mutating the document.
     ///
     /// Lets [`Engine::add_data`] validate before merging in place. Since a conflict is the only
     /// way the default-build merge can fail and it depends only on the inputs, a passing scan
@@ -1608,9 +2690,9 @@ impl Value {
                         } else if dv != sv {
                             bail!(
                                 "value for key `{}` generated multiple times: `{}` and `{}`",
-                                serde_json::to_string_pretty(&k).map_err(anyhow::Error::msg)?,
-                                serde_json::to_string_pretty(&dv).map_err(anyhow::Error::msg)?,
-                                serde_json::to_string_pretty(&sv).map_err(anyhow::Error::msg)?,
+                                k.to_json_str()?,
+                                dv.to_json_str()?,
+                                sv.to_json_str()?,
                             )
                         }
                     }
@@ -1682,10 +2764,12 @@ impl ops::Index<&Value> for Value {
                 Some(v) => v,
                 _ => &Value::Undefined,
             },
-            (Value::Array(a), Value::Number(n)) => match n.as_u64() {
-                Some(index) => a.get(index as usize).unwrap_or(&Value::Undefined),
-                _ => &Value::Undefined,
-            },
+            (Value::Array(a), Value::Number(n)) => {
+                match n.as_u64().and_then(|i| usize::try_from(i).ok()) {
+                    Some(index) => a.get(index).unwrap_or(&Value::Undefined),
+                    _ => &Value::Undefined,
+                }
+            }
             _ => &Value::Undefined,
         }
     }

@@ -136,6 +136,9 @@ mod compile;
 mod compiled_policy;
 mod compiler;
 mod engine;
+#[cfg(feature = "explanations")]
+#[cfg_attr(docsrs, doc(cfg(feature = "explanations")))]
+pub mod explain;
 mod indexchecker;
 mod interpreter;
 #[cfg(any(verus_keep_ghost, test))]
@@ -193,7 +196,7 @@ pub use utils::limits::{
     global_memory_limit, set_global_memory_limit, set_thread_flush_threshold_override,
     thread_memory_flush_threshold, MemoryBudgetConfig,
 };
-pub use value::Value;
+pub use value::{DiagnosticValue, Value};
 
 /// Compiled-pattern caches for the `regex.*` and `glob.*` Rego builtins.
 ///
@@ -511,6 +514,16 @@ pub struct QueryResults {
     /// Collection of results of evaluting a query.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub result: Vec<QueryResult>,
+}
+
+impl QueryResults {
+    /// Serialize query results as pretty JSON, preserving the Serde field layout.
+    ///
+    /// Value fields are encoded iteratively without Serde's container nesting
+    /// budget. Resource failures are returned as errors.
+    pub fn to_json_str(&self) -> anyhow::Result<String> {
+        crate::value::query_results_to_json(self)
+    }
 }
 
 /// A user defined builtin function implementation.

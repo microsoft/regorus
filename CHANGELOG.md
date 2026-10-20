@@ -6,6 +6,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- *(parser)* [**breaking**] Reject direct negated assignment (`not x := value`) and negated unification (`not x = value`), including previously accepted OPA-compatible policies. For negated equality, migrate `not input.kind = "Pod"` to `not input.kind == "Pod"`. Positive bindings inside nested comprehensions and `every` bodies remain supported. See the [grammar restriction](docs/grammar.md).
+
+### Fixed
+
+- *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
+- *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
+- *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
+- *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
+- *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
+- *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
+
+## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07
+
+### Added
+
+- *(sprintf)* support full %q format specifications ([#810](https://github.com/microsoft/regorus/pull/810))
+- *(azure_policy)* parse alias paths with a quote-aware bracket grammar ([#894](https://github.com/microsoft/regorus/pull/894))
+- *(explain)* make explanation attribution contracts explicit ([#896](https://github.com/microsoft/regorus/pull/896))
+- *(azure_policy)* resolve dynamic tag field paths like literal tag fields ([#889](https://github.com/microsoft/regorus/pull/889))
+
+### Fixed
+
+- prevent builtin and alias parsing panics ([#921](https://github.com/microsoft/regorus/pull/921))
+- *(sprintf)* check memory before BigInt decimal conversion ([#907](https://github.com/microsoft/regorus/pull/907))
+- *(rvm)* reject malformed compiled program blobs ([#847](https://github.com/microsoft/regorus/pull/847))
+- *(builtins)* align strings.count with OPA match semantics ([#796](https://github.com/microsoft/regorus/pull/796))
+- *(builtins)* harden numbers.range_step validation and allocation ([#801](https://github.com/microsoft/regorus/pull/801))
+- *(rvm)* bind every key and value for the whole quantifier body ([#895](https://github.com/microsoft/regorus/pull/895))
+- *(rvm)* correct source spans for multi-module programs, some-in patterns and object literals ([#892](https://github.com/microsoft/regorus/pull/892))
+- *(azure_policy)* bind count bracket-suffix paths to the current element ([#890](https://github.com/microsoft/regorus/pull/890))
+
+### Other
+
+- Harden core boundaries and avoid repeated comprehension parsing ([#924](https://github.com/microsoft/regorus/pull/924))
+- Restore value equality shortcuts and preserve fallible serialization errors ([#927](https://github.com/microsoft/regorus/pull/927))
+- Bound parser recursion across nested terms and every bodies ([#922](https://github.com/microsoft/regorus/pull/922))
+- Harden timed value traversal and serialization resource errors ([#920](https://github.com/microsoft/regorus/pull/920))
+- Remove external-body from float comparison ([#901](https://github.com/microsoft/regorus/pull/901))
+- *(deps)* bump the rust-dependencies group across 2 directories with 3 updates ([#910](https://github.com/microsoft/regorus/pull/910))
+- *(readme)* highlight RVM performance on Cedar benchmarks ([#918](https://github.com/microsoft/regorus/pull/918))
+- Check RVM execution deadlines inside comparisons ([#917](https://github.com/microsoft/regorus/pull/917))
+- Serialize host-await FFI arguments as compact JSON ([#884](https://github.com/microsoft/regorus/pull/884))
+- Bound RVM native rule-call depth with per-VM configuration ([#913](https://github.com/microsoft/regorus/pull/913))
+- *(deps)* bump the github-actions group with 2 updates ([#911](https://github.com/microsoft/regorus/pull/911))
+- Document URL query escaping differences from OPA ([#903](https://github.com/microsoft/regorus/pull/903))
+- Fix boolean sprintf output ([#902](https://github.com/microsoft/regorus/pull/902))
+- Fix RVM missing-field rule and comprehension yields ([#887](https://github.com/microsoft/regorus/pull/887))
+- Fix RVM keyed membership to check the requested pair ([#905](https://github.com/microsoft/regorus/pull/905))
+- Fix scalar URL query decoding ([#904](https://github.com/microsoft/regorus/pull/904))
+- *(azure_policy)* pin numeric subscripts on objects as missing fields ([#899](https://github.com/microsoft/regorus/pull/899))
+- isolate shared-state FFI tests and stabilize rand.intn assertions ([#786](https://github.com/microsoft/regorus/pull/786))
+- *(azure_policy)* enable quoted-wildcard-key count prefix cases ([#893](https://github.com/microsoft/regorus/pull/893))
+
+## [0.14.1](https://github.com/microsoft/regorus/compare/regorus-v0.14.0...regorus-v0.14.1) - 2026-11-02
+
+### Added
+
+- *(explain)* add explanation report types and settings ([#876](https://github.com/microsoft/regorus/pull/876))
+- add default-off `explanations` cargo feature ([#873](https://github.com/microsoft/regorus/pull/873))
+
+### Fixed
+
+- *(number)* make equality and ordering exact ([#846](https://github.com/microsoft/regorus/pull/846))
+- *(azure_policy)* quote-aware [*] detection in field paths ([#875](https://github.com/microsoft/regorus/pull/875))
+- *(azure_policy)* trim whitespace around bracket tag names ([#877](https://github.com/microsoft/regorus/pull/877))
+- *(azure_policy)* keep value-count names out of field() resolution ([#874](https://github.com/microsoft/regorus/pull/874))
+- *(azure_policy)* support double-quoted tag keys and reject empty tag names ([#872](https://github.com/microsoft/regorus/pull/872))
+- *(azure_policy)* scope count field bindings to their resource ([#870](https://github.com/microsoft/regorus/pull/870))
+- *(azure_policy)* collect nested wildcards below a count-bound prefix ([#871](https://github.com/microsoft/regorus/pull/871))
+- *(azure_policy)* index only all-digit subscripts and saturate overflow ([#869](https://github.com/microsoft/regorus/pull/869))
+
+### Security
+
+- Updated the build-tool-only `zip` dependency from 9.0.4 to 9.1.3 to address [CVE-2026-115905 / GHSA-m665-v7pm-7grj](https://github.com/advisories/GHSA-m665-v7pm-7grj) ([#881](https://github.com/microsoft/regorus/pull/881)). Regorus's policy evaluation runtime is unaffected; its build tooling does not use the affected streaming-extraction workflow.
+
+### Other
+
+- add shared explanation corpus ([#885](https://github.com/microsoft/regorus/pull/885))
+- *(deps)* bump the github-actions group across 1 directory with 9 updates ([#880](https://github.com/microsoft/regorus/pull/880))
+- *(deps)* bump the rust-dependencies group across 6 directories with 12 updates ([#881](https://github.com/microsoft/regorus/pull/881))
+
+## [0.14.0](https://github.com/microsoft/regorus/compare/regorus-v0.13.0...regorus-v0.14.0) - 2026-10-27
+
+### Added
+
+- *(compiler)* [**breaking**] support fixed-arity host-await builtins ([#857](https://github.com/microsoft/regorus/pull/857))
+- *(bindings)* expose compiled program builtin names ([#853](https://github.com/microsoft/regorus/pull/853))
+
+### Fixed
+
+- *(number)* reject non-finite arithmetic results ([#845](https://github.com/microsoft/regorus/pull/845))
+- *(engine)* keep query loop hoisting out of the shared compiled policy ([#849](https://github.com/microsoft/regorus/pull/849))
+- *(rvm)* stop after compiling the final hoisted output loop ([#850](https://github.com/microsoft/regorus/pull/850))
+- *(number)* reject non-finite values at supported ingress boundaries ([#840](https://github.com/microsoft/regorus/pull/840))
+- *(rvm)* omit undefined values from set accumulation ([#841](https://github.com/microsoft/regorus/pull/841))
+
+### Other
+
+- Fix ARM function naming in arity errors and enhance compile-error tests ([#867](https://github.com/microsoft/regorus/pull/867))
+- Fix handling of quoted digit path segments in Azure Policy ([#866](https://github.com/microsoft/regorus/pull/866))
+- Enhance Azure Policy tests for evaluation errors and short circuits ([#865](https://github.com/microsoft/regorus/pull/865))
+- Preserve memory budgets across suspendable execution ([#830](https://github.com/microsoft/regorus/pull/830))
+- fix dependency audits and vulnerable zip dependency ([#844](https://github.com/microsoft/regorus/pull/844))
+- *(deps)* bump the github-actions group with 7 updates ([#839](https://github.com/microsoft/regorus/pull/839))
+
+### Added
+
+- Expose compiled RVM builtin names through the C FFI and `Program.GetBuiltinNames()` in C#.
+
+### Changed
+
+- [**breaking**] Registered RVM HostAwait builtins now require a declared input arity and pass new calls to host handlers as ordered arrays; host responses remain unwrapped. The C# `HostAwaitBuiltin(string)` constructor was removed, a source and CLR binary break, and public Rust `Compiler::alloc_register` now returns `Result<Register, SpannedCompilerError>`; the registered-builtin API signature is unchanged. Explicit `__builtin_host_await` calls and previously compiled programs keep their raw payloads, which may themselves be arrays and cannot be identified by shape. Deploy a matching program/handler/native/managed bundle or provide application-owned legacy routing; no runtime handshake or universal compatibility handler is provided. New managed code with an older size-aware native library may have its count ignored and is unsupported. Roll back the matching prior package/handler/program bundle together.
+- [**breaking**] Float-promoting arithmetic now raises `numeric overflow in <operation>` instead of producing NaN or infinity, regardless of strict-builtin-error mode. Unlike OPA's wide-exponent arithmetic, finite results outside the binary64 range are rejected.
+
 ## [0.13.0](https://github.com/microsoft/regorus/compare/regorus-v0.12.0...regorus-v0.13.0) - 2026-10-14
 
 ### Changed
@@ -28,6 +144,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - disambiguate prior rule file labels ([#824](https://github.com/microsoft/regorus/pull/824))
 - keep prior rule locations in concise conflict diagnostics ([#820](https://github.com/microsoft/regorus/pull/820))
 - Rule-conflict diagnostics now retain the current source envelope and identify the previous rule by file, line, and column without nesting a second diagnostic; literal percent, CR, and LF characters in the previous file label are percent-encoded. RVM conflict result semantics are unchanged.
+- Suspendable RVM budgets remain immutable across host-await resumes, include native resume parsing and immediate result serialization, and leave malformed JSON syntax/EOF retryable; independent unbudgeted VM calls do not inherit a caller's account, and run-to-completion thread-baseline behavior remains unchanged.
 
 ### Other
 

@@ -10,21 +10,55 @@ use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap as _, Serializer};
 
 use super::Object;
-use crate::value::Value;
+use crate::value::{
+    serialization_child_budget, SerializeWithBudget, Value, MAX_SERIALIZATION_CONTAINERS,
+};
 
 impl Serialize for Object {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SerializeWithBudget {
+            value: self,
+            remaining: MAX_SERIALIZATION_CONTAINERS,
+            limit_error: None,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for SerializeWithBudget<'_, Object> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
-        let mut map = serializer.serialize_map(Some(self.len()))?;
+        let remaining = serialization_child_budget::<S::Error>(self.remaining, self.limit_error)?;
+        let mut map = serializer.serialize_map(Some(self.value.len()))?;
         // Sorted iteration: canonical JSON.
-        for (k, v) in self.iter_sorted() {
+        for (k, v) in self.value.iter_sorted() {
+            let value = SerializeWithBudget {
+                value: v,
+                remaining,
+                limit_error: self.limit_error,
+            };
             match *k {
-                Value::String(_) => map.serialize_entry(k, v)?,
+                Value::String(_) => map.serialize_entry(
+                    &SerializeWithBudget {
+                        value: k,
+                        remaining,
+                        limit_error: self.limit_error,
+                    },
+                    &value,
+                )?,
                 _ => {
-                    // Non-string keys are stringified via serde_json::to_string
-                    // so the resulting JSON has valid string keys.
-                    let key_str = serde_json::to_string(k).map_err(Error::custom)?;
-                    map.serialize_entry(&key_str, v)?;
+                    // Non-string keys retain their compact JSON string encoding.
+                    let key_str = k.json_string(false).map_err(|error| {
+                        if let (Some(witness), Some(limit)) =
+                            (self.limit_error, error.downcast_ref::<crate::LimitError>())
+                        {
+                            if witness.get().is_none() {
+                                witness.set(Some(*limit));
+                            }
+                        }
+                        Error::custom(error)
+                    })?;
+                    map.serialize_entry(&key_str, &value)?;
                 }
             }
         }
@@ -43,8 +77,9 @@ impl<'de> Visitor<'de> for ObjectVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut obj = Object::new();
-        while let Some(k) = access.next_key::<Value>()? {
-            let v = access.next_value::<Value>()?;
+        let seed = crate::value::ValueSeed(crate::utils::depth::MAX_DEPTH.saturating_sub(1), None);
+        while let Some(k) = access.next_key_seed(seed)? {
+            let v = access.next_value_seed(seed)?;
             // Key-only interning: dedup key `Rc<str>` allocations across objects
             // parsed within the same interning session. String *values* are left
             // untouched.

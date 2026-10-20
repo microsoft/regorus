@@ -19,6 +19,27 @@ impl RegoVM {
                 pc: self.pc,
                 available: self.program.instruction_data.function_call_params.len(),
             })?;
+        for &arg_reg in params.arg_registers() {
+            if self.get_register(arg_reg)? == &Value::Undefined {
+                self.set_register(params.dest, Value::Undefined)?;
+                #[cfg(feature = "explanations")]
+                // Undefined arguments bypass callee validation, even in malformed bytecode.
+                if self.explain_enabled()
+                    && self
+                        .program
+                        .rule_infos
+                        .get(usize::from(params.func_rule_index))
+                        .is_some_and(|rule| rule.function_info.is_some())
+                {
+                    if let Some(id) = self.explain_begin_call(params.func_rule_index)? {
+                        self.explain_end_call(id, Some(&Value::Undefined));
+                    }
+                }
+                self.memory_check()?;
+                return Ok(());
+            }
+        }
+
         let call_result = match self.execution_mode {
             ExecutionMode::RunToCompletion => {
                 self.execute_call_rule_common(params.dest, params.func_rule_index, Some(&params))
@@ -131,15 +152,26 @@ impl RegoVM {
             Ok(value) => value,
             // Resource-limit errors must always propagate, even in non-strict
             // mode, to prevent `not builtin(...)` from silently flipping to true.
+            Err(e) if crate::interpreter::is_evaluation_limit_error(&e) => {
+                self.builtin_limit_exceeded = true;
+                self.dummy_exprs = dummy_exprs;
+                self.cached_builtin_args = args;
+                return Err(e.into());
+            }
             Err(e) if !self.strict_builtin_errors => {
-                if e.downcast_ref::<crate::LimitError>().is_some() {
-                    self.dummy_exprs = dummy_exprs;
-                    self.cached_builtin_args = args;
-                    return Err(e.into());
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_builtin_error(params.builtin_index, &args, &e);
                 }
+                #[cfg(not(feature = "explanations"))]
+                let _ = e;
                 Value::Undefined
             }
             Err(err) => {
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() {
+                    self.explain_builtin_error(params.builtin_index, &args, &err);
+                }
                 self.dummy_exprs = dummy_exprs;
                 self.cached_builtin_args = args;
                 return Err(err.into());

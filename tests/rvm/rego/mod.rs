@@ -8,7 +8,7 @@ use regorus::rvm::program::{
     generate_tabular_assembly_listing, AssemblyListingConfig, DeserializationResult, Program,
 };
 use regorus::rvm::tests::test_utils::test_round_trip_serialization;
-use regorus::rvm::vm::{ExecutionMode, ExecutionState, RegoVM, SuspendReason};
+use regorus::rvm::vm::{ExecutionMode, ExecutionState, RegoVM, SuspendReason, VmError};
 use regorus::test_utils::{check_output, process_value, value_or_vec_to_vec, ValueOrVec};
 use regorus::{CompiledPolicy, Engine, Rc, Value};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::sync::Arc;
 use test_generator::test_resources;
+
+mod comprehension_failure_differential;
+mod every_binding_differential;
+#[path = "../../native_depth_support/mod.rs"]
+mod native_depth_support;
+mod package_value_differential;
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct TestCase {
@@ -42,6 +48,7 @@ struct TestCase {
     pub allow_interpreter_incorrect_behavior: Option<bool>,
     pub skip_interpreter: Option<bool>,
     pub execution_mode: Option<String>,
+    pub strict_builtin_errors: Option<bool>,
     pub host_await_responses: Option<Vec<HostAwaitResponseSpec>>,
     pub host_await_responses_run_to_completion: Option<Vec<HostAwaitResponseSpec>>,
     pub host_await_responses_suspendable: Option<Vec<HostAwaitResponseSpec>>,
@@ -75,6 +82,7 @@ type HostAwaitResponseMap = BTreeMap<Value, VecDeque<(Option<Value>, Value)>>;
 #[derive(Debug, Clone)]
 struct RvmExecutionOptions {
     execution_mode: ExecutionMode,
+    strict_builtin_errors: bool,
     host_await_responses_run_to_completion: Option<Vec<(Value, Vec<Value>)>>,
     host_await_responses_suspendable: Option<HostAwaitResponseMap>,
     host_await_builtins: Option<Vec<(String, usize)>>,
@@ -84,6 +92,7 @@ impl Default for RvmExecutionOptions {
     fn default() -> Self {
         Self {
             execution_mode: ExecutionMode::RunToCompletion,
+            strict_builtin_errors: false,
             host_await_responses_run_to_completion: None,
             host_await_responses_suspendable: None,
             host_await_builtins: None,
@@ -173,6 +182,7 @@ fn build_execution_options(case: &TestCase) -> anyhow::Result<RvmExecutionOption
 
     Ok(RvmExecutionOptions {
         execution_mode,
+        strict_builtin_errors: case.strict_builtin_errors.unwrap_or(false),
         host_await_responses_run_to_completion: rtc_responses,
         host_await_responses_suspendable: suspendable_responses,
         host_await_builtins: ha_builtins,
@@ -266,6 +276,12 @@ fn compile_and_run_rvm_with_entry_points(
     }
 }
 
+#[cfg(feature = "explanations")]
+struct IgnoreEvents;
+
+#[cfg(feature = "explanations")]
+impl regorus::explain::ExplanationRecorder for IgnoreEvents {}
+
 fn compile_and_run_rvm_with_all_entry_points(
     compiled_policy: &CompiledPolicy,
     entry_points: &[&str],
@@ -288,9 +304,13 @@ fn compile_and_run_rvm_with_all_entry_points(
     *listing_out = Some(render_program_listing(program.as_ref()));
 
     let mut vm = RegoVM::new();
+    vm.set_strict_builtin_errors(execution_options.strict_builtin_errors);
     vm.load_program(program);
     vm.set_data(data.clone())?;
     vm.set_input(input.clone());
+    // Recording must not change any result.
+    #[cfg(feature = "explanations")]
+    vm.set_explanation_recorder(Box::new(IgnoreEvents));
 
     if execution_options.execution_mode == ExecutionMode::Suspendable {
         vm.set_execution_mode(ExecutionMode::Suspendable);
@@ -380,6 +400,12 @@ fn compile_and_run_rvm_with_all_entry_points(
 }
 
 fn yaml_test_impl(file: &str) -> Result<()> {
+    #[cfg(not(feature = "jsonschema"))]
+    if std::path::Path::new(file).file_name() == Some(std::ffi::OsStr::new("structural_json.yaml"))
+    {
+        return Ok(());
+    }
+
     let yaml_str = fs::read_to_string(file)?;
     let test: YamlTest = yaml_serde::from_str(&yaml_str)?;
 
@@ -1277,7 +1303,7 @@ fn bracketed_identifier_entrypoint_roundtrips_and_executes_by_name_and_index() -
 
 #[test]
 fn bracketed_entrypoints_match_dotted_paths_at_supported_depths_and_reuse_vm() -> Result<()> {
-    for (package_component_count, rule_component_count) in [(31, 1), (32, 1), (32, 32)] {
+    for (package_component_count, rule_component_count) in [(30, 1), (31, 1), (32, 1), (32, 32)] {
         let package_components = (0..package_component_count)
             .map(|index| format!("p{index}"))
             .collect::<Vec<_>>();
@@ -1299,7 +1325,18 @@ fn bracketed_entrypoints_match_dotted_paths_at_supported_depths_and_reuse_vm() -
         )?;
         let dotted_entrypoint: Rc<str> = dotted_path.into();
         let compiled = engine.compile_with_entrypoint(&dotted_entrypoint)?;
-        let program = Compiler::compile_from_policy(&compiled, &[bracketed_path.as_str()])?;
+        let result = Compiler::compile_from_policy(&compiled, &[bracketed_path.as_str()]);
+        if package_component_count > 30 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Rule path depth exceeds maximum"),
+                "unsupported rule-tree paths must report their construction error"
+            );
+            continue;
+        }
+        let program = result?;
 
         let json = program.serialize_json().map_err(anyhow::Error::msg)?;
         let json_program = Program::deserialize_json(&json).map_err(anyhow::Error::msg)?;
@@ -1338,9 +1375,202 @@ fn bracketed_entrypoints_match_dotted_paths_at_supported_depths_and_reuse_vm() -
     Ok(())
 }
 
+#[test]
+fn literal_keyed_membership_stays_within_default_instruction_limit() -> Result<()> {
+    let entrypoint = "data.membership.result";
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "membership.rego".into(),
+        "package membership\nresult := [x | some x in input.items; 0, 1 in [1]]".into(),
+    )?;
+    let items = Value::from((0..1200).map(Value::from).collect::<Vec<_>>());
+    let mut input = Value::new_object();
+    input
+        .as_object_mut()?
+        .insert(Value::from("items"), items.clone());
+    engine.set_input(input.clone());
+    assert_eq!(engine.eval_rule(entrypoint.to_string())?, items);
+    let policy = engine.compile_with_entrypoint(&Rc::from(entrypoint))?;
+    let program = Compiler::compile_from_policy(&policy, &[entrypoint])?;
+    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(input.clone());
+        assert_eq!(vm.execute()?, items, "{mode:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyed_membership_loaded_artifacts_preserve_pairs() -> Result<()> {
+    let entrypoint = "data.membership.result";
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "membership.rego".into(),
+        "package membership\nresult := input.key, input.value in input.collection".into(),
+    )?;
+    let policy = engine.compile_with_entrypoint(&Rc::from(entrypoint))?;
+    let program = Compiler::compile_from_policy(&policy, &[entrypoint])?;
+    let json = program.serialize_json().map_err(anyhow::Error::msg)?;
+    let json_program = Program::deserialize_json(&json).map_err(anyhow::Error::msg)?;
+    let binary = program.serialize_binary().map_err(anyhow::Error::msg)?;
+    let binary_program = match Program::deserialize_binary(&binary).map_err(anyhow::Error::msg)? {
+        DeserializationResult::Complete(program) => program,
+        DeserializationResult::Partial(_) => {
+            anyhow::bail!("membership program needs recompilation")
+        }
+    };
+    let mut numeric_object = Value::new_object();
+    numeric_object
+        .as_object_mut()?
+        .insert(Value::from(7), Value::Bool(false));
+    for (artifact, program) in [
+        ("JSON", Arc::new(json_program)),
+        ("binary", Arc::new(binary_program)),
+    ] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            for (collection, key, value, expected) in [
+                (
+                    Value::from_json_str(r#"{"alice":"admin","bob":"user"}"#)?,
+                    Value::from("alice"),
+                    Value::from("admin"),
+                    true,
+                ),
+                (
+                    Value::from_json_str(r#"{"alice":"admin","bob":"user"}"#)?,
+                    Value::from("bob"),
+                    Value::from("admin"),
+                    false,
+                ),
+                (
+                    Value::from_json_str(r#"{"alice":"admin","bob":"user"}"#)?,
+                    Value::from("missing"),
+                    Value::from("admin"),
+                    false,
+                ),
+                (
+                    numeric_object.clone(),
+                    Value::from(7),
+                    Value::Bool(false),
+                    true,
+                ),
+                (
+                    numeric_object.clone(),
+                    Value::from("7"),
+                    Value::Bool(false),
+                    false,
+                ),
+            ] {
+                let mut input = Value::new_object();
+                let fields = input.as_object_mut()?;
+                fields.insert(Value::from("collection"), collection);
+                fields.insert(Value::from("key"), key);
+                fields.insert(Value::from("value"), value);
+                let mut vm = RegoVM::new();
+                vm.load_program(program.clone());
+                vm.set_strict_builtin_errors(false);
+                vm.set_execution_mode(mode);
+                vm.set_input(input);
+                let expected = Value::Bool(expected);
+                assert_eq!(vm.execute()?, expected, "{artifact}, {mode:?}");
+                if mode == ExecutionMode::Suspendable {
+                    assert!(matches!(
+                        vm.execution_state(),
+                        ExecutionState::Completed { result } if result == &expected
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test_resources("tests/rvm/rego/cases/*.yaml")]
 fn run_rego_compiler_yaml(file: &str) {
+    if std::path::Path::new(file).file_name() == Some(std::ffi::OsStr::new("native_depth.yaml")) {
+        if cfg!(miri) {
+            eprintln!(
+                "Skipping native-depth scenarios: Miri does not support subprocess isolation"
+            );
+            return;
+        }
+        if std::env::var_os("REGORUS_NATIVE_DEPTH_CHILD").is_none() {
+            native_depth_support::run_in_subprocess(std::thread::current().name().unwrap());
+            return;
+        }
+    }
     yaml_test_impl(file).unwrap();
+}
+
+#[test]
+fn registered_host_await_vm_reuses_after_instruction_limit() -> Result<()> {
+    const ENTRYPOINT: &str = "data.demo.result";
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "host-await.rego".to_string(),
+        r#"
+        package demo
+        import rego.v1
+
+        result := echo(input.value, {"nested": input.value})
+        "#
+        .to_string(),
+    )?;
+    let entrypoint: Rc<str> = ENTRYPOINT.into();
+    let compiled = engine.compile_with_entrypoint(&entrypoint)?;
+    let program =
+        Compiler::compile_from_policy_with_host_await(&compiled, &[ENTRYPOINT], &[("echo", 2)])?;
+
+    let mut vm = RegoVM::new();
+    vm.set_execution_mode(ExecutionMode::Suspendable);
+    vm.load_program(program);
+    vm.set_data(engine.get_data())?;
+    vm.set_input(Value::from_json_str(r#"{"value":"request"}"#)?);
+    vm.set_max_instructions(usize::MAX);
+
+    vm.execute_entry_point_by_name(ENTRYPOINT)?;
+    let expected_argument = Value::from_json_str(r#"["request", {"nested":"request"}]"#)?;
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Suspended {
+            reason: SuspendReason::HostAwait {
+                identifier,
+                argument,
+                ..
+            },
+            ..
+        } if identifier == &Value::from("echo") && argument == &expected_argument
+    ));
+
+    vm.set_max_instructions(0);
+    assert!(matches!(
+        vm.resume(Some(Value::from("limited-response"))),
+        Err(VmError::InstructionLimitExceeded { limit: 0, .. })
+    ));
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Error {
+            error: VmError::InstructionLimitExceeded { limit: 0, .. }
+        }
+    ));
+
+    vm.set_max_instructions(usize::MAX);
+    vm.execute_entry_point_by_name(ENTRYPOINT)?;
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Suspended {
+            reason: SuspendReason::HostAwait { argument, .. },
+            ..
+        } if argument == &expected_argument
+    ));
+    vm.resume(Some(Value::from("host-response")))?;
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Completed { result } if result == &Value::from("host-response")
+    ));
+
+    Ok(())
 }
 
 #[test]
