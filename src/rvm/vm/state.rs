@@ -28,6 +28,8 @@ impl RegoVM {
     pub(super) fn release_previous_execution_state(&mut self) {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         self.evaluated = Value::Undefined;
         self.execution_state = ExecutionState::Ready;
         self.execution_stack.clear();
@@ -84,6 +86,9 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        // A failed execution never leaves a history decision for a later run to publish.
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
@@ -109,6 +114,9 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        // A failed execution never leaves a history decision for a later run to publish.
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
