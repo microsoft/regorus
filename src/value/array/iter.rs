@@ -9,6 +9,9 @@ use core::slice;
 
 use super::Array;
 use crate::value::Value;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::verus_spec;
+use vstd::prelude::verus_verify;
 
 /// Owned iterator over `Value` elements.
 #[derive(Debug)]
@@ -46,6 +49,7 @@ impl FusedIterator for ArrayIntoIter {}
 
 /// Borrowed iterator over `&Value` elements.
 #[derive(Debug, Clone)]
+#[verus_verify]
 pub struct ArrayIter<'a> {
     pub(super) inner: slice::Iter<'a, Value>,
 }
@@ -80,10 +84,12 @@ impl<'a> FusedIterator for ArrayIter<'a> {}
 
 /// Borrowed iterator over `&mut Value` elements.
 #[derive(Debug)]
+#[verus_verify]
 pub struct ArrayIterMut<'a> {
     pub(super) inner: slice::IterMut<'a, Value>,
 }
 
+#[verus_verify]
 impl<'a> Iterator for ArrayIterMut<'a> {
     type Item = &'a mut Value;
     #[inline]

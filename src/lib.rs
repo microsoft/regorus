@@ -17,6 +17,10 @@
 // still unstable, so verification builds opt in. Shipped builds strip the
 // attribute via `cfg_attr` and therefore never need this feature.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+// External allocation specifications must name allocator parameters.
+#![cfg_attr(verus_keep_ghost, feature(allocator_api))]
+// make_mut's generic specification must retain its CloneToUninit bound.
+#![cfg_attr(verus_keep_ghost, feature(clone_to_uninit))]
 // Ensure that all lint names are valid.
 #![deny(unknown_lints)]
 // Fail-fast lints: correctness, safety, and API surface

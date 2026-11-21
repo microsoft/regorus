@@ -12,6 +12,10 @@ use core::fmt;
 use core::ops::Bound;
 
 use crate::value::Value;
+use vstd::prelude::{verus_spec, verus_verify};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 #[allow(unused_imports)] // surface for downstream PRs
 pub use iter::{IntoIter, Iter};
@@ -31,9 +35,39 @@ pub use iter::{IntoIter, Iter};
 ///   resumable; cheapest per-step cost. Used by interpreter/RVM when iteration
 ///   must yield mid-flight.
 #[derive(Default, Clone)]
+#[verus_verify]
+#[verus_verify(accept_recursive_types)]
+#[verus_verify(external_derive)]
 pub struct Set {
     inner: BTreeSet<Value>,
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl Set {
+    pub(crate) closed spec fn deep_view(&self) -> crate::verify::value_specs::SetView
+        decreases *self,
+    {
+        self.inner@.map(
+            |value: Value| if self.inner@.contains(value) {
+                crate::verify::value_specs::value_view(value)
+            } else {
+                arbitrary()
+            },
+        )
+    }
+}
+
+impl View for Set {
+    type V = crate::verify::value_specs::SetView;
+
+    open(crate) spec fn view(&self) -> Self::V {
+        self.deep_view()
+    }
+}
+
+} // verus!
 
 impl Drop for Set {
     fn drop(&mut self) {
@@ -43,15 +77,22 @@ impl Drop for Set {
     }
 }
 
+#[verus_verify]
 impl Set {
     /// Create an empty `Set`.
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == vstd::set::Set::empty(),
+    )]
     pub const fn new() -> Self {
         Self {
             inner: BTreeSet::new(),
         }
     }
+}
 
+impl Set {
     #[inline]
     pub fn len(&self) -> usize {
         self.inner.len()
@@ -168,6 +209,11 @@ impl Set {
 
     /// Wrap into a `Value::Set`.
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result@ == crate::verify::value_specs::ValueView::Set(self@),
+    )]
     pub fn into_value(self) -> Value {
         Value::Set(crate::Rc::new(self))
     }

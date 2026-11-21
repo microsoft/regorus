@@ -12,6 +12,8 @@
 )] // value helpers index paths directly for performance
 
 mod array;
+#[cfg(verus_keep_ghost)]
+mod clone_assumptions;
 mod dom;
 mod object;
 mod set;
@@ -54,6 +56,20 @@ use serde::de::{self, Deserializer, Error as DeError, MapAccess, SeqAccess, Visi
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::verify::number_specs::*;
+#[cfg(verus_keep_ghost)]
+use crate::verify::value_specs::*;
+#[cfg(verus_keep_ghost)]
+use vstd::float::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    broadcast use crate::verify::rc_assumptions::axiom_make_mut_clone;
+}
+
 use crate::*;
 
 /// A value in a Rego document.
@@ -78,6 +94,9 @@ use crate::*;
 /// Generic serde deserialization and the JSON/YAML text readers accept up to
 /// 32 nested containers, including structured keys. `Value::from(dom)` for an
 /// owned JSON/YAML DOM uses iterative traversal instead of this reader limit.
+#[verus_verify]
+#[verus_verify(accept_recursive_types)]
+#[verus_verify(external_derive)]
 #[derive(Clone)]
 pub enum Value {
     /// JSON null.
@@ -347,6 +366,10 @@ impl fmt::Display for ValueSummary<'_> {
     }
 }
 
+#[verus_spec(result =>
+    ensures
+        result == value@.rank(),
+)]
 const fn value_rank(value: &Value) -> u8 {
     match value {
         Value::Null => 0,
@@ -1283,6 +1306,7 @@ impl fmt::Display for Value {
     }
 }
 
+#[verus_verify]
 impl Value {
     /// Create an empty [`Value::Array`]
     ///
@@ -1294,7 +1318,16 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Array(Seq::empty()),
+    )]
     pub fn new_array() -> Value {
+        proof! {
+            assert(Seq::<Value>::empty().map(
+                |i: int, value: Value| value@,
+            ) =~= Seq::<ValueView>::empty());
+        }
         Value::from(vec![])
     }
 
@@ -1308,7 +1341,19 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Object(vstd::set::Set::empty()),
+    )]
     pub fn new_object() -> Value {
+        proof! {
+            assert(vstd::map::Map::<Value, Value>::empty().dom().map(
+                |key: Value| (
+                    key@,
+                    vstd::map::Map::<Value, Value>::empty()[key]@,
+                ),
+            ) =~= vstd::set::Set::<(ValueView, ValueView)>::empty());
+        }
         Value::from(BTreeMap::new())
     }
 
@@ -1322,7 +1367,16 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Set(vstd::set::Set::empty()),
+    )]
     pub fn new_set() -> Value {
+        proof! {
+            assert(vstd::set::Set::<Value>::empty().map(
+                |value: Value| value@,
+            ) =~= vstd::set::Set::<ValueView>::empty());
+        }
         Value::from(BTreeSet::new())
     }
 }
@@ -1573,6 +1627,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl From<bool> for Value {
     /// Create a [`Value::Bool`] from `bool`.
     /// ```
@@ -1582,11 +1637,16 @@ impl From<bool> for Value {
     /// assert_eq!(Value::from(true), Value::Bool(true));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == b.into_value_view(),
+    )]
     fn from(b: bool) -> Self {
         Value::Bool(b)
     }
 }
 
+#[verus_verify]
 impl From<String> for Value {
     /// Create a [`Value::String`] from `string`.
     /// ```
@@ -1595,11 +1655,16 @@ impl From<String> for Value {
     /// assert_eq!(Value::from("Hello".to_string()), Value::String("Hello".into()));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == s.into_value_view(),
+    )]
     fn from(s: String) -> Self {
         Value::String(s.into())
     }
 }
 
+#[verus_verify]
 impl From<&str> for Value {
     /// Create a [`Value::String`] from `&str`.
     /// ```
@@ -1608,11 +1673,16 @@ impl From<&str> for Value {
     /// assert_eq!(Value::from("Hello"), Value::String("Hello".into()));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == s.into_value_view(),
+    )]
     fn from(s: &str) -> Self {
         Value::String(s.into())
     }
 }
 
+#[verus_verify]
 impl From<u128> for Value {
     /// Create a [`Value::Number`] from `u128`.
     /// ```
@@ -1623,11 +1693,16 @@ impl From<u128> for Value {
     ///   340_282_366_920_938_463_463_374_607_431_768_211_455u128);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u128) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<i128> for Value {
     /// Create a [`Value::Number`] from `i128`.
     /// ```
@@ -1638,11 +1713,16 @@ impl From<i128> for Value {
     ///   -170141183460469231731687303715884105728i128);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i128) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<u64> for Value {
     /// Create a [`Value::Number`] from `u64`.
     /// ```
@@ -1653,11 +1733,16 @@ impl From<u64> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u64) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<i64> for Value {
     /// Create a [`Value::Number`] from `i64`.
     /// ```
@@ -1668,11 +1753,16 @@ impl From<i64> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i64) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<u32> for Value {
     /// Create a [`Value::Number`] from `u32`.
     /// ```
@@ -1683,11 +1773,16 @@ impl From<u32> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u32) -> Self {
         Value::Number(Number::from(n as u64))
     }
 }
 
+#[verus_verify]
 impl From<i32> for Value {
     /// Create a [`Value::Number`] from `i32`.
     /// ```
@@ -1698,11 +1793,16 @@ impl From<i32> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i32) -> Self {
         Value::Number(Number::from(n as i64))
     }
 }
 
+#[verus_verify]
 impl From<f64> for Value {
     /// Create a [`Value::Number`] from `f64`.
     /// ```
@@ -1756,6 +1856,10 @@ impl From<f64> for Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: f64) -> Self {
         if !n.is_finite() {
             return Value::Null;
@@ -1837,6 +1941,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl From<usize> for Value {
     /// Create a [`Value::Number`] from `usize`.
     /// ```
@@ -1847,13 +1952,22 @@ impl From<usize> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: usize) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
 #[doc(hidden)]
+#[verus_verify]
 impl From<Number> for Value {
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: Number) -> Self {
         Value::Number(n)
     }
@@ -1937,6 +2051,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl Value {
     /// Cast value to [`& bool`] if [`Value::Bool`].
     /// ```
@@ -1946,6 +2061,13 @@ impl Value {
     /// assert_eq!(v.as_bool()?, &true);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Bool(b) => result matches Ok(value) && *value == b,
+                _ => result is Err,
+            },
+    )]
     pub fn as_bool(&self) -> Result<&bool> {
         match self {
             Value::Bool(b) => Ok(b),
@@ -1961,6 +2083,16 @@ impl Value {
     /// *v.as_bool_mut()? = false;
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Bool(b) => {
+                    &&& result matches Ok(value) && *value == b
+                    &&& final(self)@ == ValueView::Bool(*final(result->Ok_0))
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_bool_mut(&mut self) -> Result<&mut bool> {
         match self {
             Value::Bool(b) => Ok(b),
@@ -1983,6 +2115,13 @@ impl Value {
     /// assert!(v.as_u128().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::U128) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u128(&self) -> Result<u128> {
         match self {
             Value::Number(b) => {
@@ -2010,6 +2149,13 @@ impl Value {
     /// assert!(v.as_i128().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::I128) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i128(&self) -> Result<i128> {
         match self {
             Value::Number(b) => {
@@ -2037,6 +2183,13 @@ impl Value {
     /// assert!(v.as_u64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::U64) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u64(&self) -> Result<u64> {
         match self {
             Value::Number(b) => {
@@ -2064,6 +2217,13 @@ impl Value {
     /// assert!(v.as_i64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::I64) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i64(&self) -> Result<i64> {
         match self {
             Value::Number(b) => {
@@ -2091,6 +2251,13 @@ impl Value {
     /// assert!(v.as_u32().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u32::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u32(&self) -> Result<u32> {
         match self {
             Value::Number(b) => {
@@ -2120,6 +2287,13 @@ impl Value {
     /// assert!(v.as_i32().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i32::MIN as int, i32::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i32(&self) -> Result<i32> {
         match self {
             Value::Number(b) => {
@@ -2149,6 +2323,13 @@ impl Value {
     /// assert!(v.as_u16().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u16::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u16(&self) -> Result<u16> {
         match self {
             Value::Number(b) => {
@@ -2178,6 +2359,13 @@ impl Value {
     /// assert!(v.as_i16().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i16::MIN as int, i16::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i16(&self) -> Result<i16> {
         match self {
             Value::Number(b) => {
@@ -2207,6 +2395,13 @@ impl Value {
     /// assert!(v.as_u8().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u8::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u8(&self) -> Result<u8> {
         match self {
             Value::Number(b) => {
@@ -2236,6 +2431,13 @@ impl Value {
     /// assert!(v.as_i8().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i8::MIN as int, i8::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i8(&self) -> Result<i8> {
         match self {
             Value::Number(b) => {
@@ -2264,6 +2466,24 @@ impl Value {
     /// assert!(v.as_i64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Number(number) => match (number, result) {
+                    (NumberView::Float(f), Ok(value)) => f.is_finite_spec() && value == f,
+                    (NumberView::Float(f), Err(_)) => !f.is_finite_spec(),
+                    (NumberView::Integer(n), Ok(value)) => {
+                        &&& -9_007_199_254_740_992 <= n <= 9_007_199_254_740_992
+                        &&& number.to_f64_lossy_ensures(value)
+                    },
+                    // NumberView merges primitive and BigInt representations, which
+                    // legitimately differ at +/-2^53.
+                    (NumberView::Integer(n), Err(_)) =>
+                        n <= -9_007_199_254_740_992 || 9_007_199_254_740_992 <= n,
+                },
+                _ => result is Err,
+            },
+    )]
     pub fn as_f64(&self) -> Result<f64> {
         match self {
             Value::Number(b) => {
@@ -2284,6 +2504,13 @@ impl Value {
     /// assert_eq!(v.as_string()?.as_ref(), "Hello");
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::String(s) => result matches Ok(value) && value@ == s,
+                _ => result is Err,
+            },
+    )]
     pub fn as_string(&self) -> Result<&Rc<str>> {
         match self {
             Value::String(s) => Ok(s),
@@ -2299,6 +2526,16 @@ impl Value {
     /// *v.as_string_mut()? = "World".into();
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::String(s) => {
+                    &&& result matches Ok(value) && value@ == s
+                    &&& final(self)@ == ValueView::String(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_string_mut(&mut self) -> Result<&mut Rc<str>> {
         match self {
             Value::String(s) => Ok(s),
@@ -2307,6 +2544,13 @@ impl Value {
     }
 
     #[doc(hidden)]
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Number(n) => result matches Ok(value) && value@ == n,
+                _ => result is Err,
+            },
+    )]
     pub fn as_number(&self) -> Result<&Number> {
         match self {
             Value::Number(n) => Ok(n),
@@ -2315,6 +2559,16 @@ impl Value {
     }
 
     #[doc(hidden)]
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Number(n) => {
+                    &&& result matches Ok(value) && value@ == n
+                    &&& final(self)@ == ValueView::Number(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_number_mut(&mut self) -> Result<&mut Number> {
         match self {
             Value::Number(n) => Ok(n),
@@ -2330,6 +2584,14 @@ impl Value {
     /// assert_eq!(v.as_array()?[0], Value::from("Hello"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Array(array) =>
+                    result matches Ok(value) && value@ == array,
+                _ => result is Err,
+            },
+    )]
     pub fn as_array(&self) -> Result<&Array> {
         match self {
             Value::Array(a) => Ok(a),
@@ -2345,6 +2607,16 @@ impl Value {
     /// v.as_array_mut()?.push(Value::from("World"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Array(array) => {
+                    &&& result matches Ok(value) && value@ == array
+                    &&& final(self)@ == ValueView::Array(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_array_mut(&mut self) -> Result<&mut Array> {
         match self {
             Value::Array(a) => Ok(Rc::make_mut(a)),
@@ -2366,6 +2638,14 @@ impl Value {
     /// assert_eq!(v.as_set()?.first(), Some(&Value::from("Hello")));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Set(set) =>
+                    result matches Ok(value) && value@ == set,
+                _ => result is Err,
+            },
+    )]
     pub fn as_set(&self) -> Result<&Set> {
         match self {
             Value::Set(s) => Ok(s),
@@ -2387,6 +2667,16 @@ impl Value {
     /// v.as_set_mut()?.insert(Value::from("World"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Set(set) => {
+                    &&& result matches Ok(value) && value@ == set
+                    &&& final(self)@ == ValueView::Set(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_set_mut(&mut self) -> Result<&mut Set> {
         match self {
             Value::Set(s) => Ok(Rc::make_mut(s)),
@@ -2411,6 +2701,14 @@ impl Value {
     /// );
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Object(object) =>
+                    result matches Ok(value) && value@ == object,
+                _ => result is Err,
+            },
+    )]
     pub fn as_object(&self) -> Result<&Object> {
         match self {
             Value::Object(m) => Ok(m),
@@ -2432,6 +2730,16 @@ impl Value {
     /// v.as_object_mut()?.insert(Value::from("Good"), Value::from("Bye"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Object(object) => {
+                    &&& result matches Ok(value) && value@ == object
+                    &&& final(self)@ == ValueView::Object(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_object_mut(&mut self) -> Result<&mut Object> {
         match self {
             Value::Object(m) => Ok(Rc::make_mut(m)),

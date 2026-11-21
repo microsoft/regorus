@@ -20,6 +20,7 @@ verus! {
 
 use vstd::arithmetic::power2::pow2;
 use vstd::float::*;
+use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::cmp::PartialEqIs;
 use vstd::std_specs::cmp::PartialOrdIs;
 
@@ -224,6 +225,12 @@ pub axiom fn axiom_f64_to_i64_backcast(f: f64)
 pub axiom fn axiom_f64_obeys_eq_spec()
     ensures
         <f64 as vstd::std_specs::cmp::PartialEqSpec>::obeys_eq_spec(),
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::eq_ensures::<f64>(f1, f2, result)
+                ==> result == f1.eq_spec(&f2),
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::ne_ensures::<f64>(f1, f2, result)
+                ==> result == !f1.eq_spec(&f2),
 ;
 
 pub axiom fn axiom_f64_obeys_partial_cmp_spec()
@@ -233,6 +240,18 @@ pub axiom fn axiom_f64_obeys_partial_cmp_spec()
 
 pub axiom fn axiom_f64_comparisons_match_ieee()
     ensures
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::lt_ensures::<f64>(f1, f2, result)
+                ==> result == f1.ieee_lt(f2),
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::le_ensures::<f64>(f1, f2, result)
+                ==> result == f1.ieee_le(f2),
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::gt_ensures::<f64>(f1, f2, result)
+                ==> result == f1.ieee_gt(f2),
+        forall|f1: f64, f2: f64, result: bool|
+            #[trigger] vstd::std_specs::cmp::ge_ensures::<f64>(f1, f2, result)
+                ==> result == f1.ieee_ge(f2),
         forall|f1: f64, f2: f64| #[trigger] f1.ieee_lt(f2) <==> f1.is_lt(&f2),
         forall|f1: f64, f2: f64| #[trigger] f1.ieee_le(f2) <==> f1.is_le(&f2),
         forall|f1: f64, f2: f64| #[trigger] f1.ieee_gt(f2) <==> f1.is_gt(&f2),
@@ -266,6 +285,21 @@ pub axiom fn axiom_f64_ops_deterministic()
         forall|lhs: f64, rhs: f64| #[trigger]
             <f64 as vstd::std_specs::ops::DivSpec>::div_spec(lhs, rhs)
                 == lhs.ieee_div(rhs),
+        forall|value: f64, result: f64|
+            #[trigger] vstd::std_specs::ops::neg_ensures::<f64>(value, result)
+                ==> result == value.ieee_neg(),
+        forall|lhs: f64, rhs: f64, result: f64|
+            #[trigger] vstd::std_specs::ops::add_ensures::<f64>(lhs, rhs, result)
+                ==> result == lhs.ieee_add(rhs),
+        forall|lhs: f64, rhs: f64, result: f64|
+            #[trigger] vstd::std_specs::ops::sub_ensures::<f64>(lhs, rhs, result)
+                ==> result == lhs.ieee_sub(rhs),
+        forall|lhs: f64, rhs: f64, result: f64|
+            #[trigger] vstd::std_specs::ops::mul_ensures::<f64>(lhs, rhs, result)
+                ==> result == lhs.ieee_mul(rhs),
+        forall|lhs: f64, rhs: f64, result: f64|
+            #[trigger] vstd::std_specs::ops::div_ensures::<f64>(lhs, rhs, result)
+                ==> result == lhs.ieee_div(rhs),
         forall|n: i8, f: f64| float_cast_spec::<i8, f64>(n, f) ==> f == ieee_float_cast::<i8, f64>(n),
         forall|n: u8, f: f64| float_cast_spec::<u8, f64>(n, f) ==> f == ieee_float_cast::<u8, f64>(n),
         forall|n: i8, f: f64| float_cast_spec::<f64, i8>(f, n) ==> n == ieee_float_cast::<f64, i8>(f),

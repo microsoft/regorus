@@ -16,6 +16,8 @@
 
 mod cursor;
 mod freeze;
+#[cfg(verus_keep_ghost)]
+mod freeze_assumptions;
 mod iter;
 mod mutate;
 mod serde;
@@ -26,6 +28,10 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use crate::value::Value;
+use vstd::prelude::{verus_spec, verus_verify};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 #[cfg(feature = "rvm")]
 pub use cursor::ObjectCursor;
@@ -47,11 +53,17 @@ pub use iter::{IntoIter, Iter, IterMut};
 ///   resumable; cheapest per-step cost. Used by interpreter/RVM when iteration
 ///   must yield mid-flight.
 #[derive(Default, Clone)]
+#[verus_verify]
+#[verus_verify(accept_recursive_types)]
+#[verus_verify(external_derive)]
 pub struct Object {
     pub(super) repr: Repr,
 }
 
 #[derive(Clone)]
+#[verus_verify]
+#[verus_verify(accept_recursive_types)]
+#[verus_verify(external_derive)]
 pub(super) enum Repr {
     Empty,
     /// Compact sorted, deduplicated entries with no spare capacity.
@@ -62,6 +74,69 @@ pub(super) enum Repr {
     Frozen(Box<[(Value, Value)]>),
     BTree(BTreeMap<Value, Value>),
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+// Naming the tuple exposes the field projection to Verus's height axiom.
+proof fn lemma_entry_key_decreases(entry: (Value, Value))
+    ensures
+        is_smaller_than(entry.0, entry),
+{
+}
+
+impl Object {
+    pub(crate) closed spec fn deep_view(&self) -> crate::verify::value_specs::ObjectView
+        decreases *self,
+    {
+        decreases_by(Self::deep_view_decreases);
+
+        match &self.repr {
+            Repr::Empty => vstd::set::Set::empty(),
+            Repr::Frozen(entries) => entries@.to_set().map(
+                |entry: (Value, Value)| if entries@.contains(entry) {
+                    (
+                        crate::verify::value_specs::value_view(entry.0),
+                        crate::verify::value_specs::value_view(entry.1),
+                    )
+                } else {
+                    arbitrary()
+                },
+            ),
+            Repr::BTree(entries) => entries@.dom().map(
+                |key: Value| if entries@.dom().contains(key) {
+                    (
+                        crate::verify::value_specs::value_view(key),
+                        crate::verify::value_specs::value_view(entries@[key]),
+                    )
+                } else {
+                    arbitrary()
+                },
+            ),
+        }
+    }
+
+    #[verifier::decreases_by]
+    proof fn deep_view_decreases(&self) {
+        if let Repr::BTree(entries) = &self.repr {
+            assert forall|key: Value| entries@.dom().contains(key) implies
+                #[trigger] is_smaller_than(key, *self) by {
+                vstd::map::axiom_map_decreases_to_entry(entries@, key);
+                lemma_entry_key_decreases((key, entries@[key]));
+            }
+        }
+    }
+}
+
+impl View for Object {
+    type V = crate::verify::value_specs::ObjectView;
+
+    open(crate) spec fn view(&self) -> Self::V {
+        self.deep_view()
+    }
+}
+
+} // verus!
 
 impl Default for Repr {
     #[inline]
@@ -80,13 +155,20 @@ impl Drop for Object {
     }
 }
 
+#[verus_verify]
 impl Object {
     /// Create an empty `Object`.
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == vstd::set::Set::empty(),
+    )]
     pub const fn new() -> Self {
         Self { repr: Repr::Empty }
     }
+}
 
+impl Object {
     #[inline]
     pub fn len(&self) -> usize {
         match &self.repr {
@@ -97,6 +179,11 @@ impl Object {
     }
 
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result == (self@.len() == 0),
+    )]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -113,6 +200,11 @@ impl Object {
     }
 
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result == crate::verify::value_specs::object_value(self@, key@).is_some(),
+    )]
     pub fn contains_key(&self, key: &Value) -> bool {
         self.get(key).is_some()
     }
