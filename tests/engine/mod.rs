@@ -180,6 +180,118 @@ fn numeric_rule_paths_keep_integer_decimal_equivalence() -> Result<()> {
 }
 
 #[test]
+fn typed_scalar_ref_head_entrypoints_and_overrides_preserve_distinct_types() -> Result<()> {
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "policy.rego".to_string(),
+        r#"
+        package policy
+        import rego.v1
+        items[1].v := "num_one"
+        items["1"].v := "str_one"
+        items[1e1].v := "num_ten"
+        items[-0.0].v := "num_zero"
+        items[9223372036854775808].v := "pow2_63"
+        items[true].v := "bool_true"
+        items["true"].v := "str_true"
+        items[false].v := "bool_false"
+        items["false"].v := "str_false"
+        items[null].v := "null_val"
+        items["null"].v := "str_null"
+
+        patched_num := val if {
+            val := data.policy.items[1].v with data.policy.items[1].v as "patched_num"
+        }
+        sibling_str_num := val if {
+            val := data.policy.items["1"].v with data.policy.items[1].v as "patched_num"
+        }
+        patched_bool := val if {
+            val := data.policy.items[true].v with data.policy.items[true].v as "patched_bool"
+        }
+        sibling_str_true := val if {
+            val := data.policy.items["true"].v with data.policy.items[true].v as "patched_bool"
+        }
+        patched_null := val if {
+            val := data.policy.items[null].v with data.policy.items[null].v as "patched_null"
+        }
+        sibling_str_null := val if {
+            val := data.policy.items["null"].v with data.policy.items[null].v as "patched_null"
+        }
+
+        override_check := {
+            "num": patched_num,
+            "str_num": sibling_str_num,
+            "bool_true": patched_bool,
+            "str_true": sibling_str_true,
+            "null_val": patched_null,
+            "str_null": sibling_str_null
+        }
+        "#
+        .to_string(),
+    )?;
+
+    let cases = [
+        ("data.policy.items[1].v", Value::from("num_one")),
+        ("data.policy.items[1.0].v", Value::from("num_one")),
+        (r#"data.policy.items["1"].v"#, Value::from("str_one")),
+        ("data.policy.items[10].v", Value::from("num_ten")),
+        ("data.policy.items[1e1].v", Value::from("num_ten")),
+        ("data.policy.items[0].v", Value::from("num_zero")),
+        ("data.policy.items[-0.0].v", Value::from("num_zero")),
+        (
+            "data.policy.items[9223372036854775808].v",
+            Value::from("pow2_63"),
+        ),
+        (
+            "data.policy.items[9223372036854775808.0].v",
+            Value::from("pow2_63"),
+        ),
+        ("data.policy.items[true].v", Value::from("bool_true")),
+        (r#"data.policy.items["true"].v"#, Value::from("str_true")),
+        ("data.policy.items[false].v", Value::from("bool_false")),
+        (r#"data.policy.items["false"].v"#, Value::from("str_false")),
+        ("data.policy.items[null].v", Value::from("null_val")),
+        (r#"data.policy.items["null"].v"#, Value::from("str_null")),
+    ];
+
+    for (entrypoint, expected) in &cases {
+        assert_eq!(
+            engine.eval_rule((*entrypoint).to_string())?,
+            *expected,
+            "eval_rule for {entrypoint}"
+        );
+        let compiled = engine.compile_with_entrypoint(&(*entrypoint).into())?;
+        assert_eq!(
+            compiled.eval_with_input(Value::new_object())?,
+            *expected,
+            "compiled eval for {entrypoint}"
+        );
+    }
+
+    let expected_override = Value::from_json_str(
+        r#"{
+            "num": "patched_num",
+            "str_num": "str_one",
+            "bool_true": "patched_bool",
+            "str_true": "str_true",
+            "null_val": "patched_null",
+            "str_null": "str_null"
+        }"#,
+    )?;
+    assert_eq!(
+        engine.eval_rule("data.policy.override_check".to_string())?,
+        expected_override
+    );
+    let compiled_override = engine.compile_with_entrypoint(&"data.policy.override_check".into())?;
+    assert_eq!(
+        compiled_override.eval_with_input(Value::new_object())?,
+        expected_override
+    );
+
+    Ok(())
+}
+
+#[test]
 fn namespace_literal_dot_rule_path_uses_bracketed_component() -> Result<()> {
     let mut engine = Engine::new();
     engine.add_policy(

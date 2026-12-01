@@ -916,7 +916,7 @@ fn namespace_entrypoint_roundtrips_and_reuses_vm_state() -> Result<()> {
 }
 
 #[test]
-fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()> {
+fn numeric_namespace_selectors_do_not_alias_string_packages_on_reused_vm() -> Result<()> {
     let entrypoint = "data.consumer.result";
     let mut engine = Engine::new();
     engine.add_data(Value::from_json_str(
@@ -950,22 +950,33 @@ fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()>
     let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
     let data = engine.get_data();
     let cases = [
-        (r#"{"selector":"1"}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":1}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":1.0}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1.0"}"#, r#"{"extra":90,"value":70}"#),
-        (r#"{"selector":1.0}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1"}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1.0"}"#, r#"{"extra":90,"value":70}"#),
+        (
+            r#"{"selector":"1"}"#,
+            Value::from_json_str(r#"{"extra":9,"value":7}"#)?,
+        ),
+        (r#"{"selector":1}"#, Value::Undefined),
+        (r#"{"selector":1.0}"#, Value::Undefined),
+        (
+            r#"{"selector":"1.0"}"#,
+            Value::from_json_str(r#"{"extra":90,"value":70}"#)?,
+        ),
+        (r#"{"selector":1.0}"#, Value::Undefined),
+        (
+            r#"{"selector":"1"}"#,
+            Value::from_json_str(r#"{"extra":9,"value":7}"#)?,
+        ),
+        (
+            r#"{"selector":"1.0"}"#,
+            Value::from_json_str(r#"{"extra":90,"value":70}"#)?,
+        ),
     ];
 
-    for (input_json, expected_json) in cases {
+    for (input_json, expected) in &cases {
         let input = Value::from_json_str(input_json)?;
-        let expected = Value::from_json_str(expected_json)?;
         engine.set_input(input);
         assert_eq!(
             engine.eval_rule(entrypoint.to_string())?,
-            expected,
+            *expected,
             "interpreter result for input {input_json}"
         );
     }
@@ -976,11 +987,11 @@ fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()>
         vm.set_data(data.clone())?;
         vm.set_execution_mode(mode);
 
-        for (input_json, expected_json) in cases {
+        for (input_json, expected) in &cases {
             vm.set_input(Value::from_json_str(input_json)?);
             assert_eq!(
                 vm.execute_entry_point_by_name(entrypoint)?,
-                Value::from_json_str(expected_json)?,
+                *expected,
                 "{mode:?} result for input {input_json}"
             );
         }

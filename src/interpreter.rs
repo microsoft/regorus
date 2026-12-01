@@ -22,8 +22,8 @@ use crate::utils::*;
 #[cfg(not(feature = "std"))]
 use crate::utils::{
     append_path_component, append_path_value_component, format_path_components, format_string_path,
-    get_extra_arg, get_path_string, get_root_var, get_rule_path_components,
-    split_canonical_path_root, FunctionTable, PathComponent,
+    get_extra_arg, get_path_string, get_rule_path_components, split_canonical_path_root,
+    FunctionTable, PathComponent,
 };
 use crate::value::*;
 use crate::*;
@@ -152,7 +152,13 @@ struct StatementLoop<'a> {
 // Path components in processed_paths are strings, and the ordinary processed marker uses
 // Undefined. This boolean key records an explicit data WITH replacement without colliding
 // with either.
-const EXPLICIT_DATA_WITH_OVERRIDE_MARKER: Value = Value::Bool(true);
+// Sentinel values stored under `Value::Undefined` in `processed_paths`:
+// - `Value::Null`: path has been evaluated/processed normally.
+// - `Value::Bool(true)`: path was explicitly overridden by a `with data...` modifier.
+// Using `Value::Undefined` as the map key avoids collisions with real scalar path keys
+// such as `items[true]`, `items[1]`, or `items[null]`.
+const PROCESSED_PATH_MARKER: Value = Value::Null;
+const EXPLICIT_DATA_WITH_OVERRIDE_VALUE: Value = Value::Bool(true);
 
 const MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
 
@@ -741,13 +747,14 @@ impl Interpreter {
 
                         // Handle indexing into data.
                         if index != Value::Undefined {
-                            if let Ok(ref_components) =
-                                Parser::get_static_string_path_components(refr)
-                            {
-                                if ref_components.first().map(String::as_str) == Some("data") {
-                                    let ref_component_refs: Vec<&str> =
-                                        ref_components.iter().map(String::as_str).collect();
-                                    if let Ok(ref_path) = format_string_path(&ref_component_refs) {
+                            if let Ok(ref_components) = get_rule_path_components(refr) {
+                                if ref_components.first().and_then(PathComponent::as_str)
+                                    == Some("data")
+                                    && !ref_components
+                                        .iter()
+                                        .any(|c| matches!(c, PathComponent::Raw(_)))
+                                {
+                                    if let Ok(ref_path) = format_path_components(&ref_components) {
                                         let mut rule_path =
                                             append_path_value_component(&ref_path, &index)?;
                                         for component in &path {
@@ -756,40 +763,19 @@ impl Interpreter {
                                         }
                                         self.ensure_rule_evaluated(rule_path)?;
 
-                                        if matches!(&index, Value::Number(_)) {
-                                            let mut string_path = append_path_component(
-                                                &ref_path,
-                                                &index.to_string(),
-                                            )?;
-                                            for component in &path {
-                                                string_path =
-                                                    append_path_component(&string_path, component)?;
-                                            }
-                                            if self.compiled_policy.rules.contains_key(&string_path)
-                                                || self
-                                                    .compiled_policy
-                                                    .default_rules
-                                                    .contains_key(&string_path)
+                                        if let Value::String(value) = &index {
+                                            if let Some(mut module_path) = ref_components
+                                                .iter()
+                                                .map(|c| c.as_str().map(String::from))
+                                                .collect::<Option<Vec<String>>>()
                                             {
-                                                self.ensure_rule_evaluated(string_path)?;
+                                                module_path.push(value.as_ref().to_string());
+                                                module_path.extend(
+                                                    path.iter()
+                                                        .map(|component| (*component).to_string()),
+                                                );
+                                                self.ensure_module_evaluated(&module_path)?;
                                             }
-                                        }
-
-                                        let index_component = match &index {
-                                            Value::String(value) => {
-                                                Some(value.as_ref().to_string())
-                                            }
-                                            Value::Number(_) => Some(index.to_string()),
-                                            _ => None,
-                                        };
-                                        if let Some(index_component) = index_component {
-                                            let mut module_path = ref_components.clone();
-                                            module_path.push(index_component);
-                                            module_path.extend(
-                                                path.iter()
-                                                    .map(|component| (*component).to_string()),
-                                            );
-                                            self.ensure_module_evaluated(&module_path)?;
                                         }
                                     }
                                 }
@@ -797,18 +783,7 @@ impl Interpreter {
                         }
 
                         let obj = self.eval_expr(refr)?;
-
-                        let mut v = obj[&index].clone();
-                        // Qualified references starting with data (e.g data.p.q) can
-                        // be indexed using numbers. The number will be converted to string
-                        // if a matching key exists.
-                        if v == Value::Undefined
-                            && matches!(index, Value::Number(_))
-                            && get_root_var(refr)?.text() == "data"
-                        {
-                            let index = index.to_string();
-                            v = obj[index].clone();
-                        }
+                        let v = obj[&index].clone();
                         return Ok(Self::get_value_chained(v, &path[..]));
                     }
                 },
@@ -1275,8 +1250,8 @@ impl Interpreter {
     fn copy_explicit_data_with_override_markers(
         &mut self,
         paths: &Value,
-        path: &mut Vec<String>,
-        overridden_paths: &mut Vec<Vec<String>>,
+        path: &mut Vec<PathComponent>,
+        overridden_paths: &mut Vec<Vec<PathComponent>>,
     ) -> Result<Value> {
         let mut inherited_paths = Value::new_object();
         let Value::Object(entries) = paths else {
@@ -1286,16 +1261,18 @@ impl Interpreter {
         for (key, value) in entries.iter() {
             self.check_execution_time()?;
             self.memory_check()?;
-            if key == &EXPLICIT_DATA_WITH_OVERRIDE_MARKER {
-                inherited_paths
-                    .as_object_mut()?
-                    .insert(key.clone(), value.clone());
-                let mut overridden_path = vec!["data".to_string()];
-                overridden_path.extend(path.iter().cloned());
-                overridden_paths.push(overridden_path);
-                self.memory_check()?;
-            } else if let Value::String(component) = key {
-                path.push(component.to_string());
+            if *key == Value::Undefined {
+                if *value == EXPLICIT_DATA_WITH_OVERRIDE_VALUE {
+                    inherited_paths
+                        .as_object_mut()?
+                        .insert(Value::Undefined, EXPLICIT_DATA_WITH_OVERRIDE_VALUE);
+                    let mut overridden_path = vec![PathComponent::String("data".to_string())];
+                    overridden_path.extend(path.iter().cloned());
+                    overridden_paths.push(overridden_path);
+                    self.memory_check()?;
+                }
+            } else if let Some(component) = PathComponent::from_value(key) {
+                path.push(component);
                 let child =
                     self.copy_explicit_data_with_override_markers(value, path, overridden_paths)?;
                 let _ = path.pop();
@@ -1309,7 +1286,10 @@ impl Interpreter {
         Ok(inherited_paths)
     }
 
-    fn suppress_rules_under_data_override(&mut self, overridden_path: &[String]) -> Result<()> {
+    fn suppress_rules_under_data_override(
+        &mut self,
+        overridden_path: &[PathComponent],
+    ) -> Result<()> {
         let compiled_policy = self.compiled_policy.clone();
         for (rule_path, rules) in &compiled_policy.rules {
             self.check_execution_time()?;
@@ -1358,7 +1338,7 @@ impl Interpreter {
 
             let processed_paths =
                 core::mem::replace(&mut self.processed_paths, Value::new_object());
-            let mut overridden_paths: Vec<Vec<String>> = Vec::new();
+            let mut overridden_paths: Vec<Vec<PathComponent>> = Vec::new();
             let inherited_paths = match self.copy_explicit_data_with_override_markers(
                 &processed_paths,
                 &mut Vec::new(),
@@ -1422,7 +1402,10 @@ impl Interpreter {
                     let mut target_is_function = self.lookup_function_by_name(&target).is_some()
                         || Self::is_builtin(wm.refr.span(), &target);
 
-                    let root = path.first().map(PathComponent::value).unwrap_or_default();
+                    let root = path
+                        .first()
+                        .and_then(PathComponent::as_str)
+                        .unwrap_or_default();
                     if !target_is_function && root != "data" && root != "input" {
                         // target must be a function.
                         if self.lookup_function_by_name(&target).is_none()
@@ -1478,7 +1461,7 @@ impl Interpreter {
                         let Some(first) = path.first() else {
                             bail!(wm.refr.span().error("empty path in with modifier"));
                         };
-                        if first.value() == "input" || first.value() == "data" {
+                        if matches!(first.as_str(), Some("input") | Some("data")) {
                             // Override existing values in case of conflict.
                             let mut obj = &mut with_document;
                             for component in &path {
@@ -1486,19 +1469,14 @@ impl Interpreter {
                                     *obj = Value::new_object();
                                 }
 
-                                obj = obj.as_object_mut()?.get_or_insert_with(
-                                    Value::String(component.value().to_string().into()),
-                                    Value::new_object,
-                                );
+                                obj = obj
+                                    .as_object_mut()?
+                                    .get_or_insert_with(component.to_value(), Value::new_object);
                             }
                             *obj = value;
 
-                            if first.value() == "data" {
-                                let overridden_path: Vec<String> = path
-                                    .iter()
-                                    .map(|component| component.value().to_string())
-                                    .collect();
-                                overridden_paths.push(overridden_path);
+                            if first.as_str() == Some("data") {
+                                overridden_paths.push(path);
                             }
                         } else {
                             bail!(wm.refr.span().error("not a valid target for with modifier"));
@@ -1517,12 +1495,11 @@ impl Interpreter {
                     let (_, overridden_subtree) = overridden_path
                         .split_first()
                         .ok_or_else(|| anyhow!("empty path in with modifier"))?;
-                    self.mark_data_with_override(
-                        &overridden_subtree
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
-                    )?;
+                    let overridden_values: Vec<Value> = overridden_subtree
+                        .iter()
+                        .map(PathComponent::to_value)
+                        .collect();
+                    self.mark_data_with_override_values(&overridden_values)?;
                     self.suppress_rules_under_data_override(overridden_path)?;
                 }
                 self.with_document = with_document;
@@ -3453,11 +3430,11 @@ impl Interpreter {
                 .get(&path)
                 .cloned()
                 .ok_or_else(|| anyhow!("missing components for registered rule path {path}"))?;
-            let comps: Vec<&str> = components.iter().map(String::as_str).collect();
-            let (_, tail) = comps
+            let (_, tail) = components
                 .split_first()
                 .ok_or_else(|| anyhow!("internal error: expected rule path components"))?;
-            self.mark_processed(tail)?;
+            let tail_values: Vec<Value> = tail.iter().map(PathComponent::to_value).collect();
+            self.mark_processed_values(&tail_values)?;
         }
         Ok(())
     }
@@ -3465,8 +3442,8 @@ impl Interpreter {
     fn is_processed(&self, path: &[&str]) -> Result<bool> {
         let mut obj = &self.processed_paths;
         for p in path {
-            // Prefix has already been processed.
-            if obj[&Value::Undefined] == Value::Null {
+            // Prefix has already been processed (either normally or via `with`).
+            if obj[&Value::Undefined] != Value::Undefined {
                 return Ok(true);
             }
 
@@ -3477,7 +3454,7 @@ impl Interpreter {
             }
         }
 
-        Ok(obj[&Value::Undefined] == Value::Null)
+        Ok(obj[&Value::Undefined] != Value::Undefined)
     }
 
     fn mark_processed(&mut self, path: &[&str]) -> Result<()> {
@@ -3485,25 +3462,38 @@ impl Interpreter {
         if obj == &Value::Undefined {
             *obj = Value::new_object();
         }
-        obj.as_object_mut()?.insert(Value::Undefined, Value::Null);
+        let map = obj.as_object_mut()?;
+        if map.get(&Value::Undefined) != Some(&EXPLICIT_DATA_WITH_OVERRIDE_VALUE) {
+            map.insert(Value::Undefined, PROCESSED_PATH_MARKER);
+        }
         Ok(())
     }
 
-    fn mark_data_with_override(&mut self, path: &[&str]) -> Result<()> {
-        self.mark_processed(path)?;
-        let obj = self.processed_paths.make_or_get_value_mut(path)?;
+    fn mark_processed_values(&mut self, path: &[Value]) -> Result<()> {
+        let obj = self.processed_paths.make_or_get_value_mut_values(path)?;
+        if obj == &Value::Undefined {
+            *obj = Value::new_object();
+        }
+        let map = obj.as_object_mut()?;
+        if map.get(&Value::Undefined) != Some(&EXPLICIT_DATA_WITH_OVERRIDE_VALUE) {
+            map.insert(Value::Undefined, PROCESSED_PATH_MARKER);
+        }
+        Ok(())
+    }
+
+    fn mark_data_with_override_values(&mut self, path: &[Value]) -> Result<()> {
+        let obj = self.processed_paths.make_or_get_value_mut_values(path)?;
+        if obj == &Value::Undefined {
+            *obj = Value::new_object();
+        }
         obj.as_object_mut()?
-            .insert(EXPLICIT_DATA_WITH_OVERRIDE_MARKER.clone(), Value::Null);
+            .insert(Value::Undefined, EXPLICIT_DATA_WITH_OVERRIDE_VALUE);
         Ok(())
     }
 
     fn has_explicit_data_with_override_ancestor(&self, path: &[&str]) -> Result<bool> {
         let mut obj = &self.processed_paths;
-        if obj
-            .as_object()?
-            .get(&EXPLICIT_DATA_WITH_OVERRIDE_MARKER)
-            .is_some()
-        {
+        if obj.as_object()?.get(&Value::Undefined) == Some(&EXPLICIT_DATA_WITH_OVERRIDE_VALUE) {
             return Ok(true);
         }
 
@@ -3513,11 +3503,7 @@ impl Interpreter {
                 value => obj = value,
             }
 
-            if obj
-                .as_object()?
-                .get(&EXPLICIT_DATA_WITH_OVERRIDE_MARKER)
-                .is_some()
-            {
+            if obj.as_object()?.get(&Value::Undefined) == Some(&EXPLICIT_DATA_WITH_OVERRIDE_VALUE) {
                 return Ok(true);
             }
         }
@@ -3779,9 +3765,7 @@ impl Interpreter {
         }
     }
 
-    fn make_rule_context(&self, head: &RuleHead) -> Result<(Context, Vec<Span>)> {
-        let module = self.current_module()?;
-        let mut path = Parser::get_path_ref_components(&module.package.refr)?;
+    fn make_rule_context(head: &RuleHead) -> Result<Context> {
         match head {
             RuleHead::Compr { refr, assign, .. } => {
                 let output_expr = assign.as_ref().map(|assign| assign.value.clone());
@@ -3792,32 +3776,24 @@ impl Interpreter {
                     _ => (refr, None, Value::new_array()),
                 };
 
-                Parser::get_path_ref_components_into(refr, &mut path)?;
-                Ok((
-                    Context {
-                        key_expr,
-                        output_expr,
-                        value,
-                        rule_ref: Some(refr.clone()),
-                        ..Context::default()
-                    },
-                    path,
-                ))
+                Ok(Context {
+                    key_expr,
+                    output_expr,
+                    value,
+                    rule_ref: Some(refr.clone()),
+                    ..Context::default()
+                })
             }
             RuleHead::Set { refr, key, .. } => {
-                Parser::get_path_ref_components_into(refr, &mut path)?;
                 let is_old_style_set = key.is_none();
-                Ok((
-                    Context {
-                        output_expr: key.clone(),
-                        value: Value::new_set(),
-                        rule_ref: Some(refr.clone()),
-                        is_set: true,
-                        is_old_style_set,
-                        ..Context::default()
-                    },
-                    path,
-                ))
+                Ok(Context {
+                    output_expr: key.clone(),
+                    value: Value::new_set(),
+                    rule_ref: Some(refr.clone()),
+                    is_set: true,
+                    is_old_style_set,
+                    ..Context::default()
+                })
             }
             other => bail!("internal error: unhandled rule ref type: {other:?}"),
         }
@@ -3957,6 +3933,13 @@ impl Interpreter {
     fn get_value_chained(mut obj: Value, path: &[&str]) -> Value {
         for p in path {
             obj = obj[&Value::String(p.to_string().into())].clone();
+        }
+        obj
+    }
+
+    fn get_value_chained_values(mut obj: Value, path: &[Value]) -> Value {
+        for p in path {
+            obj = obj[p].clone();
         }
         obj
     }
@@ -4155,7 +4138,7 @@ impl Interpreter {
                 };
 
                 path.extend(get_rule_path_components(refr)?);
-                let paths: Vec<&str> = path.iter().map(PathComponent::value).collect();
+                let paths: Vec<Value> = path.iter().map(PathComponent::to_value).collect();
 
                 Self::check_default_value(value)?;
                 let value = self.eval_expr(value)?;
@@ -4169,7 +4152,7 @@ impl Interpreter {
                     let mut object = Value::new_object();
                     object.as_object_mut()?.insert(index.clone(), value);
 
-                    let vref = Self::make_or_get_value_mut(&mut self.data, &paths)?;
+                    let vref = self.data.make_or_get_value_mut_values(&paths)?;
 
                     if let Value::Object(btree) = &vref {
                         if !btree.contains_key(&index) {
@@ -4179,7 +4162,7 @@ impl Interpreter {
                         Self::merge_rule_value(span, vref, object)?;
                     }
                 } else {
-                    let vref = Self::make_or_get_value_mut(&mut self.data, &paths)?;
+                    let vref = self.data.make_or_get_value_mut_values(&paths)?;
                     if let Value::Undefined = &vref {
                         Self::merge_rule_value(span, vref, value)?;
                     }
@@ -4226,11 +4209,13 @@ impl Interpreter {
                                 registered_components.split_first().ok_or_else(|| {
                                     anyhow!("internal error: expected rule path components")
                                 })?;
-                            if root != "data" {
+                            if root.as_str() != Some("data") {
                                 bail!("internal error: rule path must start with data");
                             }
-                            let value_path: Vec<&str> = tail.iter().map(String::as_str).collect();
-                            let value = Self::get_value_chained(self.data.clone(), &value_path);
+                            let value_path: Vec<Value> =
+                                tail.iter().map(PathComponent::to_value).collect();
+                            let value =
+                                Self::get_value_chained_values(self.data.clone(), &value_path);
 
                             if value != Value::Undefined {
                                 return Ok(value);
@@ -4246,11 +4231,10 @@ impl Interpreter {
         bail!("Could not find default rule for path: {}", rule_path);
     }
 
-    fn update_data(
+    fn update_data_values(
         &mut self,
         span: &Span,
-        _refr: &Expr,
-        path: &[&str],
+        path: &[Value],
         value: Value,
         merge: RuleValueMerge,
     ) -> Result<()> {
@@ -4258,8 +4242,8 @@ impl Interpreter {
             return Ok(());
         }
         // Ensure that path is created.
-        let vref = Self::make_or_get_value_mut(&mut self.data, path)?;
-        if Self::get_value_chained(self.init_data.clone(), path) == Value::Undefined {
+        let vref = self.data.make_or_get_value_mut_values(path)?;
+        if Self::get_value_chained_values(self.init_data.clone(), path) == Value::Undefined {
             match merge {
                 RuleValueMerge::Strict => Self::merge_rule_value_strict(span, vref, value),
                 RuleValueMerge::Combine => Self::merge_rule_value(span, vref, value),
@@ -4323,7 +4307,7 @@ impl Interpreter {
             } => {
                 match rule_head {
                     RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. } => {
-                        let (ctx, _) = self.make_rule_context(rule_head)?;
+                        let ctx = Self::make_rule_context(rule_head)?;
                         let is_set = ctx.is_set;
                         let is_object = ctx.key_expr.is_some() && !is_set;
 
@@ -4387,17 +4371,15 @@ impl Interpreter {
                     } => {
                         let current_module = self.current_module()?;
                         let mut path =
-                            Self::get_rule_path_components(&current_module.package.refr)?;
-                        path.extend(Self::get_rule_path_components(refr)?);
-                        let path: Vec<&str> = path.iter().map(|s| s.as_ref()).collect();
+                            Self::get_rule_value_path_components(&current_module.package.refr)?;
+                        path.extend(Self::get_rule_value_path_components(refr)?);
 
                         // Ensure that for functions with a nesting level (e.g: a.foo),
                         // `a` is created as an empty object.
                         if let Some((_, prefix)) = path.split_last() {
                             if !prefix.is_empty() {
-                                self.update_data(
+                                self.update_data_values(
                                     span,
-                                    refr,
                                     prefix,
                                     Value::new_object(),
                                     RuleValueMerge::Combine,
@@ -4413,9 +4395,8 @@ impl Interpreter {
                             };
 
                             let value = self.eval_rule_bodies(ctx, span, rule_body)?;
-                            self.update_data(
+                            self.update_data_values(
                                 refr.span(),
-                                refr,
                                 &path[..],
                                 value,
                                 RuleValueMerge::Strict,
@@ -4605,24 +4586,28 @@ impl Interpreter {
         }
     }
 
-    fn get_rule_path_components(mut refr: &Ref<Expr>) -> Result<Vec<Rc<str>>> {
-        let mut components: Vec<Rc<str>> = vec![];
+    fn get_rule_value_path_components(mut refr: &Ref<Expr>) -> Result<Vec<Value>> {
+        let mut components: Vec<Value> = vec![];
         loop {
             refr = match refr.as_ref() {
                 Expr::Var { span: v, .. } => {
-                    components.push(v.text().into());
+                    components.push(Value::from(v.text()));
                     break;
                 }
                 Expr::RefBrack { refr, index, .. } => {
-                    if let Expr::String { value, .. } = index.as_ref() {
-                        components.push(value.as_string()?.clone());
-                    } else {
-                        components.clear();
+                    match index.as_ref() {
+                        Expr::String { value, .. }
+                        | Expr::Number { value, .. }
+                        | Expr::Bool { value, .. }
+                        | Expr::Null { value, .. } => {
+                            components.push(value.clone());
+                        }
+                        _ => components.clear(),
                     }
                     refr
                 }
                 Expr::RefDot { refr, field, .. } => {
-                    components.push(field.0.text().into());
+                    components.push(Value::from(field.0.text()));
                     refr
                 }
                 _ => break,
@@ -4634,12 +4619,12 @@ impl Interpreter {
 
     pub fn create_rule_prefixes(&mut self) -> Result<()> {
         for module in self.compiled_policy.modules.clone().iter() {
-            let module_path = Self::get_rule_path_components(&module.package.refr)?;
+            let module_path = Self::get_rule_value_path_components(&module.package.refr)?;
 
             for rule in &module.policy {
                 let rule_refr = Self::get_rule_refr(rule);
                 let mut prefix_path = module_path.clone();
-                let mut components = Self::get_rule_path_components(rule_refr)?;
+                let mut components = Self::get_rule_value_path_components(rule_refr)?;
                 let is_old_set = matches!(
                     rule.as_ref(),
                     Rule::Spec {
@@ -4659,11 +4644,11 @@ impl Interpreter {
                 components.pop();
 
                 prefix_path.append(&mut components);
-                let prefix_path: Vec<&str> = prefix_path.iter().map(|s| s.as_ref()).collect();
-                if Self::get_value_chained(self.data.clone(), &prefix_path) == Value::Undefined {
-                    self.update_data(
+                if Self::get_value_chained_values(self.data.clone(), &prefix_path)
+                    == Value::Undefined
+                {
+                    self.update_data_values(
                         rule_refr.span(),
-                        rule_refr,
                         &prefix_path,
                         Value::new_object(),
                         RuleValueMerge::Combine,
@@ -4688,14 +4673,10 @@ impl Interpreter {
         for (index, component) in rule_components.iter().enumerate() {
             path_components.push(component.clone());
             let path = format_path_components(&path_components)?;
-            let string_components = path_components
-                .iter()
-                .map(|path_component| path_component.value().to_string())
-                .collect();
             let compiled_policy = self.compiled_policy_mut();
             compiled_policy
                 .rule_path_components
-                .insert(path.clone(), string_components);
+                .insert(path.clone(), path_components.clone());
             if index == rule_components.len().saturating_sub(1) {
                 compiled_policy.rule_paths.insert(path.clone());
             }
@@ -4724,14 +4705,10 @@ impl Interpreter {
         for (idx, component) in rule_components.iter().enumerate() {
             path_components.push(component.clone());
             let path = format_path_components(&path_components)?;
-            let string_components = path_components
-                .iter()
-                .map(|path_component| path_component.value().to_string())
-                .collect();
             let compiled_policy = self.compiled_policy_mut();
             compiled_policy
                 .rule_path_components
-                .insert(path.clone(), string_components);
+                .insert(path.clone(), path_components.clone());
             if idx == rule_components.len().saturating_sub(1) {
                 compiled_policy.rule_paths.insert(path.clone());
             }
@@ -5039,11 +5016,10 @@ impl Interpreter {
             .map(Vec::len)
             .max()
             .unwrap_or_default();
-        let requested_components = Parser::parse_static_path_components(path, max_components)
+        let requested_components = Parser::parse_static_rule_path_components(path, max_components)
             .map_err(|_| anyhow!("not a valid rule path"))?;
-        let component_refs: Vec<&str> = requested_components.iter().map(String::as_str).collect();
-        let canonical_path =
-            format_string_path(&component_refs).map_err(|_| anyhow!("not a valid rule path"))?;
+        let canonical_path = format_path_components(&requested_components)
+            .map_err(|_| anyhow!("not a valid rule path"))?;
         if !self.compiled_policy.rule_paths.contains(&canonical_path) {
             bail!("not a valid rule path");
         }
@@ -5064,12 +5040,12 @@ impl Interpreter {
         let (root, tail) = registered_components
             .split_first()
             .ok_or_else(|| anyhow!("internal error: expected rule path components"))?;
-        if root != "data" {
+        if root.as_str() != Some("data") {
             bail!("internal error: rule path must start with data");
         }
-        let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
+        let tail_values: Vec<Value> = tail.iter().map(PathComponent::to_value).collect();
 
-        let value = Self::get_value_chained(self.data.clone(), &tail);
+        let value = Self::get_value_chained_values(self.data.clone(), &tail_values);
         #[cfg(feature = "azure_policy")]
         {
             if let Some(target_info) = &self.compiled_policy.target_info {

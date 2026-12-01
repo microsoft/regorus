@@ -17,7 +17,7 @@ use crate::lexer::Span;
 use crate::parser::Parser;
 use crate::rvm::program::{Program, RuleType};
 use crate::rvm::Instruction;
-use crate::utils::{format_string_path, get_path_string};
+use crate::utils::{format_path_components, get_path_string, PathComponent};
 use crate::Map;
 use crate::{CompiledPolicy, Value};
 use alloc::collections::BTreeSet;
@@ -237,9 +237,8 @@ impl<'a> Compiler<'a> {
                 .ok_or_else(|| CompilerError::General {
                     message: format!("invalid registered rule path '{rule_path}'"),
                 })?;
-        let package_refs: Vec<&str> = package_parts.iter().map(String::as_str).collect();
         let package =
-            format_string_path(&package_refs).map_err(|error| CompilerError::General {
+            format_path_components(package_parts).map_err(|error| CompilerError::General {
                 message: format!("failed to format package path for '{rule_path}': {error}"),
             })?;
         Ok((package, 0))
@@ -284,12 +283,11 @@ impl<'a> Compiler<'a> {
                 entry_point_name.to_string()
             } else {
                 let components =
-                    Parser::parse_static_path_components(entry_point_name, max_components)
+                    Parser::parse_static_rule_path_components(entry_point_name, max_components)
                         .map_err(|error| CompilerError::General {
                             message: error.to_string(),
                         })?;
-                let component_refs: Vec<&str> = components.iter().map(String::as_str).collect();
-                let canonical_path = format_string_path(&component_refs).map_err(|error| {
+                let canonical_path = format_path_components(&components).map_err(|error| {
                     CompilerError::General {
                         message: error.to_string(),
                     }
@@ -751,9 +749,14 @@ impl<'a> Compiler<'a> {
                         .ok_or_else(|| CompilerError::General {
                             message: format!("invalid registered rule path '{rule_path}'"),
                         })?;
-                let package_path = package_parts.to_vec();
+                let package_path: Vec<Value> =
+                    package_parts.iter().map(PathComponent::to_value).collect();
                 self.program
-                    .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
+                    .add_rule_to_tree_values(
+                        &package_path,
+                        rule_name.to_value(),
+                        rule_index as usize,
+                    )
                     .map_err(CompilerError::from)?;
             }
 
@@ -785,9 +788,14 @@ impl<'a> Compiler<'a> {
                         .ok_or_else(|| CompilerError::General {
                             message: format!("invalid registered rule path '{rule_path}'"),
                         })?;
-                let package_path = package_parts.to_vec();
+                let package_path: Vec<Value> =
+                    package_parts.iter().map(PathComponent::to_value).collect();
                 self.program
-                    .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
+                    .add_rule_to_tree_values(
+                        &package_path,
+                        rule_name.to_value(),
+                        rule_index as usize,
+                    )
                     .map_err(CompilerError::from)?;
             }
 

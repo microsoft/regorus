@@ -14,7 +14,9 @@ use crate::rvm::instructions::{
     ChainedIndexParams, LiteralOrRegister, VirtualDataDocumentLookupParams,
 };
 use crate::rvm::Instruction;
-use crate::utils::{append_path_component, format_string_path};
+use crate::utils::{
+    append_path_component, append_path_value_component, format_path_components, PathComponent,
+};
 use crate::Value;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -49,17 +51,37 @@ pub(super) struct ReferenceChain {
 }
 
 impl ReferenceChain {
-    /// Get the static prefix path (all literal components from the start)
-    pub(super) fn get_static_prefix(&self) -> Option<Vec<&str>> {
+    fn static_component(component: &AccessComponent) -> Option<PathComponent> {
+        match component {
+            AccessComponent::Field(field) => Some(PathComponent::String(field.clone())),
+            AccessComponent::Expression(expr) => match expr.as_ref() {
+                Expr::String { value, .. } => value
+                    .as_string()
+                    .ok()
+                    .map(|s| PathComponent::String(s.as_ref().to_string())),
+                Expr::Number { value, .. } => value
+                    .as_number()
+                    .ok()
+                    .map(|n| PathComponent::Number(n.clone())),
+                Expr::Bool { value, .. } => value.as_bool().ok().map(|b| PathComponent::Bool(*b)),
+                Expr::Null { .. } => Some(PathComponent::Null),
+                _ => None,
+            },
+        }
+    }
+
+    /// Get the static prefix path (all literal scalar components from the start)
+    pub(super) fn get_static_prefix(&self) -> Option<Vec<PathComponent>> {
         let ReferenceRoot::Variable(root) = &self.root else {
             return None;
         };
 
-        let mut prefix = vec![root.as_str()];
+        let mut prefix = vec![PathComponent::String(root.clone())];
         for component in &self.components {
-            match component {
-                AccessComponent::Field(field) => prefix.push(field.as_str()),
-                AccessComponent::Expression(_) => break,
+            if let Some(static_part) = Self::static_component(component) {
+                prefix.push(static_part);
+            } else {
+                break;
             }
         }
         Some(prefix)
@@ -167,27 +189,39 @@ impl<'a> Compiler<'a> {
         for i in (1..static_prefix.len()).rev() {
             // Start from 1 to skip just "data"
             let rule_candidate =
-                format_string_path(&static_prefix[0..=i]).map_err(CompilerError::from)?;
+                format_path_components(&static_prefix[0..=i]).map_err(CompilerError::from)?;
 
-            if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
-                // Found a rule match! Call the rule
-                let rule_result_reg = self.alloc_register()?;
-                self.emit_instruction(
-                    Instruction::CallRule {
-                        dest: rule_result_reg,
-                        rule_index,
-                    },
-                    span,
-                );
+            if self.policy.inner.rule_paths.contains(&rule_candidate)
+                || self
+                    .policy
+                    .inner
+                    .default_rules
+                    .contains_key(&rule_candidate)
+            {
+                if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
+                    // Found a rule match! Call the rule
+                    let rule_result_reg = self.alloc_register()?;
+                    self.emit_instruction(
+                        Instruction::CallRule {
+                            dest: rule_result_reg,
+                            rule_index,
+                        },
+                        span,
+                    );
 
-                // Handle remaining components after the matched rule
-                let consumed_components = i;
-                if consumed_components < chain.components.len() {
-                    let remaining_components = &chain.components[consumed_components..];
-                    return self.compile_chain_access(rule_result_reg, remaining_components, span);
+                    // Handle remaining components after the matched rule
+                    let consumed_components = i;
+                    if consumed_components < chain.components.len() {
+                        let remaining_components = &chain.components[consumed_components..];
+                        return self.compile_chain_access(
+                            rule_result_reg,
+                            remaining_components,
+                            span,
+                        );
+                    }
+
+                    return Ok(rule_result_reg);
                 }
-
-                return Ok(rule_result_reg);
             }
         }
 
@@ -197,8 +231,8 @@ impl<'a> Compiler<'a> {
         let matching_rules: BTreeSet<String> = self
             .policy
             .inner
-            .rules
-            .keys()
+            .rule_paths
+            .iter()
             .chain(self.policy.inner.default_rules.keys())
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
@@ -211,7 +245,7 @@ impl<'a> Compiler<'a> {
                 && path_pattern
                     .iter()
                     .zip(package_path)
-                    .all(|(p, n)| p.as_ref().is_none_or(|p| p == n))
+                    .all(|(p, n)| p.as_ref().is_none_or(|p| p.as_str() == Some(n.as_str())))
             {
                 matches_package = true;
                 let package_path: Vec<&str> = package_path.iter().map(String::as_str).collect();
@@ -249,16 +283,13 @@ impl<'a> Compiler<'a> {
         self.compile_chain_access(data_reg, &chain.components, span)
     }
 
-    /// Create a path pattern from access components, using '*' for dynamic components
-    /// e.g., [Field("a"), Expression(...), Field("b")] becomes "data.a.*.b"
-    fn create_path_pattern(&self, components: &[AccessComponent]) -> Vec<Option<String>> {
-        let mut pattern_parts = vec![Some("data".to_string())];
+    /// Create a path pattern from access components, using `None` for dynamic components
+    /// e.g., [Field("a"), Expression(var), Field("b")] becomes [Some("data"), Some("a"), None, Some("b")]
+    fn create_path_pattern(&self, components: &[AccessComponent]) -> Vec<Option<PathComponent>> {
+        let mut pattern_parts = vec![Some(PathComponent::String("data".to_string()))];
 
         for component in components {
-            match component {
-                AccessComponent::Field(field) => pattern_parts.push(Some(field.clone())),
-                AccessComponent::Expression(_) => pattern_parts.push(None),
-            }
+            pattern_parts.push(ReferenceChain::static_component(component));
         }
 
         pattern_parts
@@ -266,7 +297,7 @@ impl<'a> Compiler<'a> {
 
     /// Check if a rule path matches the given pattern with wildcards
     /// e.g., "data.test.users.alice_profile" matches "data.test.users.*"
-    fn matches_path_pattern(&self, rule_path: &str, pattern: &[Option<String>]) -> bool {
+    fn matches_path_pattern(&self, rule_path: &str, pattern: &[Option<PathComponent>]) -> bool {
         let Some(rule_parts) = self.policy.inner.rule_path_components.get(rule_path) else {
             return false;
         };
@@ -279,7 +310,7 @@ impl<'a> Compiler<'a> {
             let pattern_part = &pattern[i];
             if pattern_part.is_none() {
                 // Wildcard in pattern matches any non-empty rule component exactly
-                if rule_part.is_empty() {
+                if matches!(rule_part, PathComponent::String(s) if s.is_empty()) {
                     return false;
                 }
             } else if pattern_part.as_ref() != Some(rule_part) {
@@ -287,11 +318,10 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Rule matches if either:
-        // 1. It's at least as long as the pattern, OR
-        // 2. It matches all available components and the remaining pattern parts are wildcards
-        rule_parts.len() >= pattern.len()
-            || (match_length > 0 && pattern[match_length..].iter().all(Option::is_none))
+        // Rule matches if all overlapping components match:
+        // 1. When rule_parts.len() >= pattern.len(), the pattern is a prefix of (or equals) the rule.
+        // 2. When rule_parts.len() < pattern.len(), the remaining pattern selectors index into the rule's result.
+        match_length > 0
     }
 
     /// Compile local variable access chain
@@ -314,40 +344,108 @@ impl<'a> Compiler<'a> {
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
 
         // Build static path for rule matching
-        let mut static_fields = Vec::new();
+        let mut static_components = Vec::new();
         for component in &chain.components {
-            match component {
-                AccessComponent::Field(field) => static_fields.push(field.as_str()),
-                AccessComponent::Expression(_) => break, // Stop at first dynamic component
+            if let Some(static_part) = ReferenceChain::static_component(component) {
+                static_components.push(static_part);
+            } else {
+                break; // Stop at first dynamic component
             }
         }
 
         // Try to find the longest matching rule prefix
-        for i in (0..=static_fields.len()).rev() {
+        for i in (0..=static_components.len()).rev() {
             let mut rule_candidate = current_pkg_prefix.clone();
-            for field in static_fields.iter().take(i) {
+            for component in static_components.iter().take(i) {
                 rule_candidate =
-                    append_path_component(&rule_candidate, field).map_err(CompilerError::from)?;
+                    append_path_value_component(&rule_candidate, &component.to_value())
+                        .map_err(CompilerError::from)?;
             }
 
-            if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
-                let rule_result_reg = self.alloc_register()?;
-                self.emit_instruction(
-                    Instruction::CallRule {
-                        dest: rule_result_reg,
-                        rule_index,
-                    },
-                    span,
-                );
+            if self.policy.inner.rule_paths.contains(&rule_candidate)
+                || self
+                    .policy
+                    .inner
+                    .default_rules
+                    .contains_key(&rule_candidate)
+            {
+                if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
+                    let rule_result_reg = self.alloc_register()?;
+                    self.emit_instruction(
+                        Instruction::CallRule {
+                            dest: rule_result_reg,
+                            rule_index,
+                        },
+                        span,
+                    );
 
-                // Handle remaining components after the matched rule
-                let consumed_components = i; // Number of components consumed by the rule (excluding root)
-                if consumed_components < chain.components.len() {
-                    let remaining_components = &chain.components[consumed_components..];
-                    return self.compile_chain_access(rule_result_reg, remaining_components, span);
+                    // Handle remaining components after the matched rule
+                    let consumed_components = i; // Number of components consumed by the rule (excluding root)
+                    if consumed_components < chain.components.len() {
+                        let remaining_components = &chain.components[consumed_components..];
+                        return self.compile_chain_access(
+                            rule_result_reg,
+                            remaining_components,
+                            span,
+                        );
+                    }
+
+                    return Ok(rule_result_reg);
                 }
+            }
+        }
 
-                return Ok(rule_result_reg);
+        // Check if `root` + `chain.components` in the current package is a prefix of any
+        // ref-head rules (e.g., `items[k].blocked` where `items[1].blocked := true`).
+        if let Some(module) = self
+            .policy
+            .inner
+            .modules
+            .get(self.current_module_index as usize)
+        {
+            if let Ok(pkg_parts) = crate::utils::get_rule_path_components(&module.package.refr) {
+                let mut full_components = Vec::with_capacity(
+                    pkg_parts
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(chain.components.len()),
+                );
+                for part in &pkg_parts {
+                    if let Some(s) = part.as_str() {
+                        full_components.push(AccessComponent::Field(s.to_string()));
+                    }
+                }
+                full_components.push(AccessComponent::Field(root.to_string()));
+                full_components.extend(chain.components.iter().cloned());
+
+                let path_pattern = self.create_path_pattern(&full_components);
+                let matching_rules: BTreeSet<String> = self
+                    .policy
+                    .inner
+                    .rule_paths
+                    .iter()
+                    .chain(self.policy.inner.default_rules.keys())
+                    .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
+                    .cloned()
+                    .collect();
+
+                if !matching_rules.is_empty() {
+                    for rule_path in &matching_rules {
+                        if !self
+                            .rule_worklist
+                            .iter()
+                            .any(|entry| entry.rule_path == *rule_path)
+                        {
+                            self.get_or_assign_rule_index(rule_path)?;
+                            let entry = WorklistEntry::new(
+                                rule_path.clone(),
+                                self.current_call_stack.clone(),
+                            );
+                            self.rule_worklist.push(entry);
+                        }
+                    }
+                    return self.compile_data_virtual_lookup(&full_components, span);
+                }
             }
         }
 

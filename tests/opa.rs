@@ -22,6 +22,7 @@ const PARTIAL_OBJECT_OVERRIDE_NOTE: &str =
     "regression/partial-object override, different key type, query";
 const NEGATED_UNIFICATION_NOTES: &[&str] =
     &["arithmetic/arity 2 ref dest (2)", "negation/neg: constants"];
+const STRICT_TYPED_DATA_DEREF_NOTES: &[&str] = &["data/toplevel integer", "data/nested integer"];
 
 const OPA_TODO_FOLDERS: &[&str] = &[
     "aggregates",
@@ -511,6 +512,21 @@ fn run_opa_tests(opa_tests_dir: String, folders: &[String]) -> Result<()> {
                     result => {
                         entry.1 += 1;
                         println!("  expected negated-unification rejection, got {result:?}");
+                    }
+                }
+                continue;
+            }
+            if STRICT_TYPED_DATA_DEREF_NOTES.contains(&case.note.as_str()) {
+                match eval_test_case(&case, is_rego_v0_test) {
+                    Ok(actual) if actual == Value::new_array() => {
+                        entry.3 += 1;
+                        println!(
+                            "  EXPECTED DIVERGENCE (Regorus preserves strict typed data keys)"
+                        );
+                    }
+                    result => {
+                        entry.1 += 1;
+                        println!("  expected undefined result for numeric data lookup against string key, got {result:?}");
                     }
                 }
                 continue;

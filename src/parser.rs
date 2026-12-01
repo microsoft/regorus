@@ -344,6 +344,113 @@ impl<'source> Parser<'source> {
         Ok(components)
     }
 
+    pub(crate) fn parse_static_rule_path_components(
+        path: &str,
+        max_components: usize,
+    ) -> Result<Vec<crate::utils::PathComponent>> {
+        let max_col = path
+            .len()
+            .checked_add(1)
+            .and_then(|max_col| u32::try_from(max_col).ok())
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| anyhow!("path exceeds maximum supported length"))?;
+        let source = Source::from_contents("entrypoint.rego".to_string(), path.to_string())?;
+        let mut parser = Parser::<'_>::new_with_max_col(&source, Some(max_col))?;
+        let mut components = Vec::new();
+
+        let root = parser.parse_var()?;
+        Self::push_static_rule_path_component(
+            &mut components,
+            crate::utils::PathComponent::String(root.text().to_string()),
+            max_components,
+        )?;
+
+        loop {
+            match parser.token_text() {
+                "." | "[" if parser.tok.1.start != parser.end => {
+                    bail!(
+                        "{}",
+                        parser.source.error(
+                            parser.tok.1.line,
+                            parser.tok.1.col.saturating_sub(1),
+                            format!("invalid whitespace before {}", parser.token_text()).as_str()
+                        )
+                    );
+                }
+                "." => {
+                    let separator = parser.tok.1.start;
+                    parser.next_token()?;
+                    let field = parser.parse_ref_field()?;
+                    if field.start != separator.saturating_add(1) {
+                        bail!(
+                            "{}",
+                            parser.source.error(
+                                field.line,
+                                field.col.saturating_sub(1),
+                                "invalid whitespace between . and identifier"
+                            )
+                        );
+                    }
+                    Self::push_static_rule_path_component(
+                        &mut components,
+                        crate::utils::PathComponent::String(field.text().to_string()),
+                        max_components,
+                    )?;
+                }
+                "[" => {
+                    parser.next_token()?;
+                    let index = match parser.tok.0 {
+                        TokenKind::String | TokenKind::Number => parser.parse_scalar_or_var()?,
+                        TokenKind::Ident
+                            if matches!(parser.token_text(), "true" | "false" | "null") =>
+                        {
+                            parser.parse_scalar_or_var()?
+                        }
+                        _ => bail!(parser.tok.1.error("expected scalar literal")),
+                    };
+                    parser.expect("]", "while parsing bracketed reference")?;
+                    let component = match index {
+                        Expr::String { ref value, .. } => crate::utils::PathComponent::String(
+                            value.as_string()?.as_ref().to_string(),
+                        ),
+                        Expr::Number { ref value, .. } => {
+                            crate::utils::PathComponent::Number(value.as_number()?.clone())
+                        }
+                        Expr::Bool { ref value, .. } => {
+                            crate::utils::PathComponent::Bool(*value.as_bool()?)
+                        }
+                        Expr::Null { .. } => crate::utils::PathComponent::Null,
+                        _ => bail!("internal error: static path component is not a scalar"),
+                    };
+                    Self::push_static_rule_path_component(
+                        &mut components,
+                        component,
+                        max_components,
+                    )?;
+                }
+                _ => break,
+            }
+        }
+        if parser.tok.0 != TokenKind::Eof {
+            bail!(parser.tok.1.error("expecting EOF"));
+        }
+        Ok(components)
+    }
+
+    fn push_static_rule_path_component(
+        components: &mut Vec<crate::utils::PathComponent>,
+        component: crate::utils::PathComponent,
+        max_components: usize,
+    ) -> Result<()> {
+        if components.len() >= max_components {
+            bail!("path exceeds maximum supported component count of {max_components}");
+        }
+        components.push(component);
+        check_memory_limit()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "azure_policy")]
     pub(crate) fn parse_static_path_components(
         path: &str,
         max_components: usize,
@@ -418,6 +525,7 @@ impl<'source> Parser<'source> {
         Ok(components)
     }
 
+    #[cfg(feature = "azure_policy")]
     fn push_static_path_component(
         components: &mut Vec<String>,
         component: String,
@@ -1452,7 +1560,7 @@ impl<'source> Parser<'source> {
         while self.token_text() == "with" {
             let mut span = self.tok.1.clone();
             self.next_token()?;
-            let refr = self.parse_path_ref()?;
+            let refr = self.parse_with_target_ref()?;
             self.expect("as", "while parsing with-modifier expression")?;
             let r#as = self.parse_in_expr()?;
             span.end = self.end;
@@ -1766,6 +1874,14 @@ impl<'source> Parser<'source> {
     }
 
     fn parse_path_ref(&mut self) -> Result<Expr> {
+        self.parse_path_ref_inner(false)
+    }
+
+    fn parse_with_target_ref(&mut self) -> Result<Expr> {
+        self.parse_path_ref_inner(true)
+    }
+
+    fn parse_path_ref_inner(&mut self, allow_non_string_scalars: bool) -> Result<Expr> {
         let start = self.tok.1.start;
         let var = self.parse_var()?;
         let mut component_count = 1;
@@ -1824,11 +1940,24 @@ impl<'source> Parser<'source> {
                     self.next_token()?;
                     let index = match &self.tok.0 {
                         TokenKind::String => self.parse_scalar_or_var()?,
+                        TokenKind::Number if allow_non_string_scalars => {
+                            self.parse_scalar_or_var()?
+                        }
+                        TokenKind::Ident
+                            if allow_non_string_scalars
+                                && matches!(self.token_text(), "true" | "false" | "null") =>
+                        {
+                            self.parse_scalar_or_var()?
+                        }
                         _ => {
                             return Err(self.source.error(
                                 self.tok.1.line,
                                 self.tok.1.col,
-                                "expected string",
+                                if allow_non_string_scalars {
+                                    "expected scalar literal"
+                                } else {
+                                    "expected string"
+                                },
                             ));
                         }
                     };
