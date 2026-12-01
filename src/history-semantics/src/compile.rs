@@ -18,7 +18,7 @@ use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
 #[cfg(verus_keep_ghost)]
 use junco_core::kernel::verify as model;
 use junco_core::kernel::*;
-use junco_core::limits::Limits;
+use junco_core::limits::{Limits, NodeBudget};
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics::resource_error;
@@ -606,7 +606,7 @@ impl CompiledPair {
         }
         Ok(CompiledPair::new(store, root))
     }
-    /// The hot boundary checks coordinate bounds, then performs u64 equality and a checkpoint.
+    /// Each inspected primitive costs one node visit, even for a cached successor.
     #[allow(
         clippy::shadow_unrelated,
         reason = "Term fields mirror the matched Verus model variants"
@@ -624,9 +624,10 @@ impl CompiledPair {
         event: &NumericEvent,
         bindings: &Bindings,
         limits: &mut L,
-        _world: &mut ObservationWorld,
+        nodes: &mut NodeBudget,
     ) -> KernelResult<bool> {
         limits.checkpoint().map_err(HistoryError::from)?;
+        nodes.spend(1)?;
         let Primitive::Eq { field, term } = primitive;
         let index = field.index();
         if index >= event.arity() {
@@ -1419,6 +1420,7 @@ mod tests {
 
     #[test]
     fn classification_checks_event_and_substitution_bounds() {
+        let mut nodes = NodeBudget::new(None);
         for arity in 1..=MAX_ARITY {
             let request = event(arity, 19);
             let values: Vec<_> = (0..arity).map(|index| request.component(index)).collect();
@@ -1435,7 +1437,7 @@ mod tests {
                             &request,
                             &bindings,
                             &mut Unmetered,
-                            &mut ObservationWorld,
+                            &mut nodes,
                         ),
                         Ok(true)
                     );
@@ -1449,7 +1451,7 @@ mod tests {
                         &request,
                         &bindings,
                         &mut Unmetered,
-                        &mut ObservationWorld,
+                        &mut nodes,
                     ),
                     Ok(false)
                 );
@@ -1462,7 +1464,7 @@ mod tests {
                         &request,
                         &Bindings::new(&[]),
                         &mut Unmetered,
-                        &mut ObservationWorld,
+                        &mut nodes,
                     ),
                     Ok(false)
                 );
@@ -1484,7 +1486,7 @@ mod tests {
                             &request,
                             &bindings,
                             &mut Unmetered,
-                            &mut ObservationWorld,
+                            &mut nodes,
                         ),
                         Ok(false)
                     );

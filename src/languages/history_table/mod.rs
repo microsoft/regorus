@@ -8,6 +8,7 @@
 pub(crate) mod limits;
 pub(crate) mod store;
 
+pub use history_store::StoreLimits;
 pub use history_syntax::Component;
 pub use junco_core::HistoryError;
 pub use store::{Event, HistoryHandle, HistoryStore};
@@ -76,7 +77,10 @@ pub(crate) fn table_rule(
     rule: &history_syntax::Rule<SourceEvent<'_>>,
 ) -> Result<HistoryTableRule, CompileError> {
     let mut timer = ExecutionTimer::new(None);
-    let mut limits = limits::RegorusLimits { timer: &mut timer };
+    let mut limits = limits::RegorusLimits {
+        timer: &mut timer,
+        store: None,
+    };
     let mut world = ObservationWorld;
     let flat = junco_core::flatten_rule(rule, &mut limits, &mut world)?;
     let source = into_portable_source(flat.source, &mut limits, &mut world)

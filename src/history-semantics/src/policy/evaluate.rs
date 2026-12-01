@@ -16,7 +16,7 @@ use crate::compiled_rule::verify as compiled;
 use history_store::typed::verify as books;
 use history_store::{History, Store};
 use history_syntax::{Event, Rule, RuleMode};
-use junco_core::limits::{Limits, Unmetered};
+use junco_core::limits::Limits;
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics as sem;
@@ -506,13 +506,8 @@ impl<E: Event, C> CompiledPolicy<E, C> {
         probe: &E,
         context: impl FnOnce() -> C,
     ) -> Result<PolicyDecision, HistoryError> {
-        self.decide_with_limits(
-            history,
-            probe,
-            context,
-            &mut Unmetered,
-            &mut ObservationWorld,
-        )
+        let mut limits = self.store.limiter();
+        self.decide_with_limits(history, probe, context, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_verify]

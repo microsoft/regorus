@@ -27,6 +27,7 @@ impl RegoVM {
             VmError::TimeLimitExceeded { .. }
             | VmError::RuleCallDepthExceeded { .. }
             | VmError::MemoryLimitExceeded { .. }
+            | VmError::ResourceLimitExceeded { .. }
             | VmError::MemoryBudgetExceeded { .. }
             | VmError::RegexSizeLimitExceeded { .. }
             | VmError::SerializationDepthExceeded { .. }

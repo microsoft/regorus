@@ -2,7 +2,7 @@
 
 use crate::errors::{CompileError, HistoryError};
 use crate::flat::{FlatBuilder, FlatHead, FlatPair, FlatRegex, FlatRule, FlatTerm, FlatTest};
-use crate::limits::Limits;
+use crate::limits::{Limits, NodeBudget};
 use crate::observation::ObservationWorld;
 use crate::scope::VariableScope;
 use alloc::vec::Vec;
@@ -476,6 +476,7 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
 ) -> Result<FlatRule<E::Component>, CompileError> {
     proof_decl! { let ghost rule = Rule { mode, head: *source_head, tail: *source_tail }; }
     limits.checkpoint().map_err(HistoryError::from)?;
+    let mut nodes = NodeBudget::new(limits.rlimit());
     let mut scope = VariableScope::new(E::Arity::value());
     proof! {
         if crate::spec::hypotheses::event_obligations::<E>() && crate::spec::semantics::rule_wf(rule@)
@@ -557,6 +558,9 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
             reveal_with_fuel(history_syntax::spec::events::test_view, 2);
             reveal(regex_cost);
             reveal(test_cost);
+        }
+        if let Work::Regex(_) = task {
+            nodes.spend(1).map_err(HistoryError::from)?;
         }
         match task {
             Work::Regex(regex) => match regex {

@@ -32,6 +32,8 @@ pub enum HistoryError {
     WrongHistoryOwner,
     #[error("checkpoint does not belong to this history")]
     WrongCheckpointOwner,
+    #[error("checkpoint precedes the retained history")]
+    CheckpointEvicted,
     #[error("checkpoint is beyond the current history")]
     CheckpointBeyondHistory,
     #[error("history revision exhausted")]

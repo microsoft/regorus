@@ -94,6 +94,9 @@ impl VmError {
             HistoryError::Limit(LimitError::MemoryLimitExceeded { usage, limit }) => {
                 VmError::MemoryLimitExceeded { usage, limit, pc }
             }
+            HistoryError::Limit(LimitError::ResourceLimitExceeded { used, limit }) => {
+                VmError::ResourceLimitExceeded { used, limit, pc }
+            }
             HistoryError::Limit(LimitError::RegexSizeLimitExceeded { limit }) => {
                 VmError::RegexSizeLimitExceeded { limit, pc }
             }
@@ -169,6 +172,7 @@ impl RegoVM {
         let stored = record.read();
         RegorusLimits {
             timer: &mut self.execution_timer,
+            store: Some(&attachment.store.meter),
         }
         .publication_checkpoint()
         .map_err(|error| VmError::from_history(error.into(), self.pc))?;
@@ -193,6 +197,7 @@ impl RegoVM {
                     &stored,
                     &mut RegorusLimits {
                         timer: &mut self.execution_timer,
+                        store: None,
                     },
                 )
                 .map_err(|error| VmError::from_history(error, self.pc))
@@ -285,6 +290,7 @@ impl RegoVM {
         let mut world = ObservationWorld;
         let mut limits = RegorusLimits {
             timer: &mut self.execution_timer,
+            store: Some(&attachment.store.meter),
         };
         let mut unmatched = false;
         if self.history_active_rule.is_none() {
@@ -358,10 +364,11 @@ impl RegoVM {
                 let numeric_store = Arc::clone(graph.store());
                 drop(stored);
                 drop(graph);
-                let replacement = RuleRuntime::new(
+                let replacement = RuleRuntime::new_accounted(
                     &numeric_store,
                     &slot.template,
                     false,
+                    &attachment.store.meter,
                     &mut limits,
                     &mut world,
                 )
@@ -392,6 +399,7 @@ mod tests {
     use crate::rvm::program::Program;
     use crate::rvm::vm::ExecutionMode;
     use crate::utils::limits::ExecutionTimer;
+    use history_store::{graph::GRAPH_ARENA_BYTES, StoreLimits};
     use junco_core::limits::MAX_GRAPH_BYTES;
 
     const ANY: &str = "{}";
@@ -439,15 +447,18 @@ mod tests {
     }
 
     fn lazy_instance(vm: &RegoVM) -> Arc<Mutex<RuleRuntime>> {
-        let table = &vm.history_attachment.as_ref().unwrap().tables[0];
+        let attachment = vm.history_attachment.as_ref().unwrap();
+        let table = &attachment.tables[0];
         let slot = &table.rules[0];
         let instance = Arc::new(Mutex::new(
-            RuleRuntime::new(
-                &history_store::store::HistoryStore::new(3),
+            RuleRuntime::new_accounted(
+                slot.current.lock().lock().store(),
                 &slot.template,
                 false,
+                &attachment.store.meter,
                 &mut RegorusLimits {
                     timer: &mut ExecutionTimer::new(None),
+                    store: Some(&attachment.store.meter),
                 },
                 &mut ObservationWorld,
             )
@@ -893,6 +904,42 @@ mod tests {
     }
 
     #[test]
+    fn node_exhaustion_does_not_publish_a_cursor_or_replace_the_graph() {
+        let store = Arc::new(HistoryStore::with_limits(StoreLimits {
+            mlimit: None,
+            rlimit: Some(2),
+        }));
+        let history = store.new_history().unwrap();
+        let row = event(&store, "node-test", "node-read");
+        store.append(&history, &[row]).unwrap();
+        let program = program(
+            ANY,
+            r#"{principal == "node-test", action == "node-read", resource == "doc"}"#,
+            1,
+        );
+        let mut vm = vm(&store, &history, &program);
+        let instance = lazy_instance(&vm);
+        let pc = vm.pc;
+        assert_eq!(
+            vm.execute_history_step(0).unwrap_err(),
+            VmError::ResourceLimitExceeded {
+                used: 2,
+                limit: 2,
+                pc
+            }
+        );
+        let active = vm.history_active_rule.as_ref().unwrap();
+        assert!(!active.retried);
+        assert!(Arc::ptr_eq(&active.instance, &instance));
+        assert_eq!(active.cursor.consumed(), 0);
+        assert!(instance.lock().cursor_positions().is_empty());
+        assert_eq!(
+            store.history_record(&history).unwrap().read().as_slice(),
+            &[row]
+        );
+    }
+
+    #[test]
     fn failed_batch_and_final_answer_never_publish() {
         let store = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
@@ -965,6 +1012,7 @@ mod tests {
         let old = lazy_instance(&first);
         let mut second = vm(&store, &history, &program);
         let old_weak = Arc::downgrade(&old);
+        let one_generation = store.graph_bytes();
         assert!(matches!(
             first.execute_history_step(0).unwrap(),
             InstructionOutcome::Repeat
@@ -1006,6 +1054,7 @@ mod tests {
         ));
         let replacement = Arc::clone(&second.history_active_rule.as_ref().unwrap().instance);
         assert!(!Arc::ptr_eq(&replacement, &old));
+        assert_eq!(store.graph_bytes(), one_generation + GRAPH_ARENA_BYTES);
         assert_eq!(
             second
                 .history_active_rule
@@ -1030,6 +1079,7 @@ mod tests {
         assert!(old_weak.upgrade().is_some());
         drop(old);
         assert!(old_weak.upgrade().is_none());
+        assert_eq!(store.graph_bytes(), one_generation);
         for expected in [1, 2] {
             assert!(matches!(
                 second.execute_history_step(0).unwrap(),
@@ -1077,21 +1127,26 @@ mod tests {
         let winner = Arc::clone(&vm.history_active_rule.as_ref().unwrap().instance);
         let table = Arc::clone(&vm.history_attachment.as_ref().unwrap().tables[0]);
         let slot = &table.rules[0];
-        let losing = RuleRuntime::new(
-            &history_store::store::HistoryStore::new(3),
+        let two_generations = store.graph_bytes();
+        let losing = RuleRuntime::new_accounted(
+            old.lock().store(),
             &slot.template,
             false,
+            &store.meter,
             &mut RegorusLimits {
                 timer: &mut ExecutionTimer::new(None),
+                store: Some(&store.meter),
             },
             &mut ObservationWorld,
         )
         .unwrap();
         let losing = Arc::new(Mutex::new(losing));
         let losing_weak = Arc::downgrade(&losing);
+        assert_eq!(store.graph_bytes(), two_generations + GRAPH_ARENA_BYTES);
         let selected = slot.replace(&old, losing);
         assert!(Arc::ptr_eq(&selected, &winner));
         assert!(losing_weak.upgrade().is_none());
+        assert_eq!(store.graph_bytes(), two_generations);
         // Recovery rebinds the replacement to the exhausted runtime's numeric store.
         assert!(Arc::ptr_eq(winner.lock().store(), old.lock().store()));
         winner.lock().replace_graph_byte_pressure(MAX_GRAPH_BYTES);
@@ -1111,10 +1166,38 @@ mod tests {
     }
 
     #[test]
+    fn hard_graph_share_admits_one_generation_and_free_table_hits() {
+        let store = HistoryStore::with_limits(StoreLimits {
+            mlimit: Some(2 * GRAPH_ARENA_BYTES),
+            rlimit: None,
+        });
+        let program_a = program(ANY, "any", 1);
+        let first = store.table_runtime(&program_a, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &store.table_runtime(&program_a, 0).unwrap()
+        ));
+        assert_eq!(store.graph_bytes(), GRAPH_ARENA_BYTES);
+        let other = program(ANY, "any", 1);
+        let arena = u64::try_from(GRAPH_ARENA_BYTES).unwrap();
+        assert!(matches!(
+            store.table_runtime(&other, 0),
+            Err(HistoryError::Limit(LimitError::MemoryLimitExceeded { usage, limit }))
+                if usage == 2 * arena && limit == arena
+        ));
+        let meter = store.limiter();
+        drop(store);
+        assert_eq!(meter.graph_bytes(), GRAPH_ARENA_BYTES);
+        drop(first);
+        assert_eq!(meter.graph_bytes(), 0);
+    }
+
+    #[test]
     fn table_eviction_reclaims_only_unpinned_graphs() {
         let store = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
         let event = event(&store, "alice", "edit");
+        let keys = store.graph_bytes();
         let first = store.table_runtime(&program(ANY, "any", 1), 0).unwrap();
         let weak = Arc::downgrade(&first);
         let pinned = Arc::clone(&first.rules[0].current.lock());
@@ -1125,11 +1208,13 @@ mod tests {
         }
         assert!(weak.upgrade().is_none());
         assert!(pinned_weak.upgrade().is_some());
+        assert_eq!(store.graph_bytes(), keys + 17 * GRAPH_ARENA_BYTES);
         store.append(&history, &[event]).unwrap();
         assert_eq!(store.len(&history).unwrap(), 1);
         assert_eq!(store.intern(ACTION, "edit").unwrap(), event.component(1));
         drop(pinned);
         assert!(pinned_weak.upgrade().is_none());
+        assert_eq!(store.graph_bytes(), keys + 16 * GRAPH_ARENA_BYTES);
     }
 
     #[test]

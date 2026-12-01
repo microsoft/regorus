@@ -94,6 +94,7 @@ impl RegoVM {
             VmError::RuleCallDepthExceeded { .. }
                 | VmError::SerializationDepthExceeded { .. }
                 | VmError::TimeLimitExceeded { .. }
+                | VmError::ResourceLimitExceeded { .. }
                 | VmError::MemoryLimitExceeded { .. }
         ) {
             return self.fail_run_to_completion(error);
@@ -122,6 +123,7 @@ impl RegoVM {
             VmError::RuleCallDepthExceeded { .. }
                 | VmError::SerializationDepthExceeded { .. }
                 | VmError::TimeLimitExceeded { .. }
+                | VmError::ResourceLimitExceeded { .. }
         ) {
             return self.fail_run_to_completion(error);
         }
@@ -356,28 +358,9 @@ impl RegoVM {
                     pc: self.pc,
                 })
             }
-            Some(crate::utils::depth::DepthCheckError::Limit(error)) => Err(match error {
-                crate::LimitError::MemoryLimitExceeded { usage, limit } => {
-                    VmError::MemoryLimitExceeded {
-                        usage,
-                        limit,
-                        pc: self.pc,
-                    }
-                }
-                crate::LimitError::TimeLimitExceeded { elapsed, limit } => {
-                    VmError::TimeLimitExceeded {
-                        elapsed,
-                        limit,
-                        pc: self.pc,
-                    }
-                }
-                crate::LimitError::RegexSizeLimitExceeded { limit } => {
-                    VmError::RegexSizeLimitExceeded { limit, pc: self.pc }
-                }
-                crate::LimitError::SerializationDepthExceeded { limit } => {
-                    VmError::SerializationDepthExceeded { limit, pc: self.pc }
-                }
-            }),
+            Some(crate::utils::depth::DepthCheckError::Limit(error)) => {
+                Err(VmError::from_limit(error, self.pc))
+            }
         }
     }
 }

@@ -1,3 +1,6 @@
+mod common;
+
+use common::Cap;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -135,7 +138,15 @@ fn source() -> FlatPair<Value> {
 fn one_pass_preserves_equality_domains_and_exact_topology() {
     let source = source();
     let mut encoder = Encoder::default();
-    let numeric = lower_flat(&source, &mut encoder, &mut Unmetered, &mut ObservationWorld).unwrap();
+    assert_eq!(
+        lower_flat(&source, &mut encoder, &mut Cap(6), &mut ObservationWorld),
+        Err(HistoryError::Limit(LimitError::ResourceLimitExceeded {
+            used: 6,
+            limit: 6
+        })),
+    );
+    assert!(encoder.calls.is_empty());
+    let numeric = lower_flat(&source, &mut encoder, &mut Cap(7), &mut ObservationWorld).unwrap();
     assert_eq!(
         numeric.head,
         vec![
@@ -224,7 +235,7 @@ fn every_structural_failure_precedes_interning() {
         }
         let mut encoder = Encoder::default();
         assert_eq!(
-            lower_flat(&source, &mut encoder, &mut Unmetered, &mut ObservationWorld),
+            lower_flat(&source, &mut encoder, &mut Cap(0), &mut ObservationWorld),
             Err(HistoryError::InvalidPolicy {
                 path: "$".into(),
                 message: "invalid portable history source"

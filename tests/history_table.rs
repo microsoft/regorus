@@ -14,7 +14,7 @@ use junco_core::observation::{fail_reservations_after, ObservationWorld};
 use junco_core::reference::{head_matches, Lang};
 use junco_core::{lower_flat, FlatEncoder};
 use regorus::languages::history_table::{
-    Event, HistoryError, HistoryHandle, HistoryStore, ACTION, PRINCIPAL, RESOURCE,
+    Event, HistoryError, HistoryHandle, HistoryStore, StoreLimits, ACTION, PRINCIPAL, RESOURCE,
 };
 use regorus::languages::rego::compiler::{Compiler, CompilerError, HISTORY_BATCH_SIZE};
 use regorus::rvm::program::{
@@ -160,6 +160,186 @@ fn prior_edit_rule(release: &str, edit: &str) -> RuleSource {
         &format!(r#"{{"action": "{release}", "principal": actor, "resource": doc}}"#),
         &format!(r#"[any, {{principal == actor, action == "{edit}", resource == doc}}, any]"#),
     )
+}
+
+fn node_limited_store(nodes: u64) -> Arc<HistoryStore> {
+    Arc::new(HistoryStore::with_limits(StoreLimits {
+        rlimit: Some(nodes),
+        mlimit: None,
+    }))
+}
+
+#[test]
+fn attachment_admits_each_rule_against_the_owning_store() {
+    let rule = prior_edit_rule("release", "edit");
+    let source = table(std::slice::from_ref(&rule), 1);
+    let two = table(
+        &[
+            rule,
+            prior_edit_rule("admission-publish", "admission-write"),
+        ],
+        1,
+    );
+    assert_eq!(two.history_tables[0].rules.len(), 2);
+    let DeserializationResult::Complete(binary) =
+        Program::deserialize_binary(include_bytes!("fixtures/history_table_v7.bin")).unwrap()
+    else {
+        panic!("current version must deserialize completely");
+    };
+    let json = Program::deserialize_json(include_str!("fixtures/history_table_v7.json")).unwrap();
+
+    for program in [source, Arc::new(binary), Arc::new(json), two] {
+        assert!(program.history_tables[0]
+            .rules
+            .iter()
+            .all(|rule| rule.source.regexes.len() == 4));
+        let mut f =
+            Fixture::with_store(&program, MODES[0], node_limited_store(4)).with_entry("data.t.r0");
+        let read = event(
+            &f.store,
+            "admission-actor",
+            "admission-read",
+            "admission-doc",
+        );
+        assert_eq!(f.decide(read).unwrap(), Value::Bool(true));
+
+        let pc = f.vm.get_pc();
+        assert!(matches!(
+            f.vm.attach_history(node_limited_store(3)),
+            Err(VmError::ResourceLimitExceeded { used: 3, limit: 3, pc: actual }) if actual == pc
+        ));
+        // A failed attach must leave both the old attachment and its staged input usable.
+        assert_eq!(
+            f.vm.execute_entry_point_by_name(f.entry).unwrap(),
+            Value::Bool(true)
+        );
+    }
+}
+
+#[test]
+fn zero_node_limit_rejects_epsilon_but_not_history_mutations() {
+    let program = table(&[rule("require", "{}", "[]")], 1);
+    let mut f = Fixture::with_store(&program, MODES[0], node_limited_store(1));
+    let zero = node_limited_store(0);
+    assert!(matches!(
+        f.vm.attach_history(zero.clone()),
+        Err(VmError::ResourceLimitExceeded {
+            used: 0,
+            limit: 0,
+            ..
+        })
+    ));
+    let read = event(
+        &zero,
+        "zero-nodes-actor",
+        "zero-nodes-read",
+        "zero-nodes-doc",
+    );
+    let history = zero.new_history().unwrap();
+    zero.append(&history, &[read; 4]).unwrap();
+    zero.truncate(&history, 2).unwrap();
+    assert_eq!(zero.len(&history).unwrap(), 2);
+}
+
+#[test]
+fn long_replay_gets_a_fresh_node_budget_per_event() {
+    let program = table(&[prior_edit_rule("replay-release", "replay-edit")], 256);
+    for mode in MODES {
+        let mut f = Fixture::with_store(&program, mode, node_limited_store(64));
+        let read = event(&f.store, "replay-actor", "replay-read", "replay-doc");
+        let edit = event(&f.store, "replay-actor", "replay-edit", "replay-doc");
+        let release = event(&f.store, "replay-actor", "replay-release", "replay-doc");
+        f.store.append(&f.history, &vec![read; 4_097]).unwrap();
+        assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
+        f.store.append(&f.history, &[edit]).unwrap();
+        assert_eq!(f.decide(release).unwrap(), Value::Undefined);
+    }
+}
+
+#[test]
+fn inspecting_three_key_predicates_costs_three_nodes_even_on_cache_hits() {
+    let head = r#"{"action": "key-release"}"#;
+    let language = r#"{principal == "key-actor", action == "key-read", resource == "key-doc"}"#;
+    let program = table(
+        &[
+            rule("require", head, language),
+            rule("forbid", head, language),
+        ],
+        1,
+    );
+    for mode in MODES {
+        let mut f = Fixture::with_store(&program, mode, node_limited_store(2));
+        let read = event(&f.store, "key-actor", "key-read", "key-doc");
+        let release = event(&f.store, "key-actor", "key-release", "key-doc");
+        f.store.append(&f.history, &[read]).unwrap();
+        for strict in [true, false] {
+            f.vm.set_strict_builtin_errors(strict);
+            // Replaying the same request must not find a cursor published by its failed attempt.
+            for _ in 0..2 {
+                assert!(matches!(
+                    f.decide(release),
+                    Err(VmError::ResourceLimitExceeded { used: 2, limit: 2, pc })
+                        if matches!(program.instructions.get(pc), Some(Instruction::HistoryStep { .. }))
+                ));
+            }
+            assert_eq!(f.store.len(&f.history).unwrap(), 1);
+            assert_eq!(f.decide(read).unwrap(), Value::Undefined);
+        }
+
+        #[cfg(feature = "cache")]
+        {
+            let mut eager = Fixture::with_store(&program, mode, node_limited_store(3));
+            eager.store.append(&eager.history, &[read]).unwrap();
+            assert_eq!(eager.decide(release).unwrap(), Value::from(1usize));
+        }
+    }
+}
+
+#[test]
+fn evicting_evidence_invalidates_pinned_and_cached_grants() {
+    let program = table(&[prior_edit_rule("pressure-release", "pressure-edit")], 1);
+    let mut f = Fixture::new(&program, ExecutionMode::Suspendable);
+    let row_bytes = std::mem::size_of::<Event>();
+    let owner = Arc::new(HistoryStore::with_limits(StoreLimits {
+        mlimit: Some(16 * row_bytes),
+        rlimit: None,
+    }));
+    // The small store owns the rows; its unlimited peer pays for the graph and keys.
+    f.history = owner.new_history().unwrap();
+    let read = event(&f.store, "pressure-actor", "pressure-read", "pressure-doc");
+    let edit = event(&f.store, "pressure-actor", "pressure-edit", "pressure-doc");
+    let release = event(
+        &f.store,
+        "pressure-actor",
+        "pressure-release",
+        "pressure-doc",
+    );
+    f.store.append(&f.history, &[edit]).unwrap();
+    assert_eq!(f.decide(release).unwrap(), Value::Undefined);
+    f.store.append(&f.history, &[read; 2]).unwrap();
+    f.vm.set_step_mode(true);
+    f.decide(release).unwrap();
+    let pc = f.run_to_history();
+    f.vm.resume(None).unwrap();
+    assert_step(&f.vm, pc);
+
+    // The retained seven reads still cover the pinned length of three, but not its evidence.
+    f.store.append(&f.history, &[read; 6]).unwrap();
+    assert_eq!(owner.len(&f.history).unwrap(), 7);
+    assert_eq!(owner.history_bytes(), 7 * row_bytes);
+    assert_eq!(f.store.history_bytes(), 0);
+    assert!(matches!(
+        finish(&mut f.vm),
+        Err(VmError::History {
+            source: HistoryError::HistoryChanged {
+                expected: 0,
+                actual: 1
+            },
+            ..
+        })
+    ));
+    f.vm.set_step_mode(false);
+    assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use crate::errors::HistoryError;
 use crate::flat::{FlatBuilder, FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
-use crate::limits::Limits;
+use crate::limits::{Limits, NodeBudget};
 use crate::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use crate::verify::encoding::*;
@@ -274,6 +274,7 @@ pub fn lower_flat<C, M: FlatEncoder<C>, L: Limits>(source: &FlatPair<C>, encoder
     let ghost verified = encoder_wf::<C, M>(*encoder);
     let ghost initial_calls = encoder.encoding_calls();
     proof { lemma_grows_by_refl(initial_maps, source_constants(*source)); }
+    NodeBudget::new(limits.rlimit()).spend(source.regexes.len() as u64)?;
     let mut head = Vec::new();
     if world.try_reserve_vec_exact(&mut head, source.head.len()).is_err() {
         return Err(HistoryError::AllocationFailed);

@@ -4,6 +4,7 @@
 
 use crate::store::Event as NumericEvent;
 use crate::store::HistoryStore;
+use crate::{Metered, StoreLimits};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use history_syntax::KeyHash;
@@ -16,6 +17,8 @@ use history_syntax::{Arity, Event, MAX_ARITY};
 use junco_core::compile::{FlatEncoder, lower_flat, validate_component};
 use junco_core::errors::HistoryError;
 use junco_core::flat::FlatPair;
+#[cfg(any(test, verus_keep_ghost))]
+use junco_core::limits::LimitError;
 use junco_core::limits::Limits;
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
@@ -158,7 +161,7 @@ impl<K: Copy + Eq + KeyHash> Codebook<K> {
     }
 
     fn intern(&mut self, value: &K, index: usize, domain: &'static str,
-        numeric_store: &HistoryStore, Ghost(issuer): Ghost<crate::store::ComponentIssuer>)
+        numeric_store: &HistoryStore, meter: &Metered, Ghost(issuer): Ghost<crate::store::ComponentIssuer>)
         -> (result: Result<u64, HistoryError>)
         requires crate::store::verify::numeric_store_wf(*numeric_store),
             index < numeric_store.arity_spec(),
@@ -167,7 +170,8 @@ impl<K: Copy + Eq + KeyHash> Codebook<K> {
             result != Err(HistoryError::WrongHistoryOwner),
             junco_core::verify::history_specs::no_invariant_failure(result),
             result matches Err(error) ==> error == HistoryError::AllocationFailed
-                || error == (HistoryError::IdExhausted { domain }),
+                || error == (HistoryError::IdExhausted { domain })
+                || matches!(error, HistoryError::Limit(LimitError::MemoryLimitExceeded { .. })),
             result matches Err(_) ==> final(self).issued@ == old(self).issued@,
             junco_core::spec::hypotheses::key_laws::<K>() && book_wf(*old(self)) ==> {
             &&& book_wf(*final(self))
@@ -193,10 +197,12 @@ impl<K: Copy + Eq + KeyHash> Codebook<K> {
         let tracked prior = match self.issued.borrow() {
             Some(receipts) => Some(receipts), None => None,
         };
+        let mut charge = meter.reserve_key::<K>()?;
         let (id, Tracked(receipt)) = numeric_store.allocate_after(index, domain, self.last,
             Ghost(issuer), Tracked(prior))?;
         self.values.reserve_one()?;
         self.values.insert_fresh(*value, id);
+        charge.retain();
         self.last = id;
         proof {
             let tracked mut previous = None;
@@ -463,6 +469,7 @@ pub struct Store<E: Event> {
     pub(crate) id: u64,
     pub(crate) books: NativeBooks<E>,
     pub(crate) numeric_store: Arc<HistoryStore>,
+    pub(crate) meter: Metered,
     #[cfg(verus_keep_ghost)]
     pub(crate) history_registry: Ghost<vstd::resource::Loc>,
     #[cfg(verus_keep_ghost)]
@@ -529,7 +536,17 @@ pub fn issue_owner_id() -> (result: Result<u64, HistoryError>)
 impl<E: Event> Store<E> {
     /// Create an empty typed view. Store-ID exhaustion is reported before wrapping.
     pub fn new() -> (result: Result<Self, HistoryError>)
-        ensures result matches Ok(store) ==> store_wf(store),
+        ensures result matches Ok(store) ==> store_wf(store)
+                && store.config() == (StoreLimits { mlimit: None, rlimit: None }),
+            junco_core::verify::history_specs::no_invariant_failure(result),
+            result matches Err(error) ==> error == (HistoryError::IdExhausted { domain: "store" }),
+    {
+        Self::with_limits(StoreLimits { mlimit: None, rlimit: None })
+    }
+
+    /// Create an empty typed view with its own immutable accounting limits.
+    pub fn with_limits(limits: StoreLimits) -> (result: Result<Self, HistoryError>)
+        ensures result matches Ok(store) ==> store_wf(store) && store.config() == limits,
             junco_core::verify::history_specs::no_invariant_failure(result),
             result matches Err(error) ==> error == (HistoryError::IdExhausted { domain: "store" }),
     {
@@ -540,7 +557,7 @@ impl<E: Event> Store<E> {
         let (id, _receipt) = allocate_store_id(Ghost(registry))?;
         let state = Codebooks::new(Ghost(id), Tracked(authority));
         let books = NativeBooks::new(state, Tracked(&birth));
-        Ok(Self { id, books, numeric_store: HistoryStore::new(E::Arity::value()),
+        Ok(Self { id, books, numeric_store: HistoryStore::new(E::Arity::value()), meter: Metered::new(limits),
             #[cfg(verus_keep_ghost)]
             history_registry: Ghost(registry),
             #[cfg(verus_keep_ghost)]
@@ -549,6 +566,20 @@ impl<E: Event> Store<E> {
             registry_birth: Tracked(birth),
         })
     }
+
+    pub closed spec fn config(&self) -> StoreLimits { self.meter.config() }
+
+    /// The immutable limits shared by this view's histories and rules.
+    pub fn limits(&self) -> (r: StoreLimits) ensures r == self.config() { self.meter.limits() }
+
+    /// Bytes accounted for typed keys and live compiled rule generations.
+    pub fn graph_bytes(&self) -> usize { self.meter.graph_bytes() }
+
+    /// Bytes accounted for retained numeric and typed event rows.
+    pub fn history_bytes(&self) -> usize { self.meter.history_bytes() }
+
+    #[doc(hidden)]
+    pub fn limiter(&self) -> (r: Metered) ensures r.config() == self.config() { self.meter.clone() }
 
     /// Return the numeric store shared by every typed view and byte history of this arity.
     pub fn numeric_store(&self) -> (result: &Arc<HistoryStore>)
@@ -677,7 +708,7 @@ impl<E: Event> Store<E> {
                 let ghost initial = books_maps(*books);
                 let ghost initial_registry = books.components.registry@;
                 let result = {
-                    let mut encoder = BorrowedEncoder { books: &mut books.components, numeric_store,
+                    let mut encoder = BorrowedEncoder { books: &mut books.components, numeric_store, meter: &self.meter,
                         #[cfg(verus_keep_ghost)] calls: Ghost(0nat) };
                     encoder.encode_event(event)
                 };
@@ -751,7 +782,7 @@ impl<E: Event> Store<E> {
                 let ghost initial_registry = books.components.registry@;
                 proof { if junco_core::spec::hypotheses::event_obligations::<E>() { lemma_component_maps_wf(books.components); } }
                 let result = {
-                    let mut encoder = BorrowedEncoder { books: &mut books.components, numeric_store,
+                    let mut encoder = BorrowedEncoder { books: &mut books.components, numeric_store, meter: &self.meter,
                         #[cfg(verus_keep_ghost)] calls: Ghost(0nat) };
                     lower_flat(source, &mut encoder, limits, world)
                 };
@@ -774,6 +805,7 @@ impl<E: Event> Store<E> {
 pub(crate) struct BorrowedEncoder<'a, E: Event> {
     pub(crate) books: &'a mut ComponentBooks<E>,
     pub(crate) numeric_store: &'a HistoryStore,
+    pub(crate) meter: &'a Metered,
     #[cfg(verus_keep_ghost)]
     pub(crate) calls: Ghost<nat>,
 }
@@ -840,7 +872,8 @@ impl<'a, E: Event> BorrowedEncoder<'a, E> {
             result != Err(HistoryError::WrongHistoryOwner),
             junco_core::verify::history_specs::no_invariant_failure(result),
             result matches Err(error) ==> error == HistoryError::AllocationFailed
-                || error == (HistoryError::IdExhausted { domain: "component" }),
+                || error == (HistoryError::IdExhausted { domain: "component" })
+                || matches!(error, HistoryError::Limit(LimitError::MemoryLimitExceeded { .. })),
             junco_core::spec::hypotheses::event_obligations::<E>() && components_wf(*old(self).books) ==>
                 maps_wf::<E>(component_maps(*final(self).books))
                 && maps_extend::<E>(component_maps(*old(self).books), component_maps(*final(self).books))
@@ -851,7 +884,7 @@ impl<'a, E: Event> BorrowedEncoder<'a, E> {
     {
         let ghost initial = *self.books;
         let ghost initial_wf = components_wf(initial);
-        let result = self.books.books[index].intern(value, index, "component", self.numeric_store,
+        let result = self.books.books[index].intern(value, index, "component", self.numeric_store, self.meter,
             Ghost(crate::store::ComponentIssuer::Typed(self.books.registry@)));
         proof {
             assert forall|i: int| 0 <= i < arity::<E>() implies
@@ -1121,7 +1154,7 @@ pub mod verify {
             && receipt@.value() == crate::store::ComponentIssuer::Typed(store.history_registry@),
     {
         let mut book = Codebook::<E::Component>::new();
-        let id = book.intern(value, index, "component", store.numeric_store(),
+        let id = book.intern(value, index, "component", store.numeric_store(), &store.meter,
             Ghost(crate::store::ComponentIssuer::Typed(store.history_registry@)))?;
         let tracked receipt;
         proof {
@@ -1287,6 +1320,7 @@ pub mod verify {
     }
     pub open(crate) spec fn encoder_frame<'a, E: Event>(before: BorrowedEncoder<'a, E>, after: BorrowedEncoder<'a, E>) -> bool {
         before.books.registry@ == after.books.registry@
+            && before.meter == after.meter
             && (components_wf(*before.books) ==> components_wf(*after.books))
     }
     pub(crate) open(crate) spec fn component_maps<E: Event>(books: ComponentBooks<E>) -> ComponentMaps<E> {
@@ -1481,6 +1515,7 @@ mod tests {
     fn failed_allocation_preserves_reuse_and_collisions_are_not_identity() {
         let numeric = HistoryStore::new(3);
         let mut book = Codebook::new();
+        let meter = Metered::new(StoreLimits::default());
         let first = Key {
             identity: 7,
             payload: 1,
@@ -1495,40 +1530,145 @@ mod tests {
         };
         assert_eq!(equivalent.payload, 2);
         let id = book
-            .intern(&first, 0, "component", &numeric, Ghost::assume_new())
+            .intern(
+                &first,
+                0,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new(),
+            )
             .unwrap();
         assert_eq!(
-            book.intern(&equivalent, 0, "component", &numeric, Ghost::assume_new())
-                .unwrap(),
+            book.intern(
+                &equivalent,
+                0,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            )
+            .unwrap(),
             id
         );
         // No shared-counter ID exceeds this book's newest one, so only reuse can succeed.
         book.last = u64::MAX;
         assert!(matches!(
-            book.intern(&other, 0, "component", &numeric, Ghost::assume_new()),
+            book.intern(
+                &other,
+                0,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            ),
             Err(HistoryError::Invariant { .. })
         ));
         assert_eq!(book.last, u64::MAX);
+        assert_eq!(meter.graph_bytes(), core::mem::size_of::<Key>() + 24);
         assert_eq!(
-            book.intern(&equivalent, 0, "component", &numeric, Ghost::assume_new())
-                .unwrap(),
+            book.intern(
+                &equivalent,
+                0,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            )
+            .unwrap(),
             id
         );
         assert_eq!(book.values.lookup(&other), None);
         let mut book = Codebook::new();
         let first_action = book
-            .intern(&first, 1, "component", &numeric, Ghost::assume_new())
+            .intern(
+                &first,
+                1,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new(),
+            )
             .unwrap();
         assert!(
-            book.intern(&other, 1, "component", &numeric, Ghost::assume_new())
-                .unwrap()
+            book.intern(
+                &other,
+                1,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            )
+            .unwrap()
                 > first_action
         );
         assert_eq!(
-            book.intern(&equivalent, 1, "component", &numeric, Ghost::assume_new())
-                .unwrap(),
+            book.intern(
+                &equivalent,
+                1,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            )
+            .unwrap(),
             first_action
         );
+    }
+
+    #[test]
+    fn coordinate_keys_and_live_arenas_share_the_typed_graph_budget() {
+        use crate::graph::GRAPH_ARENA_BYTES;
+        type Row = (Key, Key);
+        let weight = core::mem::size_of::<<Row as Event>::Component>() + 24;
+        let cap = GRAPH_ARENA_BYTES + 2 * weight;
+        let config = StoreLimits {
+            mlimit: Some(2 * cap + 1),
+            rlimit: None,
+        };
+        let store = Store::<Row>::with_limits(config).unwrap();
+        assert_eq!(store.limits(), config);
+        let meter = store.limiter();
+        assert_eq!(meter.history_budget(), Some(cap + 1));
+        let arena = meter.reserve_graph_arena().unwrap();
+
+        let first = Key {
+            identity: 1,
+            payload: 0,
+        };
+        let equal = Key {
+            identity: 1,
+            payload: 1,
+        };
+        let other = Key {
+            identity: 2,
+            payload: 0,
+        };
+        let ids = store.encode_event(&(first, first)).unwrap();
+        assert_eq!(store.encode_event(&(equal, equal)).unwrap(), ids);
+        assert_eq!(store.graph_bytes(), cap);
+        assert_eq!(
+            store.encode_event(&(equal, other)),
+            Err(HistoryError::Limit(LimitError::MemoryLimitExceeded {
+                usage: (cap + weight) as u64,
+                limit: cap as u64,
+            }))
+        );
+        assert_eq!(meter.graph_bytes(), cap);
+        assert_eq!(store.encode_event(&(first, first)).unwrap(), ids);
+
+        drop(arena);
+        let extended = store.encode_event(&(equal, other)).unwrap();
+        assert_eq!(extended.component(0), ids.component(0));
+        assert_ne!(extended.component(1), ids.component(1));
+        assert_eq!(store.graph_bytes(), 3 * weight);
+        assert_eq!(store.history_bytes(), 0);
+
+        // The numeric owner is shared by arity, but each typed view owns its codebooks.
+        let peer = Store::<Row>::new().unwrap();
+        assert_ne!(peer.encode_event(&(first, first)).unwrap(), ids);
+        assert_eq!(peer.graph_bytes(), 2 * weight);
+        assert_eq!(store.graph_bytes(), 3 * weight);
     }
 
     #[test]
@@ -1619,6 +1759,7 @@ mod tests {
             let mut encoder = BorrowedEncoder {
                 books: &mut books.components,
                 numeric_store: &store.numeric_store,
+                meter: &store.meter,
                 #[cfg(verus_keep_ghost)]
                 calls: Ghost(0nat),
             };
@@ -1793,18 +1934,41 @@ mod tests {
             payload: 2,
         };
         let numeric = HistoryStore::new(3);
+        let meter = Metered::new(StoreLimits::default());
         let id = book
-            .intern(&first, 2, "component", &numeric, Ghost::assume_new())
+            .intern(
+                &first,
+                2,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new(),
+            )
             .unwrap();
         let _failure = junco_core::observation::fail_reservations_after(0);
         assert!(matches!(
-            book.intern(&other, 2, "component", &numeric, Ghost::assume_new()),
+            book.intern(
+                &other,
+                2,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            ),
             Err(HistoryError::AllocationFailed)
         ));
         assert_eq!(book.last, id);
+        assert_eq!(meter.graph_bytes(), core::mem::size_of::<Key>() + 24);
         assert_eq!(
-            book.intern(&first, 2, "component", &numeric, Ghost::assume_new())
-                .unwrap(),
+            book.intern(
+                &first,
+                2,
+                "component",
+                &numeric,
+                &meter,
+                Ghost::assume_new()
+            )
+            .unwrap(),
             id
         );
         assert_eq!(book.values.lookup(&other), None);
@@ -1851,6 +2015,7 @@ mod tests {
             store.encode_event(&PanicEvent(PanickingKey(8)))
         }));
         assert!(result.is_err());
+        assert_eq!(store.graph_bytes(), 0);
         assert!(store.books.inner.try_lock().is_some());
         assert!(store.encode_event(&PanicEvent(PanickingKey(7))).is_ok());
     }
@@ -1893,6 +2058,7 @@ mod tests {
                 let mut encoder = BorrowedEncoder {
                     books: &mut books.components,
                     numeric_store: store.numeric_store(),
+                    meter: &store.meter,
                     #[cfg(verus_keep_ghost)]
                     calls: Ghost(0nat),
                 };

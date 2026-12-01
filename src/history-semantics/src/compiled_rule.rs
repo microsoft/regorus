@@ -11,7 +11,9 @@ use history_syntax::syntax::{Rule, RuleMode};
 use junco_core::errors::{CompileError, HistoryError};
 use junco_core::flat::FlatPair;
 use junco_core::flatten::flatten_rule;
-use junco_core::limits::{Limits, Unmetered};
+use junco_core::limits::Limits;
+#[cfg(test)]
+use junco_core::limits::Unmetered;
 use junco_core::observation::ObservationWorld;
 use vstd::prelude::*;
 
@@ -459,7 +461,8 @@ impl<E: Event> CompiledRule<E> {
                 && dsl::rule_constants_tagged::<E>(rule@)
                 ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && dsl::resource_error(error))))]
     pub fn new(store: Arc<Store<E>>, rule: Rule<E>) -> Result<Self, CompileError> {
-        Self::new_with_limits(store, rule, &mut Unmetered, &mut ObservationWorld)
+        let mut limits = store.limiter();
+        Self::new_with_limits(store, rule, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_spec(result => requires books::store_wf(*store),
@@ -508,8 +511,14 @@ impl<E: Event> CompiledRule<E> {
         let lowered = Self::lower(owner, &rule, limits, world);
         rule.dispose();
         let (mode, template, _maps) = lowered?;
-        let runtime =
-            RuleRuntime::new(store.numeric_store(), &template, precompile, limits, world)?;
+        let runtime = RuleRuntime::new_accounted(
+            store.numeric_store(),
+            &template,
+            precompile,
+            &store.limiter(),
+            limits,
+            world,
+        )?;
         proof_decl! { let tracked observations = Map::<(usize, u64), ObservedHistory>::tracked_empty(); }
         Ok(Self {
             template,
@@ -545,7 +554,8 @@ impl<E: Event> CompiledRule<E> {
         history: &History<E>,
         candidate: &E,
     ) -> Result<Option<bool>, HistoryError> {
-        self.accepts_history_with_limits(history, candidate, &mut Unmetered, &mut ObservationWorld)
+        let mut limits = self.store.limiter();
+        self.accepts_history_with_limits(history, candidate, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_spec(result => requires decision_requires(*old(self), *history),
@@ -607,10 +617,11 @@ impl<E: Event> CompiledRule<E> {
         let result = match first {
             Err(HistoryError::GraphBudget { .. } | HistoryError::GraphIndex) => {
                 // A failed replacement must not discard the old committed cursor cache.
-                let mut replacement = RuleRuntime::new(
+                let mut replacement = RuleRuntime::new_accounted(
                     self.store.numeric_store(),
                     &self.template,
                     cfg!(feature = "cache"),
+                    &self.store.limiter(),
                     limits,
                     world,
                 )?;
@@ -667,7 +678,8 @@ impl<E: Event> CompiledRule<E> {
 impl<E: Event> CompiledRule<E> {
     /// Construct the same runtime without optional precompilation for work probes.
     pub fn new_lazy(store: Arc<Store<E>>, rule: Rule<E>) -> Result<Self, CompileError> {
-        Self::construct(store, rule, false, &mut Unmetered, &mut ObservationWorld)
+        let mut limits = store.limiter();
+        Self::construct(store, rule, false, &mut limits, &mut ObservationWorld)
     }
 
     pub fn work_counters(&self) -> &crate::runtime::WorkCounters {
@@ -853,6 +865,7 @@ mod tests {
             Ok(Some(true))
         );
         let prior = compiled.cursor_positions();
+        let charged = compiled.store.graph_bytes();
         history.push(Probe(1, 1, 1)).unwrap();
         let pressure =
             compiled.replace_graph_byte_pressure(junco_core::limits::MAX_GRAPH_BYTES + 1);
@@ -881,6 +894,7 @@ mod tests {
             Err(HistoryError::Limit(_))
         ));
         assert_eq!(compiled.cursor_positions(), prior);
+        assert_eq!(compiled.store.graph_bytes(), charged);
         assert_eq!(
             compiled.replace_graph_byte_pressure(pressure),
             junco_core::limits::MAX_GRAPH_BYTES + 1
@@ -891,6 +905,7 @@ mod tests {
             Ok(Some(true))
         );
         assert_eq!(compiled.work_events(), 2);
+        assert_eq!(compiled.store.graph_bytes(), charged);
         compiled.reset_work_events();
         assert_eq!(
             compiled.accepts_history(&history, &candidate),

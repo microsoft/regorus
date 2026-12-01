@@ -81,6 +81,11 @@ fn arena<T>(result: Result<T, AllocErr>) -> KernelResult<T> {
 // allocation cost matters.
 #[verus_verify]
 pub(crate) const ARENA_CAPACITY: usize = MAX_GRAPH_BYTES;
+
+/// Bytes reserved by the six chunks of a compiled rule, regardless of occupancy.
+#[verus_verify]
+pub const GRAPH_ARENA_BYTES: usize = 6 * MAX_GRAPH_BYTES;
+
 // Premises of the capacity argument, checked on every compile target. `%` rather than
 // `is_multiple_of` so Verus can reason about the same expression at runtime below.
 #[allow(clippy::manual_is_multiple_of)]

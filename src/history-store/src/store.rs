@@ -312,6 +312,8 @@ impl Domain {
         allocation(owned.try_reserve(path.len()))?;
         owned.extend_from_slice(path);
         limits.enforce_memory()?;
+        // A hit is free, even if a different wrapper paid for the insertion.
+        limits.charge(path.len().saturating_add(24))?;
         proof_decl! { let tracked prior = match self.issued.borrow() { Some(previous) => Some(previous), None => None }; }
         proof_decl! { let ghost prior_view = prior; }
         let (id, _receipt) = numeric_store.allocate_after(
@@ -828,7 +830,7 @@ impl RecordCell {
             crate::history::lemma_stored_history_view(before);
             crate::history::lemma_stored_history_view(self.stored);
             if let Ok(()) = result {
-                self.lifecycle.borrow_mut().advance(self.stored@);
+                self.lifecycle.borrow_mut().advance_append(before, self.stored, events@);
             } else {
                 assert(self.stored@ == before@);
             }
@@ -871,10 +873,12 @@ impl NativeRecord {
     verus! {
         pub(crate) uninterp spec fn record_id(self) -> usize;
         pub(crate) uninterp spec fn lifecycle_id(self) -> vstd::resource::Loc;
+        pub(crate) uninterp spec fn memory_limit(self) -> Option<usize>;
     }
 
     #[verus_spec(result => ensures record_valid(result),
-        result.record_id() == stored.spec_id(), record_installed(result, stored))]
+        result.record_id() == stored.spec_id(), result.memory_limit() == stored.memory_limit(),
+        record_installed(result, stored))]
     fn new(stored: StoredHistory) -> Self {
         proof! { crate::history::lemma_stored_history_view(stored); }
         proof_decl! { let tracked lifecycle = crate::history::verify::Lifecycle::new(stored@); }
@@ -889,6 +893,7 @@ impl NativeRecord {
     #[verus_verify(external_body)]
     #[verus_spec(result => requires cell.lifecycle@.wf(), cell.lifecycle@.state() == cell.stored@,
         ensures record_valid(result), result.record_id() == cell.stored.spec_id(),
+            result.memory_limit() == cell.stored.memory_limit(),
             result.lifecycle_id() == cell.lifecycle@.id(), record_installed(result, cell.stored))]
     fn place_cell(cell: RecordCell) -> Self {
         Self {
@@ -945,6 +950,7 @@ pub mod verify {
     pub open(crate) spec fn record_acquired(cell: RecordCell, record: NativeRecord) -> bool {
         cell.lifecycle@.wf() && cell.lifecycle@.state() == cell.stored@
             && cell.stored.spec_id() == record.record_id()
+            && cell.stored.memory_limit() == record.memory_limit()
             && cell.lifecycle@.id() == record.lifecycle_id()
     }
     pub(crate) closed spec fn record_installed(record: NativeRecord, stored: StoredHistory) -> bool {
@@ -1201,6 +1207,7 @@ pub mod verify {
         before: StoredHistory, after: StoredHistory)
         requires handle_wf(history), record_transaction(history, before, after),
         ensures before.spec_id() == handle_index(history), after.spec_id() == handle_index(history),
+            before.memory_limit() == history.memory_limit(), after.memory_limit() == history.memory_limit(),
     {}
 
     pub proof fn lemma_record_append_observed(history: HistoryHandle, events: Seq<Event>,
@@ -1681,6 +1688,7 @@ impl Clone for HistoryHandle {
 #[cfg(verus_keep_ghost)]
 verus! {
 impl HistoryHandle {
+    pub closed spec fn memory_limit(&self) -> Option<usize> { self.record.memory_limit() }
     pub(crate) proof fn history_key_receipt_ref(tracked &self) -> (tracked result: &HistoryKeyReceipt)
         requires handle_wf(*self),
         ensures result.id() == history_authority(), result@ == (handle_index(*self), HistoryIssuer::Byte),
@@ -2086,9 +2094,39 @@ impl HistoryStore {
     #[verus_verify]
     #[verus_spec(result => requires numeric_store_wf(**self),
         ensures result matches Ok(handle) ==> handle_wf(handle)
-            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle))]
+            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
+            && handle.memory_limit() is None)]
     pub fn new_history<L: Limits>(
         self: &Arc<Self>,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<HistoryHandle, HistoryError> {
+        self.create_history(None, limits, world)
+    }
+
+    /// Create a record whose retained rows are charged to `meter` until its last owner drops.
+    #[verus_verify]
+    #[verus_spec(result => requires numeric_store_wf(**self),
+        ensures result matches Ok(handle) ==> handle_wf(handle)
+            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
+            && handle.memory_limit() == meter.config().mlimit)]
+    pub fn new_history_accounted<L: Limits>(
+        self: &Arc<Self>,
+        meter: &crate::Metered,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<HistoryHandle, HistoryError> {
+        self.create_history(Some(meter), limits, world)
+    }
+
+    #[verus_verify]
+    #[verus_spec(result => requires numeric_store_wf(**self),
+        ensures result matches Ok(handle) ==> handle_wf(handle)
+            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
+            && handle.memory_limit() == (match meter { Some(m) => m.config().mlimit, None => None }))]
+    fn create_history<L: Limits>(
+        self: &Arc<Self>,
+        meter: Option<&crate::Metered>,
         limits: &mut L,
         _world: &mut ObservationWorld,
     ) -> Result<HistoryHandle, HistoryError> {
@@ -2098,7 +2136,10 @@ impl HistoryStore {
             verus_exec_expr! { Tracked(None) },
         )?;
         limits.enforce_memory()?;
-        let stored = StoredHistory::new(index);
+        let mut stored = StoredHistory::new(index);
+        if let Some(meter) = meter {
+            stored.account_to(meter.clone(), core::mem::size_of::<Event>());
+        }
         proof! { crate::history::lemma_stored_history_view(stored); }
         let record = NativeRecord::new(stored);
         limits.enforce_memory()?;
@@ -2236,7 +2277,7 @@ impl HistoryStore {
         Ok(history.record.clone())
     }
 
-    /// Atomically append validated events, preserving the history revision.
+    /// Atomically append validated events; shedding any prefix advances the revision once.
     /// The postcondition describes only this operation's lock-local transaction;
     /// ownership and validation errors, and empty input, need no record lock.
     #[verus_verify]
@@ -2607,6 +2648,43 @@ mod tests {
     }
 
     #[test]
+    fn byte_key_charge_belongs_to_the_first_inserting_wrapper() {
+        let owner = HistoryStore::new(1);
+        let a = b"store-limit/exact-a";
+        let b = b"store-limit/exact-b";
+        let graph = a.len() + 24;
+        let mut payer = crate::Metered::new(crate::StoreLimits {
+            mlimit: Some(2 * graph),
+            rlimit: None,
+        });
+        let mut peer = crate::Metered::new(crate::StoreLimits {
+            mlimit: Some(0),
+            rlimit: None,
+        });
+        let id = owner
+            .intern(Component(0), a, &mut payer, &mut ObservationWorld)
+            .unwrap();
+        assert_eq!(
+            owner
+                .intern(Component(0), a, &mut peer, &mut ObservationWorld)
+                .unwrap(),
+            id
+        );
+        assert_eq!(peer.graph_bytes(), 0);
+        assert_eq!(payer.graph_bytes(), graph);
+        assert_eq!(
+            owner.intern(Component(0), b, &mut payer, &mut ObservationWorld),
+            Err(HistoryError::Limit(
+                junco_core::limits::LimitError::MemoryLimitExceeded {
+                    usage: (2 * graph) as u64,
+                    limit: graph as u64,
+                }
+            ))
+        );
+        assert_eq!(payer.graph_bytes(), graph);
+    }
+
+    #[test]
     fn exact_identities_and_large_domain() {
         let store = HistoryStore::new(3);
         let paths = ["a", "A", "/a", "a/", "a\0", "é", "e\u{301}"];
@@ -2793,6 +2871,89 @@ mod tests {
             Err(HistoryError::IdExhausted { domain: "history" })
         ));
         assert_eq!(histories.next, 3);
+    }
+
+    #[test]
+    fn accounted_batches_keep_the_same_suffix_as_single_rows() {
+        let owner = HistoryStore::new(1);
+        let weight = core::mem::size_of::<Event>();
+        let new_meter = || {
+            crate::Metered::new(crate::StoreLimits {
+                mlimit: Some(16 * weight),
+                rlimit: Some(0),
+            })
+        };
+        let meter = new_meter();
+        let mut peer = new_meter();
+        let rows: Vec<_> = (1..=9)
+            .map(|i| {
+                let id = owner
+                    .intern(Component(0), &[0, i], &mut Unmetered, &mut ObservationWorld)
+                    .unwrap();
+                owner.event(&[id]).unwrap()
+            })
+            .collect();
+        {
+            let all = owner
+                .new_history_accounted(&meter, &mut peer, &mut ObservationWorld)
+                .unwrap();
+            owner
+                .append(&all, &rows, &mut peer, &mut ObservationWorld)
+                .unwrap();
+            let record = owner.history_record(&all).unwrap();
+            assert_eq!(record.read().as_slice(), &rows[2..]);
+            assert_eq!(record.read().revision(), 1);
+            assert_eq!(meter.history_bytes(), 7 * weight);
+        }
+        assert_eq!(meter.history_bytes(), 0);
+        let batch = owner
+            .new_history_accounted(&meter, &mut peer, &mut ObservationWorld)
+            .unwrap();
+        owner
+            .append(&batch, &rows[..4], &mut peer, &mut ObservationWorld)
+            .unwrap();
+        let record = owner.history_record(&batch).unwrap();
+        let mut bad = rows[4..].to_vec();
+        bad.push(Event::from_encoded(&[0]));
+        assert!(matches!(
+            owner.append(&batch, &bad, &mut peer, &mut ObservationWorld),
+            Err(HistoryError::UnknownId { .. })
+        ));
+        assert_eq!(record.read().as_slice(), &rows[..4]);
+        assert_eq!(record.read().revision(), 0);
+        assert_eq!(meter.history_bytes(), 4 * weight);
+        owner
+            .append(&batch, &rows[4..], &mut peer, &mut ObservationWorld)
+            .unwrap();
+        assert_eq!(record.read().as_slice(), &rows[2..]);
+        assert_eq!(record.read().revision(), 1);
+        assert_eq!(meter.history_bytes(), 7 * weight);
+        assert_eq!(peer.history_bytes(), 0);
+        let singles = owner
+            .new_history_accounted(&peer, &mut Unmetered, &mut ObservationWorld)
+            .unwrap();
+        for row in &rows {
+            owner
+                .append(
+                    &singles,
+                    core::slice::from_ref(row),
+                    &mut Unmetered,
+                    &mut ObservationWorld,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            owner.history_record(&singles).unwrap().read().as_slice(),
+            &rows[2..]
+        );
+        assert_eq!(peer.history_bytes(), 7 * weight);
+        let shared = batch.clone();
+        drop(batch);
+        owner.truncate(&shared, 2).unwrap();
+        drop(shared);
+        assert_eq!(meter.history_bytes(), 2 * weight);
+        drop(record);
+        assert_eq!(meter.history_bytes(), 0);
     }
 
     #[test]

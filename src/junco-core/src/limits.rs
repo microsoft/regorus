@@ -8,6 +8,8 @@ use core::time::Duration;
 use vstd::prelude::{verus_spec, verus_verify};
 
 /// Errors reported when execution resource ceilings are enforced.
+#[verus_verify]
+#[verus_verify(external_derive)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {
     /// Reported when the execution timer observes elapsed time beyond the configured limit.
@@ -16,6 +18,13 @@ pub enum LimitError {
         elapsed: Duration,
         /// Configured time limit.
         limit: Duration,
+    },
+    /// One rule exceeded its regex constructor budget or its node budget for a single event.
+    ResourceLimitExceeded {
+        /// Units consumed before the failure (equal to the configured cap).
+        used: u64,
+        /// Configured number of node visits.
+        limit: u64,
     },
     /// Reported when the memory tracker estimates usage beyond the configured limit.
     MemoryLimitExceeded {
@@ -42,6 +51,11 @@ impl fmt::Debug for LimitError {
             Self::TimeLimitExceeded { elapsed, limit } => f
                 .debug_struct("TimeLimitExceeded")
                 .field("elapsed", elapsed)
+                .field("limit", limit)
+                .finish(),
+            Self::ResourceLimitExceeded { used, limit } => f
+                .debug_struct("ResourceLimitExceeded")
+                .field("used", used)
                 .field("limit", limit)
                 .finish(),
             Self::MemoryLimitExceeded { usage, limit } => f
@@ -73,6 +87,10 @@ impl fmt::Display for LimitError {
                     elapsed_ns, limit_ns
                 )
             }
+            Self::ResourceLimitExceeded { used, limit } => write!(
+                f,
+                "execution exceeded resource limit (used={used} units, limit={limit} units)"
+            ),
             Self::MemoryLimitExceeded { usage, limit } => {
                 write!(
                     f,
@@ -92,13 +110,6 @@ impl fmt::Display for LimitError {
 
 impl core::error::Error for LimitError {}
 
-#[cfg(verus_keep_ghost)]
-vstd::prelude::verus! {
-    #[verifier::external_type_specification]
-    #[verifier::external_body]
-    pub struct ExLimitError(LimitError);
-}
-
 /// Maximum retained symbolic graph payload in bytes.
 #[verus_verify]
 pub const MAX_GRAPH_BYTES: usize = 100 * 1024;
@@ -106,9 +117,46 @@ pub const MAX_GRAPH_BYTES: usize = 100 * 1024;
 /// Host resource observations used by the shared history engine.
 #[verus_verify]
 pub trait Limits {
+    /// Node budget for compiling one rule or matching one rule against one event.
+    fn rlimit(&self) -> Option<u64> {
+        None
+    }
+
     fn checkpoint(&mut self) -> Result<(), LimitError>;
     fn publication_checkpoint(&mut self) -> Result<(), LimitError>;
     fn enforce_memory(&mut self) -> Result<(), LimitError>;
+    /// Admit retained graph bytes before publishing them.
+    fn charge(&mut self, _bytes: usize) -> Result<(), LimitError> {
+        Ok(())
+    }
+}
+
+/// Stack-local budget for compiling one rule or evaluating one concrete event.
+#[verus_verify]
+pub struct NodeBudget {
+    limit: Option<u64>,
+    remaining: u64,
+}
+
+#[verus_verify]
+impl NodeBudget {
+    pub fn new(limit: Option<u64>) -> Self {
+        Self {
+            limit,
+            remaining: limit.unwrap_or(0),
+        }
+    }
+
+    pub fn spend(&mut self, units: u64) -> Result<(), LimitError> {
+        if let Some(limit) = self.limit {
+            if units > self.remaining {
+                self.remaining = 0;
+                return Err(LimitError::ResourceLimitExceeded { used: limit, limit });
+            }
+            self.remaining -= units;
+        }
+        Ok(())
+    }
 }
 
 /// No configured host budget; allocation and structural bounds still apply.
@@ -130,5 +178,24 @@ impl Limits for Unmetered {
     #[verus_spec(result => ensures result == Ok(()))]
     fn enforce_memory(&mut self) -> Result<(), LimitError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximum_budget_reports_exhaustion_without_overflow() {
+        let mut budget = NodeBudget::new(Some(u64::MAX));
+        assert_eq!(budget.spend(u64::MAX), Ok(()));
+        assert_eq!(budget.spend(0), Ok(()));
+        assert_eq!(
+            budget.spend(1),
+            Err(LimitError::ResourceLimitExceeded {
+                used: u64::MAX,
+                limit: u64::MAX
+            })
+        );
     }
 }

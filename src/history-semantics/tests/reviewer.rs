@@ -130,7 +130,7 @@ pub proof fn theorem_monitor_permits<E: Event>(
     }
 }
 
-// ----- trace safety of every reachable state -----
+// ----- trace safety before the first eviction -----
 
 /// One observable step of a `Validator`: a `check` with its result, or a `rollback` with its result.
 pub enum Step<E: Event, M> {
@@ -152,20 +152,21 @@ pub open spec fn step_ok<E: Event, M>(before: ValidatorView<E>, after: Validator
 /// `check` or `rollback`.
 pub open spec fn run_ok<E: Event, M>(states: Seq<ValidatorView<E>>, steps: Seq<Step<E, M>>) -> bool {
     &&& states.len() == steps.len() + 1
-    &&& states[0].history == Seq::<E>::empty()
+    &&& states[0].history == Seq::<E>::empty() && states[0].evicted == 0
     &&& forall|k: int| 0 <= k < steps.len() ==> step_ok(states[k], states[k + 1], #[trigger] steps[k])
 }
 
-/// Every state of a run is trace safe: each committed event was permitted by every rule against
-/// the history before it. Induction over the run, using the two preservation lemmas.
+/// Before the first eviction, each event was permitted against its preceding prefix.
+/// On an unlimited store this covers the whole run.
 pub proof fn theorem_trace_safe<E: Event, M>(states: Seq<ValidatorView<E>>, steps: Seq<Step<E, M>>, k: int)
     requires run_ok(states, steps), 0 <= k < states.len(),
-    ensures trace_safe(states[k]),
+    ensures (states[k].evicted == 0 || states[k].mlimit is None) ==> trace_safe(states[k]),
     decreases k,
 {
     if k == 0 {
         assert(states[0].history.len() == 0);
-    } else {
+    } else if states[k].evicted == 0 || states[k].mlimit is None {
+        assert(step_ok(states[k - 1], states[k], steps[k - 1]));
         theorem_trace_safe(states, steps, k - 1);
         match steps[k - 1] {
             Step::Check(request, result) => lemma_check_preserves_trace_safe(states[k - 1], states[k], request, result),
@@ -217,7 +218,7 @@ fn monitor_client<E: Event, M>(head: Head<E>, request: Request<E, M>)
     -> (result: Result<(Validator<E>, Result<Decision<E, M>, HistoryError>), CompileError>)
     requires event_obligations::<E>(),
     ensures result matches Ok((state, answer)) ==> {
-        let before = ValidatorView { rules: state@.rules, history: Seq::<E>::empty() };
+        let before = ValidatorView { rules: state@.rules, history: Seq::<E>::empty(), evicted: 0, mlimit: state@.mlimit };
         &&& state.wf()
         &&& state@.rules == seq![Rule { mode: RuleMode::Forbid, head, tail: RegexExpr::All }@]
         &&& junco_core::spec::semantics::rule_wf(state@.rules[0])
@@ -253,7 +254,8 @@ fn monitor_client<E: Event, M>(head: Head<E>, request: Request<E, M>)
 fn monitor_client_u32_u64<M>(head: Head<(u32, u64)>, request: Request<(u32, u64), M>)
     -> (result: Result<(Validator<(u32, u64)>, Result<Decision<(u32, u64), M>, HistoryError>), CompileError>)
     ensures result matches Ok((state, answer)) ==> state.wf()
-        && stmt_monitor_check(ValidatorView { rules: state@.rules, history: Seq::<(u32, u64)>::empty() }, request, answer)
+        && stmt_monitor_check(ValidatorView { rules: state@.rules, history: Seq::<(u32, u64)>::empty(),
+            evicted: 0, mlimit: state@.mlimit }, request, answer)
         && trace_safe(state@),
 {
     proof { theorem_event_obligations_u32_u64(); }

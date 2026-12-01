@@ -23,7 +23,7 @@ use junco_core::flat::FlatPair;
 use junco_core::kernel::{
     KernelStore, Primitive, RegexId, RegexView, TestId, TestView, TransitionId,
 };
-use junco_core::limits::Unmetered;
+use junco_core::limits::{NodeBudget, Unmetered};
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics::resource_error;
@@ -367,7 +367,9 @@ impl SymbolicLanguage {
         let mut words = SmallVec::new();
         words.extend_from_slice(truth);
         let key = EventClass { transition, words };
-        let result = self.pair.successor(key, &mut limits, &mut world);
+        let result = self
+            .pair
+            .successor(key, &mut limits, &mut world, &mut NodeBudget::new(None));
         proof! { symbolic::derivative_extends(entry.store.graph(), self.pair.store.graph()); }
         result
     }

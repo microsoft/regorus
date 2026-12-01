@@ -27,13 +27,14 @@ use history_store::history::StoredHistory;
 #[cfg(verus_keep_ghost)]
 use history_store::history::verify as raw;
 use history_store::store::{Event, HistoryStore};
+use history_store::{GraphReservation, Metered};
 use junco_core::errors::HistoryError;
 use junco_core::flat::FlatPair;
 use junco_core::kernel::Bindings;
 #[cfg(verus_keep_ghost)]
 use junco_core::kernel::verify as model;
 use junco_core::kernel::{KernelResult, RegexId};
-use junco_core::limits::Limits;
+use junco_core::limits::{Limits, NodeBudget};
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics::resource_error;
@@ -502,6 +503,8 @@ pub struct RuleRuntime {
     pub(crate) pair: crate::progress::CompiledPair,
     pub(crate) cursors: CursorCache,
     pub(crate) store: Arc<HistoryStore>,
+    // Fields drop in order: release the charge after the graph arenas.
+    pub(crate) _graph_reservation: Option<GraphReservation>,
     #[cfg(verus_keep_ghost)]
     pub(crate) snapshots: Ghost<verify::HistorySnapshots>,
 }
@@ -555,7 +558,42 @@ impl RuleRuntime {
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> Result<Self, HistoryError> {
+        proof! { reveal(constructor_result); }
+        Self::build(store, template, precompile, None, limits, world)
+    }
+
+    /// Builds a store-bound generation, reserving its arenas until the generation drops.
+    #[verus_spec(result => ensures constructor_result(result, *store, *template))]
+    pub fn new_accounted<L: Limits>(
+        store: &Arc<HistoryStore>,
+        template: &FlatPair<u64>,
+        precompile: bool,
+        meter: &Metered,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<Self, HistoryError> {
+        Self::build(store, template, precompile, Some(meter), limits, world)
+    }
+
+    #[verus_spec(result => ensures constructor_result(result, *store, *template))]
+    fn build<L: Limits>(
+        store: &Arc<HistoryStore>,
+        template: &FlatPair<u64>,
+        precompile: bool,
+        meter: Option<&Metered>,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<Self, HistoryError> {
         proof! { reveal(constructor_result); reveal(runtime_wf); }
+        let cap = match meter {
+            Some(owner) => owner.limits().rlimit,
+            None => limits.rlimit(),
+        };
+        NodeBudget::new(cap).spend(template.regexes.len() as u64)?;
+        let reservation = match meter {
+            Some(owner) => Some(owner.reserve_graph_arena()?),
+            None => None,
+        };
         #[cfg_attr(not(feature = "cache"), allow(unused_mut))]
         let mut pair =
             CompiledPair::compile(template, junco_core::limits::MAX_GRAPH_BYTES, limits, world)?;
@@ -592,6 +630,7 @@ impl RuleRuntime {
             pair,
             cursors,
             store: Arc::clone(store),
+            _graph_reservation: reservation,
             #[cfg(verus_keep_ghost)]
             snapshots: verus_exec_expr! { Ghost(Map::empty()) },
         };
@@ -1161,6 +1200,58 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(runtime.store(), &store));
         runtime
+    }
+
+    #[test]
+    fn raw_admission_counts_regex_entries_not_shared_edges() {
+        let store = HistoryStore::new(1);
+        let template = FlatPair {
+            head: vec![FlatHead::Any],
+            tests: vec![],
+            regexes: vec![FlatRegex::Epsilon, FlatRegex::Concat(vec![0, 0])],
+            root: 1,
+        };
+        let arena = history_store::graph::GRAPH_ARENA_BYTES;
+        for cap in [1, 2] {
+            let mut limits = Metered::new(history_store::StoreLimits {
+                rlimit: Some(cap),
+                mlimit: Some(2 * arena),
+            });
+            let result =
+                RuleRuntime::new(&store, &template, false, &mut limits, &mut ObservationWorld);
+            let accounted = || {
+                RuleRuntime::new_accounted(
+                    &store,
+                    &template,
+                    false,
+                    &limits,
+                    &mut Unmetered,
+                    &mut ObservationWorld,
+                )
+            };
+            if cap == 1 {
+                let error =
+                    HistoryError::Limit(junco_core::limits::LimitError::ResourceLimitExceeded {
+                        used: 1,
+                        limit: 1,
+                    });
+                assert_eq!(result.unwrap_err(), error);
+                assert_eq!(accounted().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                let generation = accounted().unwrap();
+                assert_eq!(limits.graph_bytes(), arena);
+                assert_eq!(
+                    accounted().unwrap_err(),
+                    HistoryError::Limit(junco_core::limits::LimitError::MemoryLimitExceeded {
+                        usage: (2 * arena) as u64,
+                        limit: arena as u64,
+                    })
+                );
+                drop(generation);
+            }
+            assert_eq!(limits.graph_bytes(), 0);
+        }
     }
 
     fn event(store: &HistoryStore, action: &[u8]) -> Event {

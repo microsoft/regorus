@@ -45,13 +45,13 @@ pub assume_specification[ monotonic_now ]() -> Option<Duration>;
 // Instantiate the shared verified bodies with the real host budget adapter.
 pub fn construct_with_host_limits(
     store: &Arc<CoreHistoryStore>, template: &FlatPair<u64>, precompile: bool,
-    timer: &mut ExecutionTimer, world: &mut ObservationWorld,
+    meter: &history_store::Metered, timer: &mut ExecutionTimer, world: &mut ObservationWorld,
 ) -> (result: Result<RuleRuntime, HistoryError>)
     ensures runtime::constructor_result(result, *store, *template),
         result matches Ok(engine) ==> runtime::runtime_wf(engine) && engine.spec_store() == *store,
 {
-    let mut limits = RegorusLimits { timer };
-    let result = RuleRuntime::new(store, template, precompile, &mut limits, world);
+    let mut limits = RegorusLimits { timer, store: Some(meter) };
+    let result = RuleRuntime::new_accounted(store, template, precompile, meter, &mut limits, world);
     proof {
         if let Ok(engine) = &result {
             runtime::lemma_constructor_runtime_wf(*engine, *store, *template);
@@ -83,7 +83,7 @@ pub fn advance_with_host_limits(
     engine: &mut RuleRuntime, cursor: &mut BatchCursor,
     bindings: &Bindings, stored: &StoredHistory,
     target_len: usize, batch_size: usize,
-    timer: &mut ExecutionTimer, world: &mut ObservationWorld,
+    meter: &history_store::Metered, timer: &mut ExecutionTimer, world: &mut ObservationWorld,
 ) -> (result: Result<Option<bool>, HistoryError>)
     requires runtime::advance_requires(*old(engine), *old(cursor), *bindings, *stored),
     ensures runtime::advance_ensures(*old(engine), *final(engine), *old(cursor), *final(cursor),
@@ -96,7 +96,7 @@ pub fn advance_with_host_limits(
         result matches Ok(None) ==> runtime::cursor_consumed(*final(cursor)) < target_len,
         result matches Ok(Some(_)) ==> runtime::cursor_consumed(*final(cursor)) == target_len,
 {
-    let mut limits = RegorusLimits { timer };
+    let mut limits = RegorusLimits { timer, store: Some(meter) };
     let ghost before = *engine;
     let ghost start = *cursor;
     let result = engine.advance_cursor(cursor, bindings, stored, target_len, batch_size, &mut limits, world);

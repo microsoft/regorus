@@ -862,13 +862,14 @@ pub struct HistoryStateView {
     pub revision: nat,
 }
 
-/// Successful locked mutations either append, do nothing, or truncate with a checked revision.
+/// Same-revision mutations append; removing a prefix or suffix starts a new revision.
 pub open spec fn history_mutation(before: HistoryStateView, after: HistoryStateView) -> bool {
     before.revision <= u64::MAX && after.revision <= u64::MAX && (
         (before.revision == after.revision && before.events.is_prefix_of(after.events))
         || (before.revision < u64::MAX && after.revision == before.revision + 1
             && after.events.len() < before.events.len()
-            && after.events == before.events.take(after.events.len() as int)))
+            && (after.events == before.events.take(after.events.len() as int)
+                || after.events == before.events.skip(before.events.len() - after.events.len()))))
 }
 
 pub proof fn lemma_revision_chain_preserves_prefix(states: Seq<HistoryStateView>)

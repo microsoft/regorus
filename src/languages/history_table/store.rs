@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use history_semantics::runtime::RuleRuntime;
 pub use history_store::store::{Event, HistoryHandle};
 use history_store::store::{HistoryRecord, HistoryStore as CoreHistoryStore};
+use history_store::{Metered, StoreLimits};
 use history_syntax::{Component, RuleMode};
 use junco_core::compile::{lower_flat, FlatEncoder};
 use junco_core::flat::FlatPair;
@@ -36,14 +37,12 @@ const ARITY: usize = 3;
 pub struct HistoryStore {
     core: Arc<CoreHistoryStore>,
     tables: Mutex<Vec<TableCacheEntry>>,
+    pub(crate) meter: Metered,
 }
 
 impl Default for HistoryStore {
     fn default() -> Self {
-        Self {
-            core: CoreHistoryStore::new(ARITY),
-            tables: Mutex::new(Vec::new()),
-        }
+        Self::with_limits(StoreLimits::default())
     }
 }
 
@@ -122,6 +121,35 @@ impl HistoryStore {
         Self::default()
     }
 
+    /// Create a table cache with immutable matcher and retained-memory limits.
+    pub fn with_limits(limits: StoreLimits) -> Self {
+        Self {
+            core: CoreHistoryStore::new(ARITY),
+            tables: Mutex::new(Vec::new()),
+            meter: Metered::new(limits),
+        }
+    }
+
+    /// Return the immutable limits for this wrapper.
+    pub fn limits(&self) -> StoreLimits {
+        self.meter.limits()
+    }
+
+    /// Shared accounting for this wrapper, not for the process-wide identity domains.
+    pub fn limiter(&self) -> Metered {
+        self.meter.clone()
+    }
+
+    /// Accounted byte keys and live graph arenas; not process memory usage.
+    pub fn graph_bytes(&self) -> usize {
+        self.meter.graph_bytes()
+    }
+
+    /// Logical bytes retained by histories created through this wrapper.
+    pub fn history_bytes(&self) -> usize {
+        self.meter.history_bytes()
+    }
+
     /// Intern the complete UTF-8 bytes of one coordinate without normalization or prefix matching.
     pub fn intern(&self, component: Component, path: &str) -> Result<u64, HistoryError> {
         self.core.intern(
@@ -129,6 +157,7 @@ impl HistoryStore {
             path.as_bytes(),
             &mut RegorusLimits {
                 timer: &mut ExecutionTimer::new(None),
+                store: Some(&self.meter),
             },
             &mut ObservationWorld,
         )
@@ -167,7 +196,10 @@ impl HistoryStore {
             .try_reserve_exact(source.rules.len())
             .map_err(|_| HistoryError::AllocationFailed)?;
         let mut timer = ExecutionTimer::new(None);
-        let mut limits = RegorusLimits { timer: &mut timer };
+        let mut limits = RegorusLimits {
+            timer: &mut timer,
+            store: Some(&self.meter),
+        };
         let mut world = ObservationWorld;
         for rule in &source.rules {
             // Deserialized programs may carry any validated arity; bindings would silently skip it.
@@ -183,7 +215,14 @@ impl HistoryStore {
                 &mut limits,
                 &mut world,
             )?;
-            let runtime = RuleRuntime::new(&self.core, &template, true, &mut limits, &mut world)?;
+            let runtime = RuleRuntime::new_accounted(
+                &self.core,
+                &template,
+                true,
+                &self.meter,
+                &mut limits,
+                &mut world,
+            )?;
             rules.push(HistoryRuleSlot {
                 mode: rule.mode,
                 template,
@@ -225,9 +264,11 @@ impl HistoryStore {
 
     /// Create a history kept alive by its handles and read-only records.
     pub fn new_history(self: &Arc<Self>) -> Result<HistoryHandle, HistoryError> {
-        self.core.new_history(
+        self.core.new_history_accounted(
+            &self.meter,
             &mut RegorusLimits {
                 timer: &mut ExecutionTimer::new(None),
+                store: Some(&self.meter),
             },
             &mut ObservationWorld,
         )
@@ -244,13 +285,14 @@ impl HistoryStore {
         self.core.history_record(history)
     }
 
-    /// Atomically append validated events, preserving the history revision.
+    /// Atomically append validated events. Shedding old rows invalidates prior snapshots.
     pub fn append(&self, history: &HistoryHandle, events: &[Event]) -> Result<(), HistoryError> {
         self.core.append(
             history,
             events,
             &mut RegorusLimits {
                 timer: &mut ExecutionTimer::new(None),
+                store: Some(&self.meter),
             },
             &mut ObservationWorld,
         )
@@ -344,6 +386,106 @@ mod tests {
         let store = Arc::new(history_store::Store::<Typed>::new().unwrap());
         let history = history_store::History::from_events(store, [Typed]).unwrap();
         history.numeric().as_slice()[0]
+    }
+
+    #[test]
+    fn byte_key_charges_follow_the_inserting_wrapper() {
+        let first = "regorus-byte-budget-a";
+        let second = "regorus-byte-budget-b";
+        let bytes = first.len() + 24;
+        let store = HistoryStore::with_limits(StoreLimits {
+            mlimit: Some(2 * bytes),
+            rlimit: None,
+        });
+        let peer = HistoryStore::new();
+        let id = store.intern(ACTION, first).unwrap();
+        assert_eq!(store.intern(ACTION, first).unwrap(), id);
+        assert_eq!(peer.intern(ACTION, first).unwrap(), id);
+        assert_eq!((store.graph_bytes(), peer.graph_bytes()), (bytes, 0));
+        let expected = u64::try_from(bytes).unwrap();
+        assert!(matches!(
+            store.intern(ACTION, second),
+            Err(HistoryError::Limit(junco_core::limits::LimitError::MemoryLimitExceeded {
+                usage, limit
+            })) if usage == 2 * expected && limit == expected
+        ));
+        assert_eq!(store.graph_bytes(), bytes);
+        let second_id = peer.intern(ACTION, second).unwrap();
+        assert_eq!(store.intern(ACTION, second).unwrap(), second_id);
+        assert_eq!((store.graph_bytes(), peer.graph_bytes()), (bytes, bytes));
+    }
+
+    #[test]
+    fn pressured_batches_match_single_appends_but_publish_one_revision() {
+        const W: usize = core::mem::size_of::<Event>();
+        let peer = Arc::new(HistoryStore::new());
+        let mut events = Vec::new();
+        for i in 1..=49 {
+            events.push(
+                peer.event(&[
+                    peer.intern(PRINCIPAL, "regorus-retention").unwrap(),
+                    peer.intern(ACTION, &alloc::format!("regorus-retention-{i}"))
+                        .unwrap(),
+                    peer.intern(RESOURCE, "regorus-retention").unwrap(),
+                ])
+                .unwrap(),
+            );
+        }
+        for (limit, initial, sibling, n) in [
+            (16 * W, 0, 0, 9),
+            (16 * W, 3, 0, 32),
+            (16 * W + 1, 2, 4, 33),
+            (0, 1, 1, 48),
+            (16 * W, 0, 8, 41),
+        ] {
+            let run = |batch| {
+                let store = Arc::new(HistoryStore::with_limits(StoreLimits {
+                    mlimit: Some(limit),
+                    rlimit: Some(0),
+                }));
+                let other = store.new_history().unwrap();
+                let history = store.new_history().unwrap();
+                peer.append(&other, &events[..sibling]).unwrap();
+                peer.append(&history, &events[..initial]).unwrap();
+                let record = peer.history_record(&history).unwrap();
+                let entry_revision = record.read().revision();
+                let incoming = &events[initial..initial + n];
+                if batch {
+                    peer.append(&history, incoming).unwrap();
+                    assert_eq!(record.read().revision(), entry_revision + 1);
+                } else {
+                    for row in incoming {
+                        peer.append(&history, core::slice::from_ref(row)).unwrap();
+                    }
+                }
+                let rows = record.read().as_slice().to_vec();
+                let bytes = store.history_bytes();
+                assert_eq!(bytes, (rows.len() + store.len(&other).unwrap()) * W);
+                let revision = record.read().revision();
+                assert!(matches!(
+                    peer.append(&history, &[events[0], typed_only_event()]),
+                    Err(HistoryError::UnknownId { .. })
+                ));
+                assert_eq!(record.read().as_slice(), &rows);
+                assert_eq!(record.read().revision(), revision);
+                assert_eq!(store.history_bytes(), bytes);
+                drop(history);
+                drop(other);
+                assert_eq!(store.history_bytes(), rows.len() * W);
+                drop(record);
+                assert_eq!(store.history_bytes(), 0);
+                rows
+            };
+            let rows = run(true);
+            assert_eq!(rows, run(false));
+            if n == 9 {
+                assert_eq!(rows, events[2..9]);
+            }
+            if limit == 0 || sibling == 8 {
+                assert_eq!(rows, events[initial + n - 1..initial + n]);
+            }
+        }
+        assert_eq!(peer.history_bytes(), 0);
     }
 
     #[test]

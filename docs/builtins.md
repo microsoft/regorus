@@ -376,6 +376,35 @@ while an execution is suspended reports `HistoryExecutionActive`.
 [`examples/history`](../examples/history/main.rs) walks through this sequence
 (`cargo run --example history --features history`).
 
+### Store limits
+
+`HistoryStore::new()` is unlimited. Use `HistoryStore::with_limits(StoreLimits {
+mlimit, rlimit })` for the native wrapper or `history_store::Store::<E>::with_limits`
+for typed events. Both take the same `StoreLimits`; `None` disables that limit.
+Limits belong to the store, not to the VM or the serialized program.
+
+`rlimit` bounds regex constructors per rule at admission and matcher node visits
+per actual event during replay. Native admission happens in `attach_history`;
+the same program can fit one store and exceed another. Failed attachment leaves
+the previous attachment and staged input intact. A successor cache hit is free
+to retrieve, but inspecting the predicates that select its key still costs
+units. Skipping replay at a retained cursor costs none. Exhaustion reports
+`VmError::ResourceLimitExceeded`, not a policy denial.
+
+`mlimit` divides accounted bytes, not process RSS. `floor(mlimit / 2)` is a
+hard ceiling for new interned keys and each live graph generation (614,400
+bytes). A byte-domain key is charged to its first inserting wrapper; subsequent
+lookups are free. The remainder is a soft budget for rows created by this
+store, including rows appended through a peer. Under pressure an append sheds
+oldest rows from the receiving history, never from a sibling, and always keeps
+the newest row. A typed history copy accounts for its own rows. Inspect usage
+with `graph_bytes()` and `history_bytes()`, including on unlimited stores.
+
+**Evicting evidence can change authorization in either direction.** A suspended
+decision reports `HistoryChanged` if its pinned history loses a prefix. A new
+decision evaluates only the retained rows. Typed rollback to a position before
+the retained window reports `CheckpointEvicted`.
+
 ### Evaluation
 
 A decision captures the history's revision and length at its first
@@ -400,8 +429,8 @@ reinterpret it. A batch publishes its cursor only after its fallible work
 completes; an error keeps the batch-entry cursor. When a lazily built graph
 exceeds its 100 KiB payload budget (`HistoryError::GraphBudget`), the rule
 retries once per decision on a fresh graph, replayed through bounded
-dispatches. Native failures are fatal `VmError::History` errors, never rule
-failures; time and memory limits keep the VM's own variants.
+dispatches. Native failures are fatal, never rule failures; timer, node and
+memory limits retain their distinct VM errors.
 
 ### Proof boundaries
 

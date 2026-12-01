@@ -21,7 +21,7 @@ use history_store::store::Event;
 use junco_core::bits::checked_shl;
 #[cfg(verus_keep_ghost)]
 use junco_core::kernel::verify as model;
-use junco_core::limits::Limits;
+use junco_core::limits::{Limits, NodeBudget};
 use junco_core::loop_try;
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
@@ -231,6 +231,7 @@ impl CompiledPair {
             assert(history_store::store::verify::events_view(events@).skip(0) =~= history_store::store::verify::events_view(events@));
         }
         let mut failure = None;
+        let rlimit = limits.rlimit();
         let mut remaining = events.len();
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(entry), pair_wf(*self), pair_frame(entry, *self),
@@ -265,6 +266,7 @@ impl CompiledPair {
                 }
                 break;
             }
+            let mut nodes = NodeBudget::new(rlimit);
             #[cfg(any(test, feature = "test-util"))]
             {
                 self.work.events = self.work.events.saturating_add(1);
@@ -303,7 +305,9 @@ impl CompiledPair {
                 proof! { lemma_fold_frame(before_guard, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_guard.store.graph(), self.store.graph(), residual@, transition); }
                 loop_try!(ensured, failure);
                 proof_decl! { let ghost before_hit = *self; }
-                let hit = self.guard_hit(residual, transition, event, bindings, limits, world);
+                let hit = self.guard_hit(
+                    residual, transition, event, bindings, limits, world, &mut nodes,
+                );
                 proof! { lemma_fold_frame(before_hit, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_hit.store.graph(), self.store.graph(), residual@, transition); }
                 if loop_try!(hit, failure) {
                     #[cfg(any(test, feature = "test-util"))]
@@ -316,7 +320,8 @@ impl CompiledPair {
                 }
             }
             proof_decl! { let ghost before_instantiate = *self; }
-            let successor_result = self.instantiate(transition, event, bindings, limits, world);
+            let successor_result =
+                self.instantiate(transition, event, bindings, limits, world, &mut nodes);
             proof! { lemma_fold_frame(before_instantiate, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_instantiate.store.graph(), self.store.graph(), residual@, transition); }
             let successor = loop_try!(successor_result, failure);
             proof! { lemma_fold_step(*self, bindings@, from, done, residual, transition, *event, successor); }
@@ -614,6 +619,7 @@ impl CompiledPair {
         proof! { assert(classes >= 2) by(bit_vector) requires classes == (1u64 << shift), 1 <= shift <= 8; }
         let mut mask = classes - 1;
         let mut minterm = 0_u64;
+        let mut synthetic_nodes = NodeBudget::new(None);
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), entry == *old(self), pair_frame(entry, *self),
                 self.caches.atoms@ == entry.caches.atoms@, self.caches.guards@ == entry.caches.guards@,
@@ -640,7 +646,13 @@ impl CompiledPair {
                     limits,
                     world,
                 };
-                TransitionId::interpret(transition, &mut kernel, atoms, words.as_slice())
+                TransitionId::interpret(
+                    transition,
+                    &mut kernel,
+                    atoms,
+                    words.as_slice(),
+                    &mut synthetic_nodes,
+                )
             };
             proof! {
                 symbolic::verify::derivative_extends(before.store.graph(), self.store.graph());
@@ -718,6 +730,10 @@ impl CompiledPair {
     )]
     /// `Ok(true)` when the stored guard for `residual` names `transition` and one of its masked
     /// atoms is false on `event`, i.e. the event is a certified self-loop.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The guard shares both host observations and the concrete event budget."
+    )]
     fn guard_hit<L: Limits>(
         &mut self,
         residual: RegexId,
@@ -726,6 +742,7 @@ impl CompiledPair {
         bindings: &Bindings,
         limits: &mut L,
         world: &mut ObservationWorld,
+        nodes: &mut NodeBudget,
     ) -> KernelResult<bool> {
         proof_decl! { let ghost entry = *self; }
         let guard = match self.caches.guards.get(residual.index()?) {
@@ -788,7 +805,7 @@ impl CompiledPair {
                     }
                 };
                 let primitive = loop_try!(primitive, failure);
-                let classified = Self::classify(primitive, event, bindings, limits, world);
+                let classified = Self::classify(primitive, event, bindings, limits, nodes);
                 if !loop_try!(classified, failure) {
                     proof! {
                         let g = self.store.graph();
@@ -837,6 +854,7 @@ impl CompiledPair {
         bindings: &Bindings,
         limits: &mut L,
         world: &mut ObservationWorld,
+        nodes: &mut NodeBudget,
     ) -> KernelResult<RegexId> {
         proof_decl! { let ghost entry = *self; }
         {
@@ -846,6 +864,7 @@ impl CompiledPair {
                 world,
             };
             if let TransitionView::Const(regex) = kernel.transition(transition)? {
+                nodes.spend(1).map_err(HistoryError::from)?;
                 proof! {
                     model::lemma_graph_transition_wf(self.store.graph(), transition@);
                     norm::transition_unfold(self.store.graph(), transition@);
@@ -944,7 +963,7 @@ impl CompiledPair {
                 }
             };
             let primitive = loop_try!(primitive, failure);
-            let classified = Self::classify(primitive, event, bindings, limits, world);
+            let classified = Self::classify(primitive, event, bindings, limits, nodes);
             if loop_try!(classified, failure) {
                 let word_index = loop_try!(
                     index.checked_div(64).ok_or_else(verus_exec_expr! {
@@ -1000,7 +1019,7 @@ impl CompiledPair {
             assert(symbolic::verify::truth_words_realize(self.store.graph(), atoms@, words.view(), bindings@, event@));
         }
         proof_decl! { let ghost words_view = words.view(); let ghost atoms_view = atoms@; }
-        let successor = self.successor(EventClass { transition, words }, limits, world)?;
+        let successor = self.successor(EventClass { transition, words }, limits, world, nodes)?;
         proof! {
             assert(successor_entries((*self).caches.successors).contains_key(ClassKey { transition, words: words_view }));
             symbolic::verify::truth_words_realize_extends(classified.store.graph(), self.store.graph(), atoms_view, words_view);
@@ -1032,6 +1051,7 @@ impl CompiledPair {
         key: EventClass,
         limits: &mut L,
         world: &mut ObservationWorld,
+        nodes: &mut NodeBudget,
     ) -> KernelResult<RegexId> {
         proof_decl! { let ghost entry = *self; }
         let atoms = Self::cached_atoms(self.caches.atoms.as_slice(), key.transition)?;
@@ -1052,7 +1072,7 @@ impl CompiledPair {
                 limits,
                 world,
             };
-            TransitionId::interpret(key.transition, &mut kernel, atoms, &key.words)
+            TransitionId::interpret(key.transition, &mut kernel, atoms, &key.words, nodes)
         };
         proof! {
             symbolic::verify::derivative_extends(entry.store.graph(), self.store.graph());
@@ -1127,6 +1147,7 @@ impl CompiledPair {
         let mut seen = BTreeSet::new();
         let mut states: usize = 0;
         let mut used: u64 = 0;
+        let mut synthetic_nodes = NodeBudget::new(None);
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), pair_frame(entry, *self),
                 entry == *old(self),
@@ -1236,7 +1257,7 @@ impl CompiledPair {
                 }
                 let key = EventClass { transition, words };
                 proof_decl! { let ghost class = class_key(key); }
-                let successor = self.successor(key, limits, world)?;
+                let successor = self.successor(key, limits, world, &mut synthetic_nodes)?;
                 proof! { assert(successor_entries((*self).caches.successors).contains_key(class)); }
                 pending.push(successor);
                 minterm = minterm.saturating_add(1);
@@ -2818,9 +2839,10 @@ mod tests {
     use super::*;
     use alloc::vec;
     use history_store::store::HistoryStore;
+    use history_store::{Metered, StoreLimits};
     use history_syntax::syntax::Component;
     use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
-    use junco_core::limits::{MAX_GRAPH_BYTES, Unmetered};
+    use junco_core::limits::{LimitError, MAX_GRAPH_BYTES, Unmetered};
 
     #[test]
     fn atom_payload_byte_sum_overflow_is_allocation_failure() {
@@ -2865,6 +2887,55 @@ mod tests {
         let alice = store.event(&[alice, action, resource]).unwrap();
         let bob = store.event(&[bob, action, resource]).unwrap();
         (alice, bob)
+    }
+
+    fn fold_with_limit(
+        pair: &mut CompiledPair,
+        word: &[Event],
+        bindings: &Bindings,
+        limit: u64,
+    ) -> KernelResult<RegexId> {
+        let mut limits = Metered::new(StoreLimits {
+            rlimit: Some(limit),
+            ..StoreLimits::default()
+        });
+        pair.fold(
+            pair.root,
+            word,
+            bindings,
+            &mut limits,
+            &mut ObservationWorld,
+        )
+    }
+
+    fn exhausted(limit: u64) -> HistoryError {
+        HistoryError::Limit(LimitError::ResourceLimitExceeded { used: limit, limit })
+    }
+
+    #[test]
+    fn cold_successor_visits_four_nodes_and_warm_successor_only_visits_the_key() {
+        let source = template(vec![FlatRegex::Test(0)]);
+        let mut pair = CompiledPair::compile(
+            &source,
+            MAX_GRAPH_BYTES,
+            &mut Unmetered,
+            &mut ObservationWorld,
+        )
+        .unwrap();
+        pair.work.skip_guards = true;
+        let (alice, _) = events();
+        let bindings = crate::runtime::RuleRuntime::bindings(&source, &alice).unwrap();
+        let fold =
+            |pair: &mut CompiledPair, limit| fold_with_limit(pair, &[alice], &bindings, limit);
+        assert_eq!(fold(&mut pair, 3), Err(exhausted(3)));
+        let cold = fold(&mut pair, 4).unwrap();
+        assert!(
+            pair.answer(cold, &mut Unmetered, &mut ObservationWorld)
+                .unwrap()
+        );
+        assert_eq!(fold(&mut pair, 1), Ok(cold));
+        assert_eq!(pair.work.successor_hits, 1);
+        assert_eq!(fold(&mut pair, 0), Err(exhausted(0)));
     }
 
     fn decide(pair: &mut CompiledPair, word: &[Event], bindings: &Bindings) -> bool {
@@ -2927,6 +2998,24 @@ mod tests {
             assert_eq!(pair.work_events(), 4);
             pair.reset_work_events();
             assert_eq!(pair.work_events(), 0);
+            if !skip_guards {
+                assert_eq!(
+                    fold_with_limit(&mut pair, &[bob, bob], &bindings, 1),
+                    Ok(pair.root)
+                );
+                assert_eq!(pair.work.guard_hits, hits + 2);
+                // Alice's successor is cached, but both the guard and the key are inspected.
+                assert_eq!(
+                    fold_with_limit(&mut pair, &[alice], &bindings, 1),
+                    Err(exhausted(1))
+                );
+                let accepted = fold_with_limit(&mut pair, &[alice], &bindings, 2).unwrap();
+                assert!(
+                    pair.answer(accepted, &mut Unmetered, &mut ObservationWorld)
+                        .unwrap()
+                );
+                assert_eq!(pair.work.successor_hits, 1);
+            }
         }
     }
 

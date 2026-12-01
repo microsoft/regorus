@@ -1,9 +1,9 @@
 //! The monitor's guarantees (Theorem `thm:matcher` at the level of `Validator`).
 //!
 //! A `Validator` is read through `ValidatorView`: the rules passed to `add_rule`, in order, and
-//! the committed history (oldest first). `check_step` is the meaning of one `check` against the
-//! state before it, `check_frame` what it does to the state; `trace_safe` is the invariant they
-//! preserve. All three are stated with the semantics' (`junco_core::spec::semantics`) `policy_permits` and `least_violation` over events.
+//! the retained history (oldest first). `check_step` specifies one decision against that history
+//! before any eviction. `check_frame` specifies the resulting state. Without eviction,
+//! `check` and `rollback` preserve `trace_safe`.
 //! The guarantee is conditional on the hypotheses' (`junco_core::spec::hypotheses`) `event_obligations::<E>()` where the contracts say so:
 //! the compiled rules' hash containers are trusted only for faithful keys.
 
@@ -22,19 +22,22 @@ verus! {
 pub struct ValidatorView<E: Event> {
     pub rules: Seq<RuleView<E::Component>>,
     pub history: Seq<E>,
+    pub evicted: nat,
+    pub mlimit: Option<usize>,
 }
 
-/// Frame of one `check`: rules unchanged; a grant appends exactly the candidate; a denial or an
-/// error leaves the history as it was.
+/// Only a grant can evict a prefix and append. It always retains the candidate.
 pub open spec fn check_frame<E: Event, M>(
     before: ValidatorView<E>, after: ValidatorView<E>, request: Request<E, M>,
     result: Result<Decision<E, M>, HistoryError>,
 ) -> bool {
-    after.rules == before.rules && match result {
+    let k = after.evicted - before.evicted;
+    after.rules == before.rules && after.mlimit == before.mlimit && match result {
         Ok(Decision::Grant(grant)) => grant.event == request.event && grant.metadata == request.metadata
-            && after.history == before.history.push(request.event),
-        Ok(Decision::Denied(denial)) => denial.event == request.event && after.history == before.history,
-        Err(_) => after.history == before.history,
+            && 0 <= k <= before.history.len() && (before.mlimit is None ==> k == 0)
+            && after.history == before.history.skip(k).push(request.event),
+        Ok(Decision::Denied(denial)) => denial.event == request.event && after.history == before.history && k == 0,
+        Err(_) => after.history == before.history && k == 0,
     }
 }
 
@@ -67,7 +70,7 @@ pub open spec fn permits_result<E: Event>(
 pub open spec fn rollback_step<E: Event>(
     before: ValidatorView<E>, after: ValidatorView<E>, result: Result<(), HistoryError>,
 ) -> bool {
-    after.rules == before.rules && match result {
+    after.rules == before.rules && after.evicted == before.evicted && after.mlimit == before.mlimit && match result {
         Ok(()) => after.history.is_prefix_of(before.history),
         Err(_) => after.history == before.history,
     }

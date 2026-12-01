@@ -5,13 +5,12 @@ use crate::rvm::program::Program;
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
 use crate::utils::limits;
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
-use crate::utils::limits::MemoryBudgetConfig;
-#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
 use crate::utils::limits::MemoryBudgetUsage;
 use crate::utils::limits::{
     fallback_execution_timer_config, monotonic_now, ExecutionTimer, ExecutionTimerConfig,
-    LimitError,
 };
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+use crate::utils::limits::{LimitError, MemoryBudgetConfig};
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
 use crate::value::ResumeJsonError;
 use crate::value::Value;
@@ -1024,20 +1023,9 @@ impl RegoVM {
             return Ok(());
         };
 
-        timer.check_now(now).map_err(|err| match err {
-            LimitError::TimeLimitExceeded { elapsed, limit } => {
-                VmError::TimeLimitExceeded { elapsed, limit, pc }
-            }
-            LimitError::MemoryLimitExceeded { usage, limit } => {
-                VmError::MemoryLimitExceeded { usage, limit, pc }
-            }
-            LimitError::RegexSizeLimitExceeded { limit } => {
-                VmError::RegexSizeLimitExceeded { limit, pc }
-            }
-            LimitError::SerializationDepthExceeded { limit } => {
-                VmError::SerializationDepthExceeded { limit, pc }
-            }
-        })
+        timer
+            .check_now(now)
+            .map_err(|err| VmError::from_limit(err, pc))
     }
 
     pub(super) fn snapshot_execution_timer_on_suspend(&mut self) {

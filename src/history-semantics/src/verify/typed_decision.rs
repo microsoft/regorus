@@ -404,6 +404,8 @@ proof fn lemma_granted<E: Event, M>(before: crate::spec::monitor::ValidatorView<
             && denial.mode == before.rules[i].mode;
         assert(false);
     }
+    assert(after.evicted == before.evicted);
+    assert(before.history.skip(0) =~= Seq::<E>::empty());
     assert(after.history =~= seq![request.event]);
 }
 

@@ -1,3 +1,6 @@
+mod common;
+
+use common::Cap;
 use history_syntax::{
     AtomPattern, Comparison, Component, Component3, ComponentPattern, Event, Head, N3, RegexExpr,
     Rule, RuleMode, TestExpr,
@@ -377,6 +380,30 @@ fn deep_borrowed_lowering_keeps_success_and_failure_teardown_iterative() {
     );
     valid.dispose();
     invalid.dispose();
+}
+
+#[test]
+fn lowering_counts_regex_constructors_per_rule_not_tests_or_finish_tasks() {
+    use junco_core::HistoryError;
+    use junco_core::limits::LimitError;
+    use junco_core::observation::ObservationWorld;
+
+    let rule = Rule::new(
+        RuleMode::Require,
+        head(),
+        RegexExpr::concat([action(1), action(2), action(3)]),
+    );
+    let compile = |cap: &mut Cap| junco_core::flatten_rule(&rule, cap, &mut ObservationWorld);
+    let mut four = Cap(4);
+    for _ in 0..2 {
+        assert_eq!(compile(&mut four).unwrap().source.regexes.len(), 4);
+    }
+    assert_eq!(
+        compile(&mut Cap(3)),
+        Err(CompileError::Runtime(HistoryError::Limit(
+            LimitError::ResourceLimitExceeded { used: 3, limit: 3 }
+        )))
+    );
 }
 
 #[test]

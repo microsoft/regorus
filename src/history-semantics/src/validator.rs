@@ -20,7 +20,7 @@ use history_syntax::spec::events::RuleView;
 use history_syntax::syntax::{Rule, RuleMode};
 use junco_core::errors::{CompileError, HistoryError};
 use junco_core::event::{Grant, Request};
-use junco_core::limits::{Limits, Unmetered};
+use junco_core::limits::Limits;
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::hypotheses::event_obligations;
@@ -90,6 +90,8 @@ impl<E: Event> View for Validator<E> {
         ValidatorView {
             rules: sem::rule_views(verify::validator_sources(*self)),
             history: raw::raw_events(self.history),
+            evicted: raw::evicted(self.history),
+            mlimit: raw::store_of(self.history).config().mlimit,
         }
     }
 }
@@ -176,7 +178,8 @@ impl<E: Event> ValidatorBuilder<E> {
     #[verus_spec(result => requires self.wf(),
         ensures event_obligations::<E>() ==> no_invariant_failure(result),
             result matches Ok(validator) ==> validator.wf()
-            && validator@.rules == self.rules() && validator@.history == Seq::<E>::empty())]
+            && validator@.rules == self.rules() && validator@.history == Seq::<E>::empty()
+            && validator@.evicted == 0 && validator@.mlimit == verify::builder_store(self).config().mlimit)]
     pub fn finish(self) -> Result<Validator<E>, HistoryError> {
         let history = History::new(self.store)?;
         proof! { raw::lemma_empty_history(history, self.store); }
@@ -203,8 +206,8 @@ impl<E: Event> Validator<E> {
         ValidatorBuilder::new(store)
     }
 
-    /// Authorizes a request, appending its exact event only after successful evaluation
-    /// (`check_frame`); under the event laws the decision means `check_step`.
+    /// Authorizes against the retained pre-call history. Only a grant can evict old
+    /// evidence and append the request event.
     #[verus_spec(result => requires old(self).wf(),
         ensures final(self).wf(),
             check_frame(old(self)@, final(self)@, request, result),
@@ -213,7 +216,8 @@ impl<E: Event> Validator<E> {
             result matches Ok(Decision::Denied(denial)) ==> verify::denial_message(denial),
             raw::owner_frame(verify::validator_history(*old(self)), verify::validator_history(*final(self))))]
     pub fn check<M>(&mut self, request: Request<E, M>) -> Result<Decision<E, M>, HistoryError> {
-        self.check_with(request, &mut Unmetered, &mut ObservationWorld)
+        let mut limits = self.history.store().limiter();
+        self.check_with(request, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_spec(result => requires old(self).wf(),
@@ -266,6 +270,7 @@ impl<E: Event> Validator<E> {
         proof! {
             raw::lemma_push_result(entry.history, self.history, request.event, appended);
             raw::lemma_history_frame_facts(entry.history, self.history);
+            if appended is Err { raw::lemma_state_frame_facts(entry.history, self.history); }
             assert(verify::validator_wf(*self));
             assert(self@.rules == entry@.rules);
         }
@@ -306,7 +311,8 @@ impl<E: Event> Validator<E> {
             result matches Ok(Some(index)) ==> index < final(self).rules@.len(),
             crate::compiled_rule::verify::ordered_result(verify::validator_sources(*old(self)), old(self).history, *candidate, result))]
     fn first_violation(&mut self, candidate: &E) -> Result<Option<usize>, HistoryError> {
-        self.first_violation_with(candidate, &mut Unmetered, &mut ObservationWorld)
+        let mut limits = self.history.store().limiter();
+        self.first_violation_with(candidate, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_spec(result => requires verify::validator_wf(*old(self)),
@@ -369,7 +375,7 @@ impl<E: Event> Validator<E> {
         Ok(None)
     }
 
-    /// Returns committed grants' events in exact acceptance order.
+    /// Returns retained grants' events in exact acceptance order.
     #[verus_spec(result => ensures result@ == self@.history)]
     pub fn history(&self) -> &[E] {
         self.history.as_slice()
@@ -398,6 +404,7 @@ impl<E: Event> Validator<E> {
             let before = raw::raw_events(entry.history);
             let after = raw::raw_events(self.history);
             if raw::state_frame(entry.history, self.history) {
+                raw::lemma_state_frame_facts(entry.history, self.history);
                 assert(after =~= before.subrange(0, after.len() as int));
             }
         }
@@ -462,15 +469,16 @@ pub mod verify {
         }
     }
 
-    /// A `check` keeps the trace safe: a grant appends an event the policy permitted
-    /// (`check_step`), every other outcome leaves the history as it was (`check_frame`).
+    /// A check without eviction preserves trace safety. An evicted prefix can contain
+    /// evidence needed to authorize the events that remain.
     pub proof fn lemma_check_preserves_trace_safe<E: Event, M>(
         before: ValidatorView<E>, after: ValidatorView<E>, request: Request<E, M>,
         result: Result<Decision<E, M>, HistoryError>)
         requires trace_safe(before), check_frame(before, after, request, result),
-            check_step(before, request, result),
+            check_step(before, request, result), after.evicted == before.evicted,
         ensures trace_safe(after),
     {
+        assert(before.history.skip(0) =~= before.history);
         assert forall|j: int| 0 <= j < after.history.len() implies
             sem::policy_permits(after.rules, #[trigger] after.history[j], after.history.take(j)) by {
             if j < before.history.len() {
@@ -500,6 +508,8 @@ pub mod verify {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PolicyDecision, TracePolicy, TraceRule};
+    use history_store::{StoreLimits, graph::GRAPH_ARENA_BYTES};
     use history_syntax::{
         AtomPattern, Comparison, Component, Component3, ComponentPattern as P, Head, N3,
         RegexExpr as R, TestExpr as T,
@@ -558,33 +568,273 @@ mod tests {
             P::variable("resource"),
         ])
     }
+    fn release_head() -> Head<Document> {
+        Head::new([
+            P::variable("actor"),
+            P::constant(Component3::C1(2)),
+            P::variable("resource"),
+        ])
+    }
+    fn same_document_action(action: u8) -> R<Document> {
+        R::test(T::and([
+            T::atom(
+                Comparison::Eq,
+                AtomPattern::new(Component(0), P::variable("actor")),
+            ),
+            T::atom(
+                Comparison::Eq,
+                AtomPattern::new(Component(1), P::constant(Component3::C1(action))),
+            ),
+            T::atom(
+                Comparison::Eq,
+                AtomPattern::new(Component(2), P::variable("resource")),
+            ),
+        ]))
+    }
     fn prior_edit() -> Rule<Document> {
         Rule::new(
             RuleMode::Require,
-            Head::new([
-                P::variable("actor"),
-                P::constant(Component3::C1(2)),
-                P::variable("resource"),
-            ]),
-            R::concat([
-                R::all(),
-                R::test(T::and([
-                    T::atom(
-                        Comparison::Eq,
-                        AtomPattern::new(Component(0), P::variable("actor")),
-                    ),
-                    T::atom(
-                        Comparison::Eq,
-                        AtomPattern::new(Component(1), P::constant(Component3::C1(1))),
-                    ),
-                    T::atom(
-                        Comparison::Eq,
-                        AtomPattern::new(Component(2), P::variable("resource")),
-                    ),
-                ])),
-                R::all(),
-            ]),
+            release_head(),
+            R::concat([R::all(), same_document_action(1), R::all()]),
         )
+    }
+    fn limited(rlimit: Option<u64>, mlimit: Option<usize>) -> Arc<Store<Document>> {
+        Arc::new(Store::with_limits(StoreLimits { rlimit, mlimit }).unwrap())
+    }
+    fn exhausted(limit: u64) -> HistoryError {
+        LimitError::ResourceLimitExceeded { used: limit, limit }.into()
+    }
+
+    #[test]
+    fn zero_node_budget_does_not_limit_unruled_history_operations() {
+        let store = Arc::new(
+            Store::<(u32, u64)>::with_limits(StoreLimits {
+                rlimit: Some(0),
+                mlimit: None,
+            })
+            .unwrap(),
+        );
+        let mut history = History::from_events(store, [(1, 10), (2, 20)]).unwrap();
+        let marker = history.checkpoint();
+        history.push((3, 30)).unwrap();
+        let mut fork = history.try_clone().unwrap();
+        history.rollback(marker).unwrap();
+        fork.truncate(1).unwrap();
+        assert_eq!(history.as_slice(), &[(1, 10), (2, 20)]);
+        assert_eq!(fork.as_slice(), &[(1, 10)]);
+    }
+
+    #[test]
+    fn regex_admission_is_per_rule_and_failed_registration_is_atomic() {
+        for (limit, nodes) in [(0, 1), (1, 1), (3, 4), (4, 4)] {
+            let mut builder = Validator::builder(limited(Some(limit), None));
+            for _ in 0..2 {
+                let rule = if nodes == 1 {
+                    Rule::new(RuleMode::Forbid, release_head(), R::epsilon())
+                } else {
+                    prior_edit()
+                };
+                let result = builder.add_rule(rule);
+                if limit < nodes {
+                    assert_eq!(result.err(), Some(CompileError::Runtime(exhausted(limit))));
+                } else {
+                    result.unwrap();
+                }
+            }
+            let mut validator = builder.finish().unwrap();
+            let decision = validator.check(Request::new(release(), ())).unwrap();
+            assert_eq!(decision.is_grant(), limit < nodes);
+            if decision.is_grant() {
+                assert_eq!(validator.history(), &[release()]);
+            } else {
+                assert!(validator.history().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn node_budget_resets_at_each_committed_row() {
+        let read = Document {
+            action: 0,
+            ..edit()
+        };
+        let mut builder = Validator::builder(limited(Some(64), None));
+        builder.add_rule(prior_edit()).unwrap();
+        let mut validator = builder.finish().unwrap();
+        for _ in 0..4_097 {
+            assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+        }
+        assert_eq!(validator.permits(&release()), Ok(false));
+        assert!(
+            !validator
+                .check(Request::new(release(), ()))
+                .unwrap()
+                .is_grant()
+        );
+        assert_eq!(validator.history().len(), 4_097);
+        assert!(
+            validator
+                .check(Request::new(edit(), ()))
+                .unwrap()
+                .is_grant()
+        );
+        assert!(
+            validator
+                .check(Request::new(release(), ()))
+                .unwrap()
+                .is_grant()
+        );
+    }
+
+    #[test]
+    fn cache_hits_pay_for_each_predicate_without_committing_on_exhaustion() {
+        let read = Document {
+            action: 0,
+            ..edit()
+        };
+        for cap in [2, 3] {
+            if cap == 3 && !cfg!(feature = "cache") {
+                continue;
+            }
+            let store = limited(Some(cap), None);
+            let rules = || {
+                [RuleMode::Require, RuleMode::Forbid]
+                    .map(|mode| Rule::new(mode, release_head(), same_document_action(0)))
+            };
+            let mut builder = Validator::builder(store.clone());
+            for rule in rules() {
+                builder.add_rule(rule).unwrap();
+            }
+            let mut validator = builder.finish().unwrap();
+            assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+            let marker = validator.checkpoint();
+            let cursors: Vec<_> = validator
+                .rules
+                .iter()
+                .map(CompiledRule::cursor_positions)
+                .collect();
+            let permits = validator.permits(&release());
+            let decision = validator.check(Request::new(release(), ()));
+            if cap == 2 {
+                assert_eq!(permits, Err(exhausted(2)));
+                assert_eq!(decision, Err(exhausted(2)));
+                assert!(
+                    validator
+                        .rules
+                        .iter()
+                        .zip(cursors)
+                        .all(|(rule, before)| rule.cursor_positions() == before)
+                );
+            } else {
+                assert_eq!(permits, Ok(false));
+                assert!(matches!(
+                    decision,
+                    Ok(Decision::Denied(Denial { index: 1, .. }))
+                ));
+            }
+            assert_eq!(validator.checkpoint(), marker);
+            assert_eq!(validator.history(), &[read]);
+            assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+
+            let mut policy = TracePolicy::new(
+                store.clone(),
+                rules().map(|rule| {
+                    let mode = rule.mode;
+                    TraceRule::new(rule, move |_| (alloc::format!("{mode:?}"), Vec::new()))
+                }),
+            )
+            .unwrap();
+            let history = History::from_events(store, [read]).unwrap();
+            let answer = policy.decide(&history, &release());
+            if cap == 2 {
+                assert_eq!(answer, Err(exhausted(2)));
+            } else {
+                assert_eq!(
+                    answer,
+                    Ok(PolicyDecision::Deny {
+                        failed_precondition: "Forbid".into(),
+                        allowed_fixes: Vec::new(),
+                    })
+                );
+            }
+            assert_eq!(policy.decide(&history, &read), Ok(PolicyDecision::Grant));
+        }
+    }
+
+    #[test]
+    fn compiled_generation_and_new_coordinate_keys_share_the_hard_half() {
+        let key = core::mem::size_of::<Component3<u8, u8, u8>>() + 24;
+        let budget = GRAPH_ARENA_BYTES + 3 * key;
+        let store = limited(None, Some(2 * budget));
+        let mut builder = Validator::builder(store.clone());
+        builder
+            .add_rule(Rule::new(RuleMode::Require, any_head(), R::all()))
+            .unwrap();
+        assert_eq!(store.graph_bytes(), GRAPH_ARENA_BYTES);
+        let mut validator = builder.finish().unwrap();
+        assert!(
+            validator
+                .check(Request::new(edit(), ()))
+                .unwrap()
+                .is_grant()
+        );
+        assert_eq!(store.graph_bytes(), budget);
+        assert_eq!(validator.permits(&edit()), Ok(true));
+        assert_eq!(
+            validator.check(Request::new(release(), ())).err(),
+            Some(HistoryError::Limit(LimitError::MemoryLimitExceeded {
+                usage: (budget + key) as u64,
+                limit: budget as u64
+            }))
+        );
+        assert_eq!(validator.history(), &[edit()]);
+        assert_eq!(store.graph_bytes(), budget);
+        drop(validator);
+        assert_eq!(store.graph_bytes(), 3 * key);
+        assert_eq!(store.history_bytes(), 0);
+    }
+
+    #[test]
+    fn grant_uses_pre_eviction_evidence_but_the_next_check_cannot() {
+        let budget = GRAPH_ARENA_BYTES + 1024;
+        let store = limited(None, Some(2 * budget));
+        let mut builder = Validator::builder(store.clone());
+        builder.add_rule(prior_edit()).unwrap();
+        let mut validator = builder.finish().unwrap();
+        assert!(
+            validator
+                .check(Request::new(edit(), ()))
+                .unwrap()
+                .is_grant()
+        );
+        let first = validator.checkpoint();
+        let row = store.history_bytes();
+        let read = Document {
+            action: 0,
+            ..edit()
+        };
+        for _ in 1..budget / row {
+            assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+        }
+        assert_eq!(validator.history().first(), Some(&edit()));
+        assert!(
+            validator
+                .check(Request::new(release(), ()))
+                .unwrap()
+                .is_grant()
+        );
+        assert_eq!(
+            validator.rollback(first),
+            Err(HistoryError::CheckpointEvicted)
+        );
+        assert!(!validator.history().contains(&edit()));
+        assert_eq!(validator.permits(&release()), Ok(false));
+        assert!(
+            !validator
+                .check(Request::new(release(), ()))
+                .unwrap()
+                .is_grant()
+        );
     }
 
     #[test]

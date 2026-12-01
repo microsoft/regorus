@@ -34,6 +34,9 @@ pub enum VmError {
     #[error("Execution exceeded memory limit (usage={usage} bytes, limit={limit} bytes, pc={pc})")]
     MemoryLimitExceeded { usage: u64, limit: u64, pc: usize },
 
+    #[error("History matcher exceeded node limit (used={used}, limit={limit}, pc={pc})")]
+    ResourceLimitExceeded { used: u64, limit: u64, pc: usize },
+
     #[error(
         "Execution exceeded memory budget (usage={usage} bytes, budget={budget} bytes, pc={pc})"
     )]
@@ -383,6 +386,7 @@ impl core::fmt::Debug for VmError {
             Self::InstructionLimitExceeded { .. } => "InstructionLimitExceeded",
             Self::TimeLimitExceeded { .. } => "TimeLimitExceeded",
             Self::MemoryLimitExceeded { .. } => "MemoryLimitExceeded",
+            Self::ResourceLimitExceeded { .. } => "ResourceLimitExceeded",
             Self::MemoryBudgetExceeded { .. } => "MemoryBudgetExceeded",
             Self::MemoryBudgetUnsupportedInSuspendableExecution { .. } => {
                 "MemoryBudgetUnsupportedInSuspendableExecution"
@@ -490,6 +494,29 @@ impl core::fmt::Display for SuspendDiagnostic<'_> {
     }
 }
 
+impl VmError {
+    pub(super) const fn from_limit(error: crate::LimitError, pc: usize) -> Self {
+        use crate::LimitError;
+        match error {
+            LimitError::TimeLimitExceeded { elapsed, limit } => {
+                Self::TimeLimitExceeded { elapsed, limit, pc }
+            }
+            LimitError::MemoryLimitExceeded { usage, limit } => {
+                Self::MemoryLimitExceeded { usage, limit, pc }
+            }
+            LimitError::ResourceLimitExceeded { used, limit } => {
+                Self::ResourceLimitExceeded { used, limit, pc }
+            }
+            LimitError::RegexSizeLimitExceeded { limit } => {
+                Self::RegexSizeLimitExceeded { limit, pc }
+            }
+            LimitError::SerializationDepthExceeded { limit } => {
+                Self::SerializationDepthExceeded { limit, pc }
+            }
+        }
+    }
+}
+
 impl From<anyhow::Error> for VmError {
     fn from(err: anyhow::Error) -> Self {
         // Preserve LimitError identity so that resource-limit violations are
@@ -498,28 +525,7 @@ impl From<anyhow::Error> for VmError {
         // The error message itself (which includes the limit value) provides
         // sufficient diagnostic information for users.
         if let Some(limit_err) = err.downcast_ref::<crate::LimitError>() {
-            return match *limit_err {
-                crate::LimitError::TimeLimitExceeded { elapsed, limit } => {
-                    VmError::TimeLimitExceeded {
-                        elapsed,
-                        limit,
-                        pc: 0,
-                    }
-                }
-                crate::LimitError::MemoryLimitExceeded { usage, limit } => {
-                    VmError::MemoryLimitExceeded {
-                        usage,
-                        limit,
-                        pc: 0,
-                    }
-                }
-                crate::LimitError::RegexSizeLimitExceeded { limit } => {
-                    VmError::RegexSizeLimitExceeded { limit, pc: 0 }
-                }
-                crate::LimitError::SerializationDepthExceeded { limit } => {
-                    VmError::SerializationDepthExceeded { limit, pc: 0 }
-                }
-            };
+            return Self::from_limit(*limit_err, 0);
         }
         if let Some(overflow) = err.downcast_ref::<crate::number::NumericOverflowError>() {
             return VmError::NumericOverflow {
