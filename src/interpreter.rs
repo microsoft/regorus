@@ -3958,6 +3958,16 @@ impl Interpreter {
     }
 
     fn get_rule_module(&self, rule: &Ref<Rule>) -> Result<Ref<Module>> {
+        // Each module is parsed from its own source, so the source identifies the owner.
+        let source = &rule.span().source;
+        if let Some(m) = self
+            .compiled_policy
+            .modules
+            .iter()
+            .find(|m| m.package.span.source == *source)
+        {
+            return Ok(m.clone());
+        }
         for m in self.compiled_policy.modules.iter() {
             if m.policy.iter().any(|r| r == rule) {
                 return Ok(m.clone());
