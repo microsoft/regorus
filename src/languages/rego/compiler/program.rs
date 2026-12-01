@@ -36,14 +36,13 @@ impl<'a> Compiler<'a> {
         self.spans.push(SpanInfo::new(0, 0, 0, 0));
     }
 
-    /// Selects `keys` in turn from the value in `container`, in place, and
-    /// returns `container`.
+    /// Selects `keys` in turn from the value in `container`, in place, and returns `container`.
     pub(super) fn emit_index_literals(
         &mut self,
         container: super::Register,
         keys: &[Value],
         span: Option<&Span>,
-    ) -> Result<super::Register> {
+    ) -> super::Register {
         for key in keys {
             let literal_idx = self.add_literal(key.clone());
             let index = Instruction::IndexLiteral {
@@ -59,7 +58,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        Ok(container)
+        container
     }
 
     pub(super) fn finish(mut self) -> Result<Program> {

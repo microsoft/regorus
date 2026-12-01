@@ -613,7 +613,7 @@ a := p["true"].s
         ],
     },
     Case {
-        name: "number_key_default", v0: false, twin: Some(&[]),
+        name: "number_key_default", v0: false, twin: Some(&["data.probe.p.1.s"]),
         modules: &[r#"package probe
 p[k] := {"s": 9} if some k in input.ks
 default p[1].s := 0
@@ -630,6 +630,11 @@ b := p["1"].s
                 (r#"{"ks":[]}"#, r#"undefined"#),
                 (r#"{"ks":[1]}"#, r#"undefined"#),
                 (r#"{"ks":["1"]}"#, r#"9"#),
+            ]),
+            // The interpreter reads number keys in rule paths as strings.
+            ("data.probe.p.1.s", &[
+                (r#"{"ks":[1]}"#, r#"9; interpreter=undefined; eval_query=error"#),
+                (r#"{"ks":["1"]}"#, r#"undefined; interpreter=9; eval_query=error"#),
             ]),
         ],
     },
@@ -1412,9 +1417,27 @@ unrelated := x if { x := p.r with data.probe.other as 7 }
             ("data.probe.unrelated", &[(r#"{"ks":["r"]}"#, r#"1; rvm=error"#)]),
         ],
     },
-    // `p["true"]` selects a string key, not the boolean of `default p[true].s`.
+    // The entry point reads the producers of `p[1].s`; the RVM cannot compile
+    // `p` itself, whose rules have different kinds.
     Case {
-        name: "bool_and_null_key_default", v0: false, twin: Some(&[]),
+        name: "number_key_entry_point_beside_constant_rule", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": 9} if some k in input.ks
+p.x := {"s": 5}
+default p[1].s := 0
+"#],
+        queries: &[
+            ("data.probe.p.1.s", &[
+                (r#"{"ks":[1]}"#, r#"9; interpreter=undefined; eval_query=error"#),
+                (r#"{"ks":["1"]}"#, r#"undefined; interpreter=9; eval_query=error"#),
+            ]),
+        ],
+    },
+    // `p["true"]` selects a string key, not the boolean of `default p[true].s`;
+    // so does the entry point `data.probe.p.true.s` (in OPA, `p["true"].s`).
+    Case {
+        name: "bool_and_null_key_default", v0: false,
+        twin: Some(&["data.probe.p.true.s", "data.probe.p.null.s"]),
         modules: &[r#"package probe
 p[k] := {"s": 9} if { some k in input.ks }
 default p[true].s := 0
@@ -1440,6 +1463,63 @@ d := p[null].s
             ("data.probe.d", &[
                 (r#"{"ks":[null]}"#, r#"9"#),
                 (r#"{"ks":["null"]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.true.s", &[
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":["true"]}"#, r#"9"#),
+            ]),
+            ("data.probe.p.null.s", &[
+                (r#"{"ks":[null]}"#, r#"undefined"#),
+                (r#"{"ks":["null"]}"#, r#"9"#),
+            ]),
+        ],
+    },
+    // Defaults at both `p["true"].s` and `p[true].s`, in either order.
+    Case {
+        name: "string_and_bool_key_defaults", v0: false, twin: Some(&["data.probe.p.true.s"]),
+        modules: &[r#"package probe
+p[k] := {"s": 9} if { some k in input.ks }
+default p["true"].s := 0
+default p[true].s := 0
+a := p["true"].s
+b := p[true].s
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":["true"]}"#, r#"9"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":[true]}"#, r#"9"#),
+                (r#"{"ks":["true"]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.true.s", &[
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":["true"]}"#, r#"9"#),
+            ]),
+        ],
+    },
+    Case {
+        name: "bool_and_string_key_defaults", v0: false, twin: Some(&["data.probe.p.true.s"]),
+        modules: &[r#"package probe
+p[k] := {"s": 9} if { some k in input.ks }
+default p[true].s := 0
+default p["true"].s := 0
+a := p["true"].s
+b := p[true].s
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":["true"]}"#, r#"9"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":[true]}"#, r#"9"#),
+                (r#"{"ks":["true"]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.true.s", &[
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":["true"]}"#, r#"9"#),
             ]),
         ],
     },
@@ -1642,9 +1722,10 @@ fn shadowed_default_entry_points_fit_the_register_window() -> Result<()> {
 }
 
 /// Each shadowed default is matched only against the rules whose head can
-/// produce it, not against every rule of its base, so many constant-keyed
-/// rules beside many shadowed defaults, also one key further down, take
-/// linear, not quadratic, time.
+/// produce it, not against every rule of its base, and a path shared by many
+/// defaults (`q.r`, beside many dynamically keyed rules) is resolved once, so
+/// many constant-keyed rules beside many shadowed defaults, also one key
+/// further down, take linear, not quadratic, time.
 #[test]
 #[cfg_attr(miri, ignore = "large fixture with a wall-clock bound")]
 fn shadowed_defaults_scale_with_many_sibling_rules() -> Result<()> {
@@ -1659,6 +1740,8 @@ fn shadowed_defaults_scale_with_many_sibling_rules() -> Result<()> {
         for i in m * 2_500..(m + 1) * 2_500 {
             module.push_str(&format!("p.s{i} := 1\ndefault p.r{i} := 0\n"));
             module.push_str(&format!("p.t.s{i} := 1\ndefault p.t.r{i} := 0\n"));
+            module.push_str(&format!("q[k].s{i} := 1 if {{ some k in input.ks }}\n"));
+            module.push_str(&format!("default q.r.t{i} := 0\n"));
         }
         engine.add_policy(format!("m{m}.rego"), module)?;
     }
@@ -1667,5 +1750,30 @@ fn shadowed_defaults_scale_with_many_sibling_rules() -> Result<()> {
     let elapsed = start.elapsed();
     // Quadratic matching takes minutes here; linear takes seconds.
     assert!(elapsed.as_secs() < 30, "took {elapsed:?}");
+    Ok(())
+}
+
+/// Partial evaluation classifies an entry point at a shadowed default, which
+/// selects the path in its producing rule's value, as a complete rule.
+#[cfg(feature = "explanations")]
+#[test]
+fn shadowed_default_entry_points_support_partial_eval() -> Result<()> {
+    let mut engine = Engine::new();
+    let module = "package probe\np[k] := 1 if { some k in input.ks }\ndefault p.r := 0\n";
+    engine.add_policy("m0.rego".into(), module.into())?;
+    let entry_point = "data.probe.p.r";
+    let compiled = engine.compile_with_entrypoint(&entry_point.into())?;
+    let program = Compiler::compile_from_policy(&compiled, &[entry_point])?;
+    for (input, want) in [
+        (r#"{"ks":["r"]}"#, Value::from(1)),
+        (r#"{"ks":[]}"#, Value::Undefined),
+    ] {
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_input(Value::from_json_str(input)?);
+        let result = vm.partial_eval(entry_point)?;
+        assert_eq!(result.kind, regorus::explain::RuleKind::Complete);
+        assert_eq!(result.result, want);
+    }
     Ok(())
 }

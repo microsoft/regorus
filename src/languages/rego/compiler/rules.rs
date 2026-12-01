@@ -307,19 +307,28 @@ impl<'a> Compiler<'a> {
                     entry_point_name.to_string()
                 }
             };
-            // A shadowed default is read from its base's rules that can produce
-            // it or, if they cannot be compiled as one rule, from the whole base.
+            // `p.true.s` names the string key; a number key keeps its own path (`p.1.s`).
             let shadowed = policy.inner.shadowed_defaults.get(&rule_path);
+            let keys: Vec<Value> = shadowed.map_or_else(Vec::new, |shadowed| {
+                let key = |key: &Value| match *key {
+                    Value::Bool(_) | Value::Null => Value::from(key.to_string()),
+                    _ => key.clone(),
+                };
+                shadowed.keys.iter().map(key).collect()
+            });
+            // A shadowed default is read from its base's rules that can produce it or, if they
+            // cannot be compiled as one rule or a key is read as a string, from the base.
+            let converted = shadowed.is_some_and(|shadowed| shadowed.keys != keys);
             let rule_idx = match (compiler.get_or_assign_rule_index(&rule_path), shadowed) {
-                (Err(_), Some(shadowed)) => compiler.get_or_assign_rule_index(&shadowed.base)?,
-                (rule_idx, _) => rule_idx?,
+                (Ok(rule_idx), _) if !converted => rule_idx,
+                (_, Some(shadowed)) => compiler.get_or_assign_rule_index(&shadowed.base)?,
+                (rule_idx, None) => rule_idx?,
             };
-            let keys = shadowed.map_or(&[][..], |shadowed| shadowed.keys.as_slice());
             compiler
                 .entry_points
                 .insert(entry_point_name.to_string(), instruction_index);
             compiler.emit_call_rule(result_reg, rule_idx);
-            let value_reg = compiler.emit_index_literals(result_reg, keys, None)?;
+            let value_reg = compiler.emit_index_literals(result_reg, &keys, None);
             compiler.emit_return(value_reg);
         }
 

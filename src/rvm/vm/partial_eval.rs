@@ -127,6 +127,10 @@ fn entry_rule_kind(program: &Program, pc: usize) -> Option<RuleKind> {
                 .get(usize::from(rule_index))
                 .map_or(RuleKind::Complete, kind),
         ),
+        // A shadowed default's entry point selects its path in the rule's value.
+        (Some(&Instruction::CallRule { .. }), Some(&Instruction::IndexLiteral { .. })) => {
+            Some(RuleKind::Complete)
+        }
         _ => program
             .rule_infos
             .iter()

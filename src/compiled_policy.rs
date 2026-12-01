@@ -250,11 +250,10 @@ pub(crate) struct CompiledPolicyData {
     pub(crate) loop_hoisting_table: HoistedLoopsLookup,
 }
 
-/// A path such as `data.pkg.p.r` registered only by defaults (`default p.r :=
-/// 0`) that a dynamically keyed rule (`p[k] := 1`) shadows. Like OPA, it is
-/// read as if those defaults did not exist: from its base, the deepest rule
-/// path above it with rules that can produce it, i.e. the owner (`data.pkg.p`)
-/// or one beneath it.
+/// A path such as `data.pkg.p.r` registered only by defaults (`default p.r := 0`) that a
+/// dynamically keyed rule (`p[k] := 1`) shadows. Like OPA, it is read as if those defaults did not
+/// exist: from its base, the deepest rule path above it with rules that can produce it, i.e. the
+/// owner (`data.pkg.p`) or one beneath it.
 #[derive(Debug, Clone)]
 pub(crate) struct ShadowedDefault {
     /// The base's path.
@@ -263,14 +262,12 @@ pub(crate) struct ShadowedDefault {
     /// Keys that select the path within the base's value.
     #[cfg_attr(not(feature = "rvm"), allow(dead_code))]
     pub(crate) keys: Vec<Value>,
-    /// The base's rules whose heads can produce the path. It may be empty, in
-    /// which case the base is the owner.
+    /// The base's rules whose heads can produce the path; if empty, the base is the owner.
     pub(crate) rules: Vec<Ref<Rule>>,
 }
 
 impl CompiledPolicyData {
-    /// Returns how many leading `components` form the ground prefix of a rule
-    /// whose head has a dynamic key, if any does.
+    /// Returns the length of the ground prefix of a dynamically keyed rule in `components`, if any.
     pub(crate) fn dynamic_rule_owner_len(&self, components: &[PathComponent]) -> Option<usize> {
         let mut prefix = vec![];
         for component in components {
@@ -282,8 +279,7 @@ impl CompiledPolicyData {
         None
     }
 
-    /// Returns the rules that define `path` or, if it is a shadowed default,
-    /// those that can produce it.
+    /// Returns the rules defining `path` or, for a shadowed default, those that can produce it.
     pub(crate) fn rules_for(&self, path: &str) -> Option<&Vec<Ref<Rule>>> {
         let shadowed = || self.shadowed_defaults.get(path).map(|s| &s.rules);
         self.rules.get(path).or_else(shadowed)

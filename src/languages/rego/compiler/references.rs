@@ -407,10 +407,9 @@ impl<'a> Compiler<'a> {
         shadowed.is_some_and(|s| s.keys.iter().any(|key| !matches!(key, Value::String(_))))
     }
 
-    /// Calls a shadowed default `path` (see `ShadowedDefault`), i.e. the rules
-    /// that can produce it, and selects the path in their value. Returns `None`
-    /// if those rules cannot be compiled as one rule, so that the path is
-    /// compiled as if it had no default.
+    /// Calls a shadowed default `path` (see `ShadowedDefault`), i.e. the rules that can produce
+    /// it, and selects the path in their value. Returns `None` if those rules cannot be compiled
+    /// as one rule, so that the path is compiled as if it had no default.
     fn compile_shadowed_default_call(
         &mut self,
         path: &str,
@@ -430,11 +429,8 @@ impl<'a> Compiler<'a> {
         };
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::CallRule { dest, rule_index }, span);
-        Ok(Some(self.emit_index_literals(
-            dest,
-            &shadowed.keys,
-            Some(span),
-        )?))
+        let value = self.emit_index_literals(dest, &shadowed.keys, Some(span));
+        Ok(Some(value))
     }
 
     /// Compile chain access using appropriate instructions based on chain length and complexity

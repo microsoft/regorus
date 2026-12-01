@@ -190,8 +190,7 @@ fn merge_statement_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<
     }
 }
 
-/// The rules beneath a base path by the keys in their heads below it, with
-/// `None` for a dynamic key.
+/// The rules beneath a base path by their head keys below it, with `None` for a dynamic key.
 #[derive(Default)]
 struct HeadTrie {
     /// Positions of the rules whose heads end here.
@@ -3670,8 +3669,7 @@ impl Interpreter {
             let rule_path = format_string_path(&rule_path_components)?;
 
             // A name registered only by shadowed defaults is read like
-            // `data.<package>.<name>.<fields>`: evaluate only what can produce
-            // that path.
+            // `data.<package>.<name>.<fields>`: evaluate only what can produce that path.
             let prefixes = &self.compiled_policy.shadowed_default_prefixes;
             let shadowed_prefix = prefixes.contains(&rule_path);
             if shadowed_prefix {
@@ -4814,9 +4812,8 @@ impl Interpreter {
         Ok(self.compiled_policy.dynamic_rule_owner_len(&path).is_some())
     }
 
-    /// Records the ground prefix of a rule whose head has a dynamic key, i.e.
-    /// its path up to the first dynamic key, e.g. `data.pkg.p` for `p[k] := 1`
-    /// or `p[k].s := 1`.
+    /// Records the ground prefix of a rule whose head has a dynamic key, i.e. its path up to
+    /// the first dynamic key, e.g. `data.pkg.p` for `p[k] := 1` or `p[k].s := 1`.
     fn record_dynamic_rule_owner(&mut self, rule: &Ref<Rule>) -> Result<()> {
         let Rule::Spec {
             head: RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. },
@@ -4834,11 +4831,10 @@ impl Interpreter {
         Ok(())
     }
 
-    /// For each `default` rule (with its path components) beneath a dynamically
-    /// keyed rule (its owner), records in `shadowed_defaults` each of its paths
-    /// beneath the owner that no rule defines. It also unregisters the default
-    /// at and above the owner; a path left with neither a default nor a rule is
-    /// recorded in `shadowed_default_prefixes`.
+    /// For each `default` rule (with its path components) beneath a dynamically keyed rule (its
+    /// owner), records in `shadowed_defaults` each of its paths beneath the owner that no rule
+    /// defines. It also unregisters the default at and above the owner; a path left with neither
+    /// a default nor a rule is recorded in `shadowed_default_prefixes`.
     fn record_shadowed_defaults(
         &mut self,
         defaults: Vec<(Vec<PathComponent>, Ref<Rule>)>,
@@ -4846,7 +4842,7 @@ impl Interpreter {
         if defaults.is_empty() || self.compiled_policy.dynamic_rule_owners.is_empty() {
             return Ok(());
         }
-        let heads = self.rule_heads()?;
+        let mut heads = BTreeMap::new();
         let mut producers: BTreeMap<String, HeadTrie> = BTreeMap::new();
         let mut unregistered: BTreeMap<String, BTreeSet<Ref<Rule>>> = BTreeMap::new();
         for (components, default_rule) in defaults {
@@ -4855,12 +4851,11 @@ impl Interpreter {
             };
             for len in owner_len.saturating_add(1)..=components.len() {
                 let path = format_path_components(components.get(..len).unwrap_or_default())?;
-                if self.compiled_policy.rules.contains_key(&path) {
+                if self.compiled_policy.rules_for(&path).is_some() {
                     continue;
                 }
-                // Like without the default, the path is produced by the deepest
-                // rule path above it (the owner or one beneath it) that has
-                // rules whose head can produce it.
+                // Like without the default, the path is produced by the deepest rule path
+                // above it (the owner or one beneath it) with rules whose head can produce it.
                 let mut shadowed = None;
                 for base_len in owner_len..len {
                     let base =
@@ -4870,6 +4865,9 @@ impl Interpreter {
                         continue;
                     };
                     if !producers.contains_key(&base) {
+                        if heads.is_empty() {
+                            heads = self.rule_heads()?;
+                        }
                         let mut trie = HeadTrie::default();
                         for (position, rule) in base_rules.iter().enumerate() {
                             let head = heads.get(rule).and_then(|head| head.get(base_len..));
@@ -4940,8 +4938,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Returns the full path keys (`data`, package, head) of every rule, with
-    /// `None` for a dynamic key.
+    /// Returns the full path keys (`data`, package, head) of every rule, `None` for a dynamic key.
     fn rule_heads(&mut self) -> Result<BTreeMap<Ref<Rule>, Vec<Option<Value>>>> {
         let mut heads = BTreeMap::new();
         for module in self.compiled_policy.modules.clone().iter() {
