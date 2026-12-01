@@ -292,6 +292,83 @@ fn typed_scalar_ref_head_entrypoints_and_overrides_preserve_distinct_types() -> 
 }
 
 #[test]
+fn typed_ref_head_sibling_terminal_array_with_and_unrelated_prefix_conflict() -> Result<()> {
+    // Sibling typed ref-head lookup + terminal scalar entrypoints.
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "edge.rego".to_string(),
+        r#"
+        package p
+
+        items[1].v := true
+        items[2].v := data.p.items[1].v
+
+        leaf[1] := false
+        leaf[true] := "yes"
+        leaf[null] := "nil"
+
+        arr_override := x if {
+            x := input.items with input.items[0] as 99
+        }
+        arr_oob := x if {
+            x := input.items with input.items[5] as 99
+        }
+        "#
+        .to_string(),
+    )?;
+
+    assert_eq!(
+        engine.eval_rule("data.p.items[2].v".to_string())?,
+        Value::Bool(true)
+    );
+    assert_eq!(
+        engine.eval_rule("data.p.leaf[1]".to_string())?,
+        Value::Bool(false)
+    );
+    assert_eq!(
+        engine.eval_rule("data.p.leaf[true]".to_string())?,
+        Value::from("yes")
+    );
+    assert_eq!(
+        engine.eval_rule("data.p.leaf[null]".to_string())?,
+        Value::from("nil")
+    );
+
+    let compiled_leaf = engine.compile_with_entrypoint(&"data.p.leaf[1]".into())?;
+    assert_eq!(
+        compiled_leaf.eval_with_input(Value::new_object())?,
+        Value::Bool(false)
+    );
+
+    engine.set_input(Value::from_json_str(r#"{"items": [10, 20]}"#)?);
+    assert_eq!(
+        engine.eval_rule("data.p.arr_override".to_string())?,
+        Value::from_json_str("[99, 20]")?
+    );
+    assert!(engine.eval_rule("data.p.arr_oob".to_string()).is_err());
+
+    // eval_rule succeeds when an unrelated rule's prefix conflicts with non-object base data.
+    let mut conflict_engine = Engine::new();
+    conflict_engine.add_data(Value::from_json_str(r#"{"p": {"other": 0}}"#)?)?;
+    conflict_engine.add_policy(
+        "conflict.rego".to_string(),
+        r#"
+        package p
+
+        ok := true
+        other.child.value := 1
+        "#
+        .to_string(),
+    )?;
+    assert_eq!(
+        conflict_engine.eval_rule("data.p.ok".to_string())?,
+        Value::Bool(true)
+    );
+
+    Ok(())
+}
+
+#[test]
 fn namespace_literal_dot_rule_path_uses_bracketed_component() -> Result<()> {
     let mut engine = Engine::new();
     engine.add_policy(

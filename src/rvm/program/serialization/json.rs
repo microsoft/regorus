@@ -13,6 +13,97 @@ use crate::rvm::Instruction;
 use crate::value::Value;
 use indexmap::IndexMap;
 
+const MAX_RULE_TREE_JSON_DEPTH: usize = crate::utils::depth::MAX_DEPTH + 4;
+
+fn serialize_rule_tree_value(value: &Value, depth: usize) -> Result<serde_json::Value, String> {
+    if depth > MAX_RULE_TREE_JSON_DEPTH {
+        return Err(format!(
+            "JSON serialization failed: rule_tree exceeds maximum nesting depth {MAX_RULE_TREE_JSON_DEPTH}"
+        ));
+    }
+
+    match *value {
+        Value::Object(ref map) => {
+            let all_string_keys = map.keys().all(|k| matches!(*k, Value::String(_)));
+            if all_string_keys {
+                let mut obj = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map.iter() {
+                    let key = k
+                        .as_string()
+                        .map_err(|e| format!("JSON serialization failed: {e}"))?;
+                    obj.insert(
+                        key.as_ref().to_string(),
+                        serialize_rule_tree_value(v, depth.saturating_add(1))?,
+                    );
+                }
+                Ok(serde_json::Value::Object(obj))
+            } else {
+                let mut entries = Vec::with_capacity(map.len());
+                for (k, v) in map.iter() {
+                    let key_json = serde_json::to_value(k)
+                        .map_err(|e| format!("JSON serialization failed: {e}"))?;
+                    let val_json = serialize_rule_tree_value(v, depth.saturating_add(1))?;
+                    entries.push(serde_json::Value::Array(alloc::vec![key_json, val_json]));
+                }
+                Ok(serde_json::Value::Array(entries))
+            }
+        }
+        ref other => {
+            serde_json::to_value(other).map_err(|e| format!("JSON serialization failed: {e}"))
+        }
+    }
+}
+
+fn deserialize_rule_tree_value(json: &serde_json::Value, depth: usize) -> Result<Value, String> {
+    if depth > MAX_RULE_TREE_JSON_DEPTH {
+        return Err(format!(
+            "Rule tree deserialization failed: exceeds maximum nesting depth {MAX_RULE_TREE_JSON_DEPTH}"
+        ));
+    }
+
+    match *json {
+        serde_json::Value::Object(ref map) => {
+            let mut obj = alloc::collections::BTreeMap::new();
+            for (k, v) in map {
+                obj.insert(
+                    Value::from(k.as_str()),
+                    deserialize_rule_tree_value(v, depth.saturating_add(1))?,
+                );
+            }
+            Ok(Value::from(obj))
+        }
+        serde_json::Value::Array(ref entries) => {
+            let mut obj = alloc::collections::BTreeMap::new();
+            for entry in entries {
+                let Some(pair) = entry.as_array() else {
+                    return Err(
+                        "Rule tree deserialization failed: expected [key, value] entry".to_string(),
+                    );
+                };
+                if pair.len() != 2 {
+                    return Err(
+                        "Rule tree deserialization failed: expected 2-element [key, value] entry"
+                            .to_string(),
+                    );
+                }
+                let Some(key_json) = pair.first() else {
+                    return Err("Rule tree deserialization failed: missing entry key".to_string());
+                };
+                let Some(val_json) = pair.get(1) else {
+                    return Err("Rule tree deserialization failed: missing entry value".to_string());
+                };
+                let key = serde_json::from_value::<Value>(key_json.clone())
+                    .map_err(|e| format!("Rule tree deserialization failed: {e}"))?;
+                let val = deserialize_rule_tree_value(val_json, depth.saturating_add(1))?;
+                obj.insert(key, val);
+            }
+            Ok(Value::from(obj))
+        }
+        ref other => serde_json::from_value::<Value>(other.clone())
+            .map_err(|e| format!("Rule tree deserialization failed: {e}")),
+    }
+}
+
 impl Program {
     /// Serialize to JSON format with complete program information and proper field names
     pub fn serialize_json(&self) -> Result<String, String> {
@@ -23,8 +114,7 @@ impl Program {
             .map_err(|e| format!("JSON serialization failed: {e}"))?;
         let literals = serde_json::to_value(&self.literals)
             .map_err(|e| format!("JSON serialization failed: {e}"))?;
-        let rule_tree = serde_json::to_value(&self.rule_tree)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let rule_tree = serialize_rule_tree_value(&self.rule_tree, 0)?;
         let json_data = serde_json::json!({
             "metadata": {
                 "compiler_version": self.metadata.compiler_version,
@@ -203,9 +293,8 @@ impl Program {
 
         let rule_tree: Value = json_data
             .get("rule_tree")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|e| format!("Rule tree deserialization failed: {e}"))?
+            .map(|v| deserialize_rule_tree_value(v, 0))
+            .transpose()?
             .unwrap_or_else(Value::new_object);
 
         let mut program = Program {

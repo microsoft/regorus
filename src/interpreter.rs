@@ -755,12 +755,49 @@ impl Interpreter {
                                         .any(|c| matches!(c, PathComponent::Raw(_)))
                                 {
                                     if let Ok(ref_path) = format_path_components(&ref_components) {
+                                        let mut candidates =
+                                            Vec::with_capacity(path.len().saturating_add(1));
                                         let mut rule_path =
                                             append_path_value_component(&ref_path, &index)?;
+                                        candidates.push(rule_path.clone());
                                         for component in &path {
                                             rule_path =
                                                 append_path_component(&rule_path, component)?;
+                                            candidates.push(rule_path.clone());
                                         }
+
+                                        let matched_rule = candidates
+                                            .iter()
+                                            .rev()
+                                            .find(|candidate| {
+                                                self.compiled_policy
+                                                    .rules
+                                                    .contains_key(candidate.as_str())
+                                                    || self
+                                                        .compiled_policy
+                                                        .default_rules
+                                                        .contains_key(candidate.as_str())
+                                            })
+                                            .cloned();
+
+                                        if let Some(matched_path) = matched_rule {
+                                            self.ensure_rule_evaluated(matched_path)?;
+                                            let mut full_value_path: Vec<Value> = ref_components
+                                                .iter()
+                                                .skip(1)
+                                                .map(PathComponent::to_value)
+                                                .collect();
+                                            full_value_path.push(index);
+                                            full_value_path.extend(
+                                                path.iter()
+                                                    .map(|component| Value::from(*component)),
+                                            );
+                                            return Ok(Self::get_value_chained_values(
+                                                self.data.clone(),
+                                                &full_value_path,
+                                            ));
+                                        }
+
                                         self.ensure_rule_evaluated(rule_path)?;
 
                                         if let Value::String(value) = &index {
@@ -1462,9 +1499,28 @@ impl Interpreter {
                             bail!(wm.refr.span().error("empty path in with modifier"));
                         };
                         if matches!(first.as_str(), Some("input") | Some("data")) {
-                            // Override existing values in case of conflict.
+                            // Override existing values in case of conflict, preserving arrays
+                            // when traversing a validated numeric index.
                             let mut obj = &mut with_document;
                             for component in &path {
+                                if let (Value::Array(arr), PathComponent::Number(n)) =
+                                    (&*obj, component)
+                                {
+                                    let idx = n
+                                        .as_u64()
+                                        .and_then(|v| usize::try_from(v).ok())
+                                        .filter(|&i| i < arr.len())
+                                        .ok_or_else(|| {
+                                            wm.refr
+                                                .span()
+                                                .error("invalid array index in with modifier")
+                                        })?;
+                                    obj = obj.as_array_mut()?.get_mut(idx).ok_or_else(|| {
+                                        wm.refr.span().error("invalid array index in with modifier")
+                                    })?;
+                                    continue;
+                                }
+
                                 if !matches!(obj, Value::Object(_)) {
                                     *obj = Value::new_object();
                                 }
@@ -4644,6 +4700,9 @@ impl Interpreter {
                 components.pop();
 
                 prefix_path.append(&mut components);
+                if Self::has_non_object_ancestor(&self.data, &prefix_path) {
+                    continue;
+                }
                 if Self::get_value_chained_values(self.data.clone(), &prefix_path)
                     == Value::Undefined
                 {
@@ -4658,6 +4717,20 @@ impl Interpreter {
         }
 
         Ok(())
+    }
+
+    fn has_non_object_ancestor(mut current: &Value, path: &[Value]) -> bool {
+        for component in path {
+            match current {
+                Value::Object(map) => match map.get(component) {
+                    Some(next) => current = next,
+                    None => return false,
+                },
+                Value::Undefined => return false,
+                _ => return true,
+            }
+        }
+        false
     }
 
     fn current_module_data_path_components(&self) -> Result<Vec<PathComponent>> {
@@ -4796,12 +4869,20 @@ impl Interpreter {
                     for rule in &module.policy {
                         let refr = Self::get_rule_refr(rule);
 
-                        if let Rule::Spec { .. } = rule.as_ref() {
+                        if let Rule::Spec { head, .. } = rule.as_ref() {
+                            let is_old_set = matches!(head, RuleHead::Set { key: None, .. });
                             // Adjust refr to ensure simple ref.
                             // TODO: refactor.
                             let refr = match refr.as_ref() {
                                 Expr::RefBrack { index, .. }
-                                    if matches!(index.as_ref(), Expr::String { .. }) =>
+                                    if matches!(index.as_ref(), Expr::String { .. })
+                                        || (!is_old_set
+                                            && matches!(
+                                                index.as_ref(),
+                                                Expr::Number { .. }
+                                                    | Expr::Bool { .. }
+                                                    | Expr::Null { .. }
+                                            )) =>
                                 {
                                     refr
                                 }

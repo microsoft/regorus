@@ -191,13 +191,7 @@ impl<'a> Compiler<'a> {
             let rule_candidate =
                 format_path_components(&static_prefix[0..=i]).map_err(CompilerError::from)?;
 
-            if self.policy.inner.rule_paths.contains(&rule_candidate)
-                || self
-                    .policy
-                    .inner
-                    .default_rules
-                    .contains_key(&rule_candidate)
-            {
+            if self.policy.inner.rule_paths.contains(&rule_candidate) {
                 if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
                     // Found a rule match! Call the rule
                     let rule_result_reg = self.alloc_register()?;
@@ -233,7 +227,6 @@ impl<'a> Compiler<'a> {
             .inner
             .rule_paths
             .iter()
-            .chain(self.policy.inner.default_rules.keys())
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
             .collect();
@@ -362,13 +355,7 @@ impl<'a> Compiler<'a> {
                         .map_err(CompilerError::from)?;
             }
 
-            if self.policy.inner.rule_paths.contains(&rule_candidate)
-                || self
-                    .policy
-                    .inner
-                    .default_rules
-                    .contains_key(&rule_candidate)
-            {
+            if self.policy.inner.rule_paths.contains(&rule_candidate) {
                 if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
                     let rule_result_reg = self.alloc_register()?;
                     self.emit_instruction(
@@ -424,7 +411,6 @@ impl<'a> Compiler<'a> {
                     .inner
                     .rule_paths
                     .iter()
-                    .chain(self.policy.inner.default_rules.keys())
                     .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
                     .cloned()
                     .collect();

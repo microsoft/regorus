@@ -916,6 +916,79 @@ fn namespace_entrypoint_roundtrips_and_reuses_vm_state() -> Result<()> {
 }
 
 #[test]
+fn typed_rule_tree_json_roundtrip_and_direct_entrypoints() -> Result<()> {
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "typed_json.rego".to_string(),
+        r#"
+        package policy
+
+        items[1].v := "num_one"
+        items["1"].v := "str_one"
+        items[true].v := "bool_true"
+        items["true"].v := "str_true"
+        items[null].v := "null_val"
+        items["null"].v := "str_null"
+
+        selected := data.policy.items[input.key].v
+        "#
+        .to_string(),
+    )?;
+
+    let entrypoints = [
+        "data.policy.selected",
+        "data.policy.items[1.0].v",
+        "data.policy.items[true].v",
+        "data.policy.items[null].v",
+    ];
+    let compiled = engine.compile_with_entrypoint(&"data.policy.selected".into())?;
+    let program = Compiler::compile_from_policy(&compiled, &entrypoints)?;
+
+    let json = program.serialize_json().map_err(anyhow::Error::msg)?;
+    let roundtripped = Program::deserialize_json(&json).map_err(anyhow::Error::msg)?;
+    let roundtripped = Arc::new(roundtripped);
+
+    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+        let mut vm = RegoVM::new();
+        vm.load_program(roundtripped.clone());
+        vm.set_data(Value::new_object())?;
+        vm.set_execution_mode(mode);
+
+        for (key_json, expected) in [
+            (r#"{"key": 1}"#, Value::from("num_one")),
+            (r#"{"key": "1"}"#, Value::from("str_one")),
+            (r#"{"key": true}"#, Value::from("bool_true")),
+            (r#"{"key": "true"}"#, Value::from("str_true")),
+            (r#"{"key": null}"#, Value::from("null_val")),
+            (r#"{"key": "null"}"#, Value::from("str_null")),
+        ] {
+            vm.set_input(Value::from_json_str(key_json)?);
+            assert_eq!(
+                vm.execute_entry_point_by_name("data.policy.selected")?,
+                expected,
+                "dynamic lookup after JSON round-trip for {key_json}"
+            );
+        }
+
+        vm.set_input(Value::new_object());
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[1.0].v")?,
+            Value::from("num_one")
+        );
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[true].v")?,
+            Value::from("bool_true")
+        );
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[null].v")?,
+            Value::from("null_val")
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn numeric_namespace_selectors_do_not_alias_string_packages_on_reused_vm() -> Result<()> {
     let entrypoint = "data.consumer.result";
     let mut engine = Engine::new();

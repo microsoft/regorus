@@ -516,13 +516,32 @@ fn run_opa_tests(opa_tests_dir: String, folders: &[String]) -> Result<()> {
                 }
                 continue;
             }
-            if STRICT_TYPED_DATA_DEREF_NOTES.contains(&case.note.as_str()) {
+            if folder_name.as_deref() == Some("dataderef")
+                && STRICT_TYPED_DATA_DEREF_NOTES.contains(&case.note.as_str())
+            {
                 match eval_test_case(&case, is_rego_v0_test) {
                     Ok(actual) if actual == Value::new_array() => {
-                        entry.3 += 1;
-                        println!(
-                            "  EXPECTED DIVERGENCE (Regorus preserves strict typed data keys)"
-                        );
+                        if skip_rvm_validation {
+                            log_rvm_skip(&case.note, folder_name.as_deref());
+                            entry.3 += 1;
+                            println!(
+                                "  EXPECTED DIVERGENCE (Regorus preserves strict typed data keys)"
+                            );
+                        } else if let Err(rvm_err) =
+                            maybe_verify_rvm_case(&case, is_rego_v0_test, &actual)
+                        {
+                            println!("\n{} failed.", case.note);
+                            println!("{}", yaml_serde::to_string(&case)?);
+                            println!("{rvm_err}");
+                            entry.1 += 1;
+                            n += 1;
+                            continue;
+                        } else {
+                            entry.3 += 1;
+                            println!(
+                                "  EXPECTED DIVERGENCE (Regorus preserves strict typed data keys)"
+                            );
+                        }
                     }
                     result => {
                         entry.1 += 1;

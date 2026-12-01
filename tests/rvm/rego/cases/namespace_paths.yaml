@@ -362,3 +362,25 @@ cases:
         result := data.p.items[9223372036854775808.0].v
     query: data.p.result
     want_result: pow2_63
+
+  - note: typed ref-head rule reads active sibling rule under same parent
+    modules:
+      - |
+        package p
+        items[1].v := true
+        items[2].v := data.p.items[1].v
+    query: data.p.items[2].v
+    want_result: true
+
+  - note: dynamic lookup over sibling typed default ref-head rules
+    modules:
+      - |
+        package p
+        default items[1].v := 7
+        default items[2].v := 8
+        result := data.p.items[input.key].v
+    input:
+      key: 2
+    query: data.p.result
+    want_result: 8
+
