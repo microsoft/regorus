@@ -16,7 +16,8 @@ verus! {
 pub struct StoreLimits {
     /// Accounted bytes, split between the graph (floor of half) and retained rows (the rest).
     pub mlimit: Option<usize>,
-    /// Regex constructors per rule, or concrete node visits per rule and history event.
+    /// Caps each rule's source regex entries and graph-normalizing calls separately at admission,
+    /// then atomic test evaluations per rule and history event during replay.
     pub rlimit: Option<u64>,
 }
 

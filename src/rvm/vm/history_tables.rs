@@ -904,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn node_exhaustion_does_not_publish_a_cursor_or_replace_the_graph() {
+    fn rlimit_exhaustion_does_not_publish_a_cursor_or_replace_the_graph() {
         let store = Arc::new(HistoryStore::with_limits(StoreLimits {
             mlimit: None,
             rlimit: Some(2),
@@ -937,6 +937,33 @@ mod tests {
             store.history_record(&history).unwrap().read().as_slice(),
             &[row]
         );
+    }
+
+    #[test]
+    fn rlimit_charges_only_the_key_on_cold_and_warm_successors() {
+        let store = Arc::new(HistoryStore::with_limits(StoreLimits {
+            mlimit: None,
+            rlimit: Some(3),
+        }));
+        let history = store.new_history().unwrap();
+        let program = program(
+            ANY,
+            r#"{principal == "alice", action == "read", resource == "doc"}"#,
+            1,
+        );
+        let mut vm = vm(&store, &history, &program);
+        let instance = lazy_instance(&vm);
+        let read = event(&store, "alice", "read");
+        for hits in [0, 1] {
+            // Replacing the history invalidates its cursor but preserves the successor cache.
+            assert_eq!(
+                decide(&mut vm, &store, &history, &[read], read),
+                Value::Bool(true)
+            );
+            let runtime = instance.lock();
+            assert_eq!(runtime.work_counters().successor_misses, 1);
+            assert_eq!(runtime.work_counters().successor_hits, hits);
+        }
     }
 
     #[test]

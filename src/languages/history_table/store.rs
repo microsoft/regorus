@@ -223,6 +223,7 @@ impl HistoryStore {
                 &mut limits,
                 &mut world,
             )?;
+            runtime.warn_match_cost(&rule.source);
             rules.push(HistoryRuleSlot {
                 mode: rule.mode,
                 template,

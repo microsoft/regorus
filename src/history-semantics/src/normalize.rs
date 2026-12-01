@@ -1156,6 +1156,7 @@ impl TestNormalize for TestId {
     #[verus_verify]
 
     fn not<G: KernelStore>(this: TestId, store: &mut G) -> KernelResult<TestId> {
+        store.charge_constructor()?;
         let mut tasks = WorkVec::new();
         let mut values = WorkVec::new();
         tasks.push((this, false));
@@ -1199,6 +1200,7 @@ impl TestNormalize for TestId {
         children: &[Self],
         and: bool,
     ) -> KernelResult<Self> {
+        store.charge_constructor()?;
         proof! { test_lemma_constants_semantics(store.graph()); }
         let c = store.constants();
         let identity = if and { c.test_true } else { c.test_false };
@@ -2234,6 +2236,7 @@ impl RegexNormalize for RegexId {
     #[verus_verify]
 
     fn star<G: KernelStore>(this: RegexId, store: &mut G) -> KernelResult<RegexId> {
+        store.charge_constructor()?;
         proof! {
             reveal_with_fuel(vocab::regex_primitives, 1);
             regex_unfold(store.graph(), this@);
@@ -2255,6 +2258,7 @@ impl RegexNormalize for RegexId {
     #[verus_verify]
 
     fn not<G: KernelStore>(this: RegexId, store: &mut G) -> KernelResult<RegexId> {
+        store.charge_constructor()?;
         proof! {
             regex_unfold(store.graph(), this@);
             regex_constants(store.graph());
@@ -2275,6 +2279,7 @@ impl RegexNormalize for RegexId {
     #[verus_verify]
 
     fn from_test<G: KernelStore>(store: &mut G, test: TestId) -> KernelResult<RegexId> {
+        store.charge_constructor()?;
         proof! { regex_constants(store.graph()); }
         store.checkpoint()?;
         if test == store.constants().test_false {
@@ -2287,6 +2292,7 @@ impl RegexNormalize for RegexId {
     #[verus_verify]
 
     fn concat<G: KernelStore>(store: &mut G, children: &[RegexId]) -> KernelResult<RegexId> {
+        store.charge_constructor()?;
         let c = store.constants();
         proof! { regex_constants(store.graph()); }
         let mut flat = WorkVec::new();
@@ -2456,6 +2462,7 @@ impl RegexNormalize for RegexId {
         children: &[Self],
         intersect: bool,
     ) -> KernelResult<Self> {
+        store.charge_constructor()?;
         let c = store.constants();
         proof! { regex_constants(store.graph()); }
         let identity = if intersect { c.all } else { c.empty };

@@ -359,7 +359,7 @@ pub mod verify {
 }
 
 verus! {
-pub(crate) type LoweredRule<E> = (RuleMode, FlatPair<u64>, Ghost<history_store::typed::ComponentMaps<E>>);
+type LoweredRule<E> = (RuleMode, FlatPair<u64>, Ghost<history_store::typed::ComponentMaps<E>>, Option<FlatPair<<E as Event>::Component>>);
 
 impl<E: Event> CompiledRule<E> {
     /// Flatten before locking; publish one finite snapshot after encoding constants.
@@ -367,7 +367,7 @@ impl<E: Event> CompiledRule<E> {
         store: &Store<E>, rule: &Rule<E>, limits: &mut L, world: &mut ObservationWorld,
     ) -> (result: Result<LoweredRule<E>, CompileError>)
         requires books::store_wf(*store),
-        ensures result matches Ok((mode, numeric, maps)) ==> mode == rule.mode
+        ensures result matches Ok((mode, numeric, maps, _)) ==> mode == rule.mode
             && junco_core::flat::verify::structural_wf(numeric)
             && books::snapshot_published::<E>(books::registry_id(store), maps@)
             && (junco_core::spec::hypotheses::event_obligations::<E>() ==> books::maps_wf::<E>(maps@)
@@ -404,7 +404,13 @@ impl<E: Event> CompiledRule<E> {
                     source::component_equality::<E>(), books::domain::<E>()));
             }
         }
-        Ok((flat.mode, numeric, maps))
+        // Only a capped std build may need the source constants for an admission warning.
+        let warning_source = if cfg!(feature = "std") && store.limits().rlimit.is_some() {
+            Some(flat.source)
+        } else {
+            None
+        };
+        Ok((flat.mode, numeric, maps, warning_source))
     }
 }
 }
@@ -510,7 +516,7 @@ impl<E: Event> CompiledRule<E> {
         let owner = history_store::typed::borrow_store(&store);
         let lowered = Self::lower(owner, &rule, limits, world);
         rule.dispose();
-        let (mode, template, _maps) = lowered?;
+        let (mode, template, _maps, warning_source) = lowered?;
         let runtime = RuleRuntime::new_accounted(
             store.numeric_store(),
             &template,
@@ -519,6 +525,9 @@ impl<E: Event> CompiledRule<E> {
             limits,
             world,
         )?;
+        if let Some(source) = warning_source {
+            runtime.warn_match_cost(&source);
+        }
         proof_decl! { let tracked observations = Map::<(usize, u64), ObservedHistory>::tracked_empty(); }
         Ok(Self {
             template,

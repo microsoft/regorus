@@ -653,49 +653,49 @@ mod tests {
     }
 
     #[test]
-    fn node_budget_resets_at_each_committed_row() {
+    fn rlimit_resets_for_each_committed_row() {
         let read = Document {
             action: 0,
             ..edit()
         };
-        let mut builder = Validator::builder(limited(Some(64), None));
-        builder.add_rule(prior_edit()).unwrap();
-        let mut validator = builder.finish().unwrap();
-        for _ in 0..4_097 {
-            assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+        for (cap, reads) in [(5, 4_097), (6, 1)] {
+            let mut builder = Validator::builder(limited(Some(cap), None));
+            builder.add_rule(prior_edit()).unwrap();
+            let mut validator = builder.finish().unwrap();
+            for _ in 0..reads {
+                assert!(validator.check(Request::new(read, ())).unwrap().is_grant());
+            }
+            assert_eq!(validator.permits(&release()), Ok(false));
+            assert!(
+                !validator
+                    .check(Request::new(release(), ()))
+                    .unwrap()
+                    .is_grant()
+            );
+            assert_eq!(validator.history().len(), reads);
+            assert!(
+                validator
+                    .check(Request::new(edit(), ()))
+                    .unwrap()
+                    .is_grant()
+            );
+            let decision = validator.check(Request::new(release(), ()));
+            if cap == 5 {
+                assert_eq!(decision.err(), Some(exhausted(5)));
+                assert_eq!(validator.history().len(), reads + 1);
+            } else {
+                assert!(decision.unwrap().is_grant());
+            }
         }
-        assert_eq!(validator.permits(&release()), Ok(false));
-        assert!(
-            !validator
-                .check(Request::new(release(), ()))
-                .unwrap()
-                .is_grant()
-        );
-        assert_eq!(validator.history().len(), 4_097);
-        assert!(
-            validator
-                .check(Request::new(edit(), ()))
-                .unwrap()
-                .is_grant()
-        );
-        assert!(
-            validator
-                .check(Request::new(release(), ()))
-                .unwrap()
-                .is_grant()
-        );
     }
 
     #[test]
-    fn cache_hits_pay_for_each_predicate_without_committing_on_exhaustion() {
+    fn rlimit_charges_key_atoms_without_committing_on_exhaustion() {
         let read = Document {
             action: 0,
             ..edit()
         };
         for cap in [2, 3] {
-            if cap == 3 && !cfg!(feature = "cache") {
-                continue;
-            }
             let store = limited(Some(cap), None);
             let rules = || {
                 [RuleMode::Require, RuleMode::Forbid]

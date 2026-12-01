@@ -34,7 +34,8 @@ pub enum VmError {
     #[error("Execution exceeded memory limit (usage={usage} bytes, limit={limit} bytes, pc={pc})")]
     MemoryLimitExceeded { usage: u64, limit: u64, pc: usize },
 
-    #[error("History matcher exceeded node limit (used={used}, limit={limit}, pc={pc})")]
+    /// A history rule exceeded a construction budget or one event's atomic-test budget.
+    #[error("History rule exceeded rlimit (used={used}, limit={limit}, pc={pc})")]
     ResourceLimitExceeded { used: u64, limit: u64, pc: usize },
 
     #[error(

@@ -72,6 +72,8 @@ pub mod verify {
             && runtime.store == store
             && runtime.cursors@ == Seq::<HistoryCursor>::empty()
             && runtime.snapshots@ == HistorySnapshots::empty()
+            && progress::root_nf(runtime.pair)
+            && progress::event_cost(runtime.pair) <= crate::compile::verify::spec_match_cost(template)
             && crate::compile::verify::regex_correct(
                 runtime.pair.store.graph(), template, template.root as nat, runtime.pair.root))
     }
@@ -116,6 +118,7 @@ pub mod verify {
         requires progress::pair_wf(pair), target <= events.len(),
         ensures progress::residual_after_suffix(pair, events, bindings, target, 0, pair.root),
     {
+        progress::lemma_root_bounded(pair);
         assert(events.subrange(target as int, target as int) =~= Seq::<language::EventView>::empty());
         assert forall|w: Seq<language::EventView>| model::regex_lang(pair.store.graph(), bindings, pair.root@, w)
             == model::regex_lang(pair.store.graph(), bindings, pair.root@, w + Seq::empty()) by {
@@ -498,10 +501,43 @@ pub mod verify {
 }
 }
 
+/// Store caps are immutable; numeric cursor callers supply a fresh cap per batch.
+#[verus_verify]
+#[derive(Clone, Copy)]
+pub(crate) enum MatchBudget {
+    Fixed(Option<u64>),
+    PerCall { cost: u64 },
+}
+
+#[verus_verify]
+#[verus_spec(result => ensures result == if rlimit matches Some(limit) && (limit < cost || cost == u64::MAX) { rlimit } else { None })]
+fn match_rlimit(cost: u64, rlimit: Option<u64>) -> Option<u64> {
+    // The true cost is even, so MAX denotes saturation, not an exact bound.
+    match rlimit {
+        Some(limit) if limit < cost || cost == u64::MAX => Some(limit),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "std")]
+#[verus_verify(external_body)]
+fn print_match_cost_warning<C: core::fmt::Debug>(source: &FlatPair<C>) {
+    // The flat source keeps original constants and is safe to format at any nesting depth.
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: Given rlimit is less than the potential cost of checking regex root {} in {:?} with tests {:?}, this could fail at runtime",
+        source.root,
+        source.regexes,
+        source.tests
+    );
+}
+
 #[verus_verify]
 pub struct RuleRuntime {
     pub(crate) pair: crate::progress::CompiledPair,
     pub(crate) cursors: CursorCache,
+    pub(crate) match_budget: MatchBudget,
     pub(crate) store: Arc<HistoryStore>,
     // Fields drop in order: release the charge after the graph arenas.
     pub(crate) _graph_reservation: Option<GraphReservation>,
@@ -575,6 +611,16 @@ impl RuleRuntime {
         Self::build(store, template, precompile, Some(meter), limits, world)
     }
 
+    /// Report a too-small store cap at admission, never during a graph rebuild.
+    pub fn warn_match_cost<C: core::fmt::Debug>(&self, source: &FlatPair<C>) {
+        #[cfg(feature = "std")]
+        if matches!(self.match_budget, MatchBudget::Fixed(Some(_))) {
+            print_match_cost_warning(source);
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = source;
+    }
+
     #[verus_spec(result => ensures constructor_result(result, *store, *template))]
     fn build<L: Limits>(
         store: &Arc<HistoryStore>,
@@ -595,8 +641,13 @@ impl RuleRuntime {
             None => None,
         };
         #[cfg_attr(not(feature = "cache"), allow(unused_mut))]
-        let mut pair =
-            CompiledPair::compile(template, junco_core::limits::MAX_GRAPH_BYTES, limits, world)?;
+        let mut pair = CompiledPair::compile(
+            template,
+            junco_core::limits::MAX_GRAPH_BYTES,
+            cap,
+            limits,
+            world,
+        )?;
         #[cfg(feature = "cache")]
         if precompile {
             proof_decl! { let ghost compiled = pair; }
@@ -611,6 +662,7 @@ impl RuleRuntime {
                 pair = CompiledPair::compile(
                     template,
                     junco_core::limits::MAX_GRAPH_BYTES,
+                    cap,
                     limits,
                     world,
                 )?;
@@ -624,11 +676,25 @@ impl RuleRuntime {
         }
         #[cfg(not(feature = "cache"))]
         let _ = precompile;
+        proof! {
+            crate::compile::verify::lemma_source_primitives_len(*template, template.tests@.len());
+            vstd::set_lib::lemma_len_subset(progress::root_primitives(pair), crate::compile::verify::source_primitives(*template));
+        }
         let cursors = CursorCache::new(limits, world)?;
+        let match_budget = match meter {
+            Some(_) => MatchBudget::Fixed(match cap {
+                Some(limit) => match_rlimit(crate::compile::match_cost(template), Some(limit)),
+                None => None,
+            }),
+            None => MatchBudget::PerCall {
+                cost: crate::compile::match_cost(template),
+            },
+        };
         // The expression macro also supplies the ghost field during Verus's erased Rust check.
         let runtime = Self {
             pair,
             cursors,
+            match_budget,
             store: Arc::clone(store),
             _graph_reservation: reservation,
             #[cfg(verus_keep_ghost)]
@@ -895,16 +961,36 @@ impl RuleRuntime {
                 }
             }
         }
-        let result = staged.advance(
-            &mut self.pair,
-            stored.as_slice(),
-            bindings,
-            target_len,
-            batch_size,
-            prior,
-            limits,
-            world,
-        );
+        let rlimit = match self.match_budget {
+            MatchBudget::Fixed(limit) => limit,
+            MatchBudget::PerCall { cost } => match_rlimit(cost, limits.rlimit()),
+        };
+        let events = stored.as_slice();
+        let result = if rlimit.is_some() {
+            staged.advance::<true, L>(
+                &mut self.pair,
+                events,
+                bindings,
+                target_len,
+                batch_size,
+                prior,
+                rlimit,
+                limits,
+                world,
+            )
+        } else {
+            staged.advance::<false, L>(
+                &mut self.pair,
+                events,
+                bindings,
+                target_len,
+                batch_size,
+                prior,
+                None,
+                limits,
+                world,
+            )
+        };
         proof! {
             lemma_cursor_cache_frame(entry, self.pair, entry_cursors, self.snapshots@);
             if result is Err {
@@ -1028,6 +1114,8 @@ impl BatchCursor {
         clippy::too_many_arguments,
         reason = "Keep explicit transaction inputs aligned with its verified contract."
     )]
+    #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+    #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
     #[verus_verify]
     #[verus_spec(result =>
         requires
@@ -1070,7 +1158,7 @@ impl BatchCursor {
                 (*old(pair)).store.graph(), bindings@,
                 old(pair).root@, history_store::store::verify::events_view(events@).take(target_len as int)),
     )]
-    pub(crate) fn advance<L: Limits>(
+    pub(crate) fn advance<const METER: bool, L: Limits>(
         &mut self,
         pair: &mut CompiledPair,
         events: &[Event],
@@ -1078,6 +1166,7 @@ impl BatchCursor {
         target_len: usize,
         batch_size: usize,
         prior: Option<(usize, RegexId)>,
+        rlimit: Option<u64>,
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> KernelResult<Option<bool>> {
@@ -1104,7 +1193,8 @@ impl BatchCursor {
         proof! {
             assert(history_store::store::verify::events_view(recent@) =~= history.subrange(split as int, hi as int));
         }
-        let middle = pair.fold(self.residual, recent, bindings, limits, world)?;
+        let middle =
+            pair.fold::<METER, L>(self.residual, recent, bindings, rlimit, limits, world)?;
         let residual = if let Some((p, cached)) = prior {
             proof_decl! { let ghost after_recent = *pair; }
             let out = if middle == pair.root {
@@ -1119,7 +1209,7 @@ impl BatchCursor {
                 proof! {
                     assert(history_store::store::verify::events_view(older@) =~= history.subrange(0, p as int));
                 }
-                pair.fold(middle, older, bindings, limits, world)?
+                pair.fold::<METER, L>(middle, older, bindings, rlimit, limits, world)?
             };
             proof! {
                 if middle != after_recent.root {
@@ -1155,6 +1245,7 @@ impl BatchCursor {
         };
         limits.publication_checkpoint()?;
         proof! {
+            assert(crate::progress::verify::bounded(*pair, residual));
             model::lemma_graph_wf_elim(entry.store.graph());
             model::lemma_lift_regex_stable(entry.store.graph(), (*pair).store.graph(), entry.root@);
             history_algebra::lemma_batch_extends_pinned_suffix(
@@ -1200,6 +1291,16 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(runtime.store(), &store));
         runtime
+    }
+
+    #[test]
+    fn match_meter_is_needed_only_below_the_true_cost() {
+        assert_eq!(match_rlimit(6, None), None);
+        assert_eq!(match_rlimit(6, Some(7)), None);
+        assert_eq!(match_rlimit(6, Some(6)), None);
+        assert_eq!(match_rlimit(6, Some(5)), Some(5));
+        assert_eq!(match_rlimit(0, Some(0)), None);
+        assert_eq!(match_rlimit(u64::MAX, Some(u64::MAX)), Some(u64::MAX));
     }
 
     #[test]
@@ -1251,6 +1352,91 @@ mod tests {
                 drop(generation);
             }
             assert_eq!(limits.graph_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn accounted_runtime_uses_store_cap_despite_independent_host_limiter() {
+        use junco_core::limits::LimitError::ResourceLimitExceeded;
+
+        let store = HistoryStore::new(3);
+        let read = event(&store, b"read");
+        let mut tests: Vec<_> = (0..3)
+            .map(|field| FlatTest::Atom {
+                field: Component(field),
+                term: FlatTerm::Constant(read.component(usize::from(field))),
+                positive: true,
+            })
+            .collect();
+        tests.push(FlatTest::And(vec![0, 1, 2]));
+        let template = FlatPair {
+            head: vec![FlatHead::Any; 3],
+            tests,
+            regexes: vec![FlatRegex::Test(3)],
+            root: 0,
+        };
+        let meter = |cap| {
+            Metered::new(history_store::StoreLimits {
+                rlimit: Some(cap),
+                mlimit: None,
+            })
+        };
+        let owner = meter(1);
+        assert_eq!(
+            RuleRuntime::new_accounted(
+                &store,
+                &template,
+                false,
+                &owner,
+                &mut Unmetered,
+                &mut ObservationWorld
+            )
+            .unwrap_err(),
+            HistoryError::Limit(ResourceLimitExceeded { used: 1, limit: 1 })
+        );
+        assert_eq!(owner.graph_bytes(), 0);
+
+        let history = store
+            .new_history(&mut Unmetered, &mut ObservationWorld)
+            .unwrap();
+        store
+            .append(&history, &[read], &mut Unmetered, &mut ObservationWorld)
+            .unwrap();
+        let record = store.history_record(&history).unwrap();
+        let stored = record.read();
+        for (cap, evaluation_cap, expected) in [
+            (
+                2,
+                6,
+                Err(HistoryError::Limit(ResourceLimitExceeded {
+                    used: 2,
+                    limit: 2,
+                })),
+            ),
+            (6, 0, Ok(Some(true))),
+        ] {
+            let mut runtime = RuleRuntime::new_accounted(
+                &store,
+                &template,
+                false,
+                &meter(cap),
+                &mut meter(0),
+                &mut ObservationWorld,
+            )
+            .unwrap();
+            let mut cursor = runtime.root_cursor();
+            assert_eq!(
+                runtime.advance_cursor(
+                    &mut cursor,
+                    &Bindings::new(&[0; 3]),
+                    &stored,
+                    1,
+                    1,
+                    &mut meter(evaluation_cap),
+                    &mut ObservationWorld,
+                ),
+                expected
+            );
         }
     }
 
@@ -1332,12 +1518,13 @@ mod tests {
         let mut cursor = empty.root_cursor();
         let before = cursor;
         let error = cursor
-            .advance(
+            .advance::<false, _>(
                 &mut empty.pair,
                 &[],
                 &Bindings::new(&[0; 3]),
                 1,
                 3,
+                None,
                 None,
                 &mut Unmetered,
                 &mut ObservationWorld,
@@ -1641,6 +1828,26 @@ mod tests {
         let record = store.history_record(&history).unwrap();
         let stored = record.read();
         let mut cursor = runtime.root_cursor();
+        // A numeric runtime constructed without a cap must honor this batch's lower cap.
+        let mut capped = Metered::new(history_store::StoreLimits {
+            rlimit: Some(0),
+            mlimit: None,
+        });
+        assert_eq!(
+            runtime.advance_cursor(
+                &mut cursor,
+                &Bindings::new(&[0; 3]),
+                &stored,
+                2,
+                1,
+                &mut capped,
+                &mut ObservationWorld,
+            ),
+            Err(HistoryError::Limit(
+                junco_core::limits::LimitError::ResourceLimitExceeded { used: 0, limit: 0 }
+            ))
+        );
+        assert_eq!(cursor.consumed(), 0);
         assert_eq!(batch(&mut runtime, &mut cursor, &stored, 2, 1), None);
         assert_eq!(cursor.consumed(), 1);
         let mut resumed = runtime.resume_cursor(&Bindings::new(&[0; 3]), &stored, 2);

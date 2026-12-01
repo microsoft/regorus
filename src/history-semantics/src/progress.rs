@@ -200,17 +200,19 @@ impl CompiledPair {
         requires pair_wf(*old(self)),
             residual@ < (*old(self)).store.graph().regexes.len(),
         ensures pair_wf(*final(self)), pair_frame(*old(self), *final(self)),
+            bounded(*old(self), residual) ==> (result matches Ok(out) ==> bounded(*final(self), out)),
             result != Err(HistoryError::WrongHistoryOwner),
             language::no_invariant_failure(result),
             !(result matches Err(HistoryError::InvalidPolicy { .. })),
             result matches Err(error) ==> resource_error(error),
             result matches Ok(out) ==> residual_folds(*final(self), bindings@, residual, history_store::store::verify::events_view(events@), out),
     )]
-    pub(crate) fn fold<L: Limits>(
+    pub(crate) fn fold<const METER: bool, L: Limits>(
         &mut self,
         residual: RegexId,
         events: &[Event],
         bindings: &Bindings,
+        rlimit: Option<u64>,
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> KernelResult<RegexId> {
@@ -231,10 +233,10 @@ impl CompiledPair {
             assert(history_store::store::verify::events_view(events@).skip(0) =~= history_store::store::verify::events_view(events@));
         }
         let mut failure = None;
-        let rlimit = limits.rlimit();
         let mut remaining = events.len();
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(entry), pair_wf(*self), pair_frame(entry, *self),
+                bounded(entry, from) ==> bounded(*self, residual),
                 failure matches Some(error) ==> error != HistoryError::WrongHistoryOwner
                     && !(error is Invariant) && !(error is InvalidPolicy),
                 failure matches Some(error) ==> resource_error(error),
@@ -242,6 +244,7 @@ impl CompiledPair {
                 residual_folds(*self, bindings@, from, history_store::store::verify::events_view(events@).skip(remaining as int), residual),
                 history_store::store::verify::events_view(events@).skip(0) == history_store::store::verify::events_view(events@),
             ensures pair_wf(*self), pair_frame(entry, *self),
+                bounded(entry, from) ==> bounded(*self, residual),
                 failure matches Some(error) ==> error != HistoryError::WrongHistoryOwner
                     && !(error is Invariant) && !(error is InvalidPolicy),
                 failure matches Some(error) ==> resource_error(error),
@@ -293,8 +296,14 @@ impl CompiledPair {
                 };
                 RegexId::derivative(residual, &mut kernel, &mut self.caches.derivatives)
             };
-            proof! { lemma_pair_symbolic_frame(before, *self); lemma_fold_frame(before, *self, bindings@, from, done, residual); }
+            proof! {
+                lemma_pair_symbolic_frame(before, *self);
+                lemma_fold_frame(before, *self, bindings@, from, done, residual);
+                lemma_bounded_frame(before, *self, residual);
+            }
             let transition = loop_try!(derivative_result, failure);
+            proof_decl! { let ghost derived = *self; let ghost mut guarded = *self; }
+            proof! { symbolic::verify::derivative_cached_bound(self.store.graph(), self.caches.derivatives@, residual, transition); }
             #[cfg(any(test, feature = "test-util"))]
             let guards_enabled = !self.work.skip_guards;
             #[cfg(not(any(test, feature = "test-util")))]
@@ -302,13 +311,29 @@ impl CompiledPair {
             if guards_enabled {
                 proof_decl! { let ghost before_guard = *self; }
                 let ensured = self.ensure_guard(residual, transition, limits, world);
-                proof! { lemma_fold_frame(before_guard, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_guard.store.graph(), self.store.graph(), residual@, transition); }
+                proof! {
+                    lemma_fold_frame(before_guard, *self, bindings@, from, done, residual);
+                    lemma_bounded_frame(before_guard, *self, residual);
+                    symbolic::verify::derivative_correct_stable(before_guard.store.graph(), self.store.graph(), residual@, transition);
+                }
                 loop_try!(ensured, failure);
                 proof_decl! { let ghost before_hit = *self; }
-                let hit = self.guard_hit(
+                proof! { guarded = *self; }
+                let hit = self.guard_hit::<METER, L>(
                     residual, transition, event, bindings, limits, world, &mut nodes,
                 );
-                proof! { lemma_fold_frame(before_hit, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_hit.store.graph(), self.store.graph(), residual@, transition); }
+                proof! {
+                    lemma_fold_frame(before_hit, *self, bindings@, from, done, residual);
+                    lemma_bounded_frame(before_hit, *self, residual);
+                    symbolic::verify::derivative_correct_stable(before_hit.store.graph(), self.store.graph(), residual@, transition);
+                    norm::transition_lemma_extends_transitive(derived.store.graph(), guarded.store.graph(), self.store.graph());
+                    if bounded(entry, from) {
+                        lemma_event_cost(derived, guarded, *self, residual, transition, nodes.used() as nat);
+                    }
+                    assert(bounded(entry, from) && root_nf(*self) ==> nodes.used() <= event_cost(*self));
+                    assert(bounded(entry, from) && root_nf(*self)
+                        && (rlimit matches Some(limit) ==> event_cost(*self) <= limit) ==> nodes.within());
+                }
                 if loop_try!(hit, failure) {
                     #[cfg(any(test, feature = "test-util"))]
                     {
@@ -321,10 +346,27 @@ impl CompiledPair {
             }
             proof_decl! { let ghost before_instantiate = *self; }
             let successor_result =
-                self.instantiate(transition, event, bindings, limits, world, &mut nodes);
-            proof! { lemma_fold_frame(before_instantiate, *self, bindings@, from, done, residual); symbolic::verify::derivative_correct_stable(before_instantiate.store.graph(), self.store.graph(), residual@, transition); }
+                self.instantiate::<METER, L>(transition, event, bindings, limits, world, &mut nodes);
+            proof! {
+                lemma_fold_frame(before_instantiate, *self, bindings@, from, done, residual);
+                lemma_bounded_frame(before_instantiate, *self, residual);
+                symbolic::verify::derivative_correct_stable(before_instantiate.store.graph(), self.store.graph(), residual@, transition);
+                norm::transition_lemma_extends_transitive(derived.store.graph(), before_instantiate.store.graph(), self.store.graph());
+                norm::transition_lemma_extends_transitive(guarded.store.graph(), before_instantiate.store.graph(), self.store.graph());
+                if bounded(entry, from) {
+                    lemma_event_cost(derived, guarded, *self, residual, transition, nodes.used() as nat);
+                }
+                assert(bounded(entry, from) && root_nf(*self) ==> nodes.used() <= event_cost(*self));
+                assert(bounded(entry, from) && root_nf(*self)
+                    && (rlimit matches Some(limit) ==> event_cost(*self) <= limit) ==> nodes.within());
+            }
             let successor = loop_try!(successor_result, failure);
             proof! { lemma_fold_step(*self, bindings@, from, done, residual, transition, *event, successor); }
+            proof! {
+                if bounded(entry, from) {
+                    lemma_bounded_step(derived, *self, residual, transition, successor);
+                }
+            }
             residual = successor;
             remaining -= 1;
         }
@@ -619,7 +661,6 @@ impl CompiledPair {
         proof! { assert(classes >= 2) by(bit_vector) requires classes == (1u64 << shift), 1 <= shift <= 8; }
         let mut mask = classes - 1;
         let mut minterm = 0_u64;
-        let mut synthetic_nodes = NodeBudget::new(None);
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), entry == *old(self), pair_frame(entry, *self),
                 self.caches.atoms@ == entry.caches.atoms@, self.caches.guards@ == entry.caches.guards@,
@@ -646,13 +687,7 @@ impl CompiledPair {
                     limits,
                     world,
                 };
-                TransitionId::interpret(
-                    transition,
-                    &mut kernel,
-                    atoms,
-                    words.as_slice(),
-                    &mut synthetic_nodes,
-                )
+                TransitionId::interpret(transition, &mut kernel, atoms, words.as_slice())
             };
             proof! {
                 symbolic::verify::derivative_extends(before.store.graph(), self.store.graph());
@@ -720,6 +755,8 @@ impl CompiledPair {
         requires pair_wf(*old(self)), has_guard(*old(self), residual),
             transition@ < old(self).store.graph().transitions.len(),
         ensures pair_wf(*final(self)), pair_frame(*old(self), *final(self)),
+            final(nodes).limit() == old(nodes).limit(),
+            final(nodes).used() <= old(nodes).used() + atom_count(*old(self), transition),
             result != Err(HistoryError::WrongHistoryOwner),
             language::no_invariant_failure(result),
             !(result matches Err(HistoryError::InvalidPolicy { .. })),
@@ -734,7 +771,7 @@ impl CompiledPair {
         clippy::too_many_arguments,
         reason = "The guard shares both host observations and the concrete event budget."
     )]
-    fn guard_hit<L: Limits>(
+    fn guard_hit<const METER: bool, L: Limits>(
         &mut self,
         residual: RegexId,
         transition: TransitionId,
@@ -760,6 +797,10 @@ impl CompiledPair {
         let mut index = 0_usize;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), pair_frame(entry, *self),
+                nodes.limit() == old(nodes).limit(),
+                nodes.used() <= old(nodes).used() + index + 1,
+                failure is None && !hit ==> nodes.used() <= old(nodes).used() + index,
+                failure is Some || hit ==> index < atoms@.len(),
                 failure matches Some(error) ==> error != HistoryError::WrongHistoryOwner
                     && !(error is Invariant) && !(error is InvalidPolicy),
                 failure matches Some(error) ==> resource_error(error),
@@ -770,6 +811,7 @@ impl CompiledPair {
                 has_guard(*self, residual), self.caches.guards@[residual@ as int] == Some(guard), guard.transition == transition, guard.mask != 0,
                 masks@ == seq![guard.mask],
                 hit ==> instantiation_result(*self, transition, bindings@, *event, residual),
+            invariant_except_break failure is None, !hit,
             decreases atoms@.len() - index,
         ))]
         while index < atoms.ids().len() {
@@ -805,7 +847,8 @@ impl CompiledPair {
                     }
                 };
                 let primitive = loop_try!(primitive, failure);
-                let classified = Self::classify(primitive, event, bindings, limits, nodes);
+                let classified =
+                    Self::classify::<METER, L>(primitive, event, bindings, limits, nodes);
                 if !loop_try!(classified, failure) {
                     proof! {
                         let g = self.store.graph();
@@ -841,13 +884,16 @@ impl CompiledPair {
     #[verus_spec(result =>
         requires pair_wf(*old(self)), transition@ < old(self).store.graph().transitions.len(),
         ensures pair_wf(*final(self)), pair_frame(*old(self), *final(self)),
+            final(nodes).limit() == old(nodes).limit(),
+            final(nodes).used() <= old(nodes).used() + atom_count(*final(self), transition),
+            result matches Ok(id) ==> fint::entry_val(final(self).store.graph(), transition@, id@),
             result != Err(HistoryError::WrongHistoryOwner),
             language::no_invariant_failure(result),
             !(result matches Err(HistoryError::InvalidPolicy { .. })),
             result matches Err(error) ==> resource_error(error),
             result matches Ok(id) ==> instantiation_result(*final(self), transition, bindings@, *event, id),
     )]
-    fn instantiate<L: Limits>(
+    fn instantiate<const METER: bool, L: Limits>(
         &mut self,
         transition: TransitionId,
         event: &Event,
@@ -864,8 +910,9 @@ impl CompiledPair {
                 world,
             };
             if let TransitionView::Const(regex) = kernel.transition(transition)? {
-                nodes.spend(1).map_err(HistoryError::from)?;
                 proof! {
+                    crate::verify::finite_trans::lemma_tval(self.store.graph(), transition@, model::lift_regex(self.store.graph(), regex@));
+                    reveal(fint::entry_val);
                     model::lemma_graph_transition_wf(self.store.graph(), transition@);
                     norm::transition_unfold(self.store.graph(), transition@);
                     assert(instantiation_result(*self, transition, bindings@, *event, regex));
@@ -910,6 +957,10 @@ impl CompiledPair {
         let mut index = 0_usize;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), pair_frame(entry, *self),
+                nodes.limit() == old(nodes).limit(),
+                nodes.used() <= old(nodes).used() + index + 1,
+                failure is None ==> nodes.used() <= old(nodes).used() + index,
+                failure is Some ==> index < atoms@.len(),
                 failure matches Some(error) ==> error != HistoryError::WrongHistoryOwner
                     && !(error is Invariant) && !(error is InvalidPolicy),
                 failure matches Some(error) ==> resource_error(error),
@@ -924,6 +975,7 @@ impl CompiledPair {
                 forall|j: int| 0 <= j < index ==> symbolic::verify::truth_word_bit(words.view(), j as nat)
                     == model::test_holds(bindings@, model::lift_test(self.store.graph(), atoms@[j]@), event@),
                 forall|j: nat| index <= j ==> !symbolic::verify::truth_word_bit(words.view(), j),
+            invariant_except_break failure is None,
             ensures failure is None ==> index == atoms@.len(),
             decreases atoms@.len() - index,
         ))]
@@ -963,7 +1015,7 @@ impl CompiledPair {
                 }
             };
             let primitive = loop_try!(primitive, failure);
-            let classified = Self::classify(primitive, event, bindings, limits, nodes);
+            let classified = Self::classify::<METER, L>(primitive, event, bindings, limits, nodes);
             if loop_try!(classified, failure) {
                 let word_index = loop_try!(
                     index.checked_div(64).ok_or_else(verus_exec_expr! {
@@ -1019,7 +1071,7 @@ impl CompiledPair {
             assert(symbolic::verify::truth_words_realize(self.store.graph(), atoms@, words.view(), bindings@, event@));
         }
         proof_decl! { let ghost words_view = words.view(); let ghost atoms_view = atoms@; }
-        let successor = self.successor(EventClass { transition, words }, limits, world, nodes)?;
+        let successor = self.successor(EventClass { transition, words }, limits, world)?;
         proof! {
             assert(successor_entries((*self).caches.successors).contains_key(ClassKey { transition, words: words_view }));
             symbolic::verify::truth_words_realize_extends(classified.store.graph(), self.store.graph(), atoms_view, words_view);
@@ -1051,7 +1103,6 @@ impl CompiledPair {
         key: EventClass,
         limits: &mut L,
         world: &mut ObservationWorld,
-        nodes: &mut NodeBudget,
     ) -> KernelResult<RegexId> {
         proof_decl! { let ghost entry = *self; }
         let atoms = Self::cached_atoms(self.caches.atoms.as_slice(), key.transition)?;
@@ -1072,7 +1123,7 @@ impl CompiledPair {
                 limits,
                 world,
             };
-            TransitionId::interpret(key.transition, &mut kernel, atoms, &key.words, nodes)
+            TransitionId::interpret(key.transition, &mut kernel, atoms, &key.words)
         };
         proof! {
             symbolic::verify::derivative_extends(entry.store.graph(), self.store.graph());
@@ -1147,7 +1198,6 @@ impl CompiledPair {
         let mut seen = BTreeSet::new();
         let mut states: usize = 0;
         let mut used: u64 = 0;
-        let mut synthetic_nodes = NodeBudget::new(None);
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant pair_wf(*self), pair_frame(entry, *self),
                 entry == *old(self),
@@ -1257,7 +1307,7 @@ impl CompiledPair {
                 }
                 let key = EventClass { transition, words };
                 proof_decl! { let ghost class = class_key(key); }
-                let successor = self.successor(key, limits, world, &mut synthetic_nodes)?;
+                let successor = self.successor(key, limits, world)?;
                 proof! { assert(successor_entries((*self).caches.successors).contains_key(class)); }
                 pending.push(successor);
                 minterm = minterm.saturating_add(1);
@@ -1677,6 +1727,8 @@ impl CompiledPair {
 #[cfg(verus_keep_ghost)]
 pub(crate) mod verify {
     use super::*;
+    use crate::symbolic::verify as vocab;
+    use crate::verify::{finite_deriv, finite_impl};
 
     verus! {
         broadcast use junco_core::kernel::verify::group_kernel_views;
@@ -2396,6 +2448,138 @@ pub(crate) mod verify {
         transition@ < pair.caches.atoms@.len() && pair.caches.atoms@[transition@ as int] is Some
     }
 
+    pub open(crate) spec fn atom_count(pair: CompiledPair, t: TransitionId) -> nat {
+        if has_atoms(pair, t) { pair.caches.atoms@[t@ as int].unwrap()@.len() } else { 0 }
+    }
+
+    /// A valid residual in the normal forms over the root's vocabulary, when the root is normal.
+    #[verifier::opaque]
+    pub open spec fn residual_bounded(g: model::Graph, root: nat, q: nat) -> bool {
+        q < g.regexes.len() && (finite_impl::regex_nf(model::lift_regex(g, root)) ==>
+            finite_impl::regex_nf(model::lift_regex(g, q)) &&
+            vocab::regex_primitives(model::lift_regex(g, q)).subset_of(vocab::regex_primitives(model::lift_regex(g, root))))
+    }
+
+    pub open(crate) spec fn bounded(pair: CompiledPair, q: RegexId) -> bool {
+        residual_bounded(pair.store.graph(), pair.root@, q@)
+    }
+
+    pub open(crate) spec fn root_nf(pair: CompiledPair) -> bool {
+        finite_impl::regex_nf(model::lift_regex(pair.store.graph(), pair.root@))
+    }
+
+    pub open(crate) spec fn root_primitives(pair: CompiledPair) -> Set<model::Primitive> {
+        vocab::regex_primitives(model::lift_regex(pair.store.graph(), pair.root@))
+    }
+
+    /// Both classification passes may inspect every distinct primitive of the root.
+    pub open(crate) spec fn event_cost(pair: CompiledPair) -> nat { 2 * root_primitives(pair).len() }
+
+    pub(crate) proof fn lemma_root_bounded(pair: CompiledPair)
+        requires pair_wf(pair),
+        ensures bounded(pair, pair.root),
+    {
+        reveal(residual_bounded);
+    }
+
+    pub(crate) proof fn lemma_bounded_frame(before: CompiledPair, after: CompiledPair, q: RegexId)
+        requires pair_wf(before), pair_frame(before, after), q@ < before.store.graph().regexes.len(),
+        ensures bounded(before, q) ==> bounded(after, q),
+            root_nf(after) == root_nf(before),
+            root_primitives(after) == root_primitives(before),
+    {
+        let g = before.store.graph();
+        let h = after.store.graph();
+        model::lemma_graph_wf_elim(g);
+        model::lemma_lift_regex_stable(g, h, before.root@);
+        model::lemma_lift_regex_stable(g, h, q@);
+        reveal(residual_bounded);
+    }
+
+    pub(crate) proof fn lemma_bounded_step(before: CompiledPair, after: CompiledPair,
+        q: RegexId, t: TransitionId, v: RegexId)
+        requires pair_wf(before), pair_frame(before, after), bounded(before, q),
+            finite_deriv::dbound(before.store.graph(), q@, t@), fint::entry_val(after.store.graph(), t@, v@),
+            v@ < after.store.graph().regexes.len(),
+        ensures bounded(after, v),
+    {
+        reveal(residual_bounded);
+        lemma_bounded_frame(before, after, q);
+        if root_nf(before) {
+            let g = before.store.graph();
+            let h = after.store.graph();
+            let r = model::lift_regex(g, q@);
+            let out = model::lift_regex(h, v@);
+            crate::verify::refinement::finiteness::lemma_impl_successor_abstracts(g, q@, t@, h, v@);
+            if out != r {
+                assert((finite_impl::m_impl().succ)(r, out));
+                assert(finite_impl::g_succ(r, out));
+                vocab::lemma_model_successor_vocab(r, out);
+                assert forall|p: model::Primitive| vocab::regex_primitives(out).contains(p) implies
+                    root_primitives(before).contains(p) by {
+                    assert(vocab::regex_primitives(r).contains(p));
+                }
+            }
+        }
+    }
+
+    pub(crate) proof fn lemma_atoms_bound(pair: CompiledPair, q: RegexId, t: TransitionId)
+        requires
+            pair_wf(pair), bounded(pair, q), t@ < pair.store.graph().transitions.len(),
+            vocab::derivative_vocab(pair.store.graph(), q@, t@),
+        ensures root_nf(pair) ==> atom_count(pair, t) <= root_primitives(pair).len(),
+    {
+        if root_nf(pair) && has_atoms(pair, t) {
+            reveal(residual_bounded);
+            let g = pair.store.graph();
+            let ids = pair.caches.atoms@[t@ as int].unwrap()@;
+            assert(atoms_wf(g, t@, ids) && atoms_contained(g, t@, ids));
+            model::lemma_graph_wf_elim(g);
+            let ps = ids.map_values(|id: TestId| match g.tests[id@ as int] {
+                model::TestNode::Atom(p, _) => p,
+                _ => model::Primitive::Eq(history_syntax::Component(0), model::GTerm::Constant(0)),
+            });
+            assert forall|i: int| 0 <= i < ps.len() implies
+                root_primitives(pair).contains(#[trigger] ps[i]) by {
+                assert(g.tests[ids[i]@ as int] == model::TestNode::Atom(ps[i], true));
+                assert(has_positive(g, ids, ps[i]));
+                assert(transition_reaches_primitive(g, t@, ps[i]));
+                vocab::lemma_transition_primitives_lift(g, t@, ps[i]);
+                assert(vocab::regex_primitives(model::lift_regex(g, q@)).contains(ps[i]));
+            }
+            assert forall|i: int, j: int| 0 <= i < j < ps.len() implies
+                #[trigger] ps[i] != #[trigger] ps[j] by {
+                assert(model::test_ids(ids)[i] < model::test_ids(ids)[j]);
+                assert(ids[i]@ < ids[j]@);
+                assert(g.tests[ids[i]@ as int] != g.tests[ids[j]@ as int]);
+                assert(g.tests[ids[i]@ as int] == model::TestNode::Atom(ps[i], true));
+                assert(g.tests[ids[j]@ as int] == model::TestNode::Atom(ps[j], true));
+            }
+            assert(ps.no_duplicates());
+            finite_impl::lemma_nodup_len(ps, root_primitives(pair));
+        }
+    }
+
+    pub(crate) proof fn lemma_event_cost(derived: CompiledPair, guarded: CompiledPair, now: CompiledPair,
+        q: RegexId, t: TransitionId, used: nat)
+        requires pair_wf(derived), pair_wf(guarded), pair_wf(now), pair_frame(derived, now),
+            guarded == derived || (pair_frame(derived, guarded) && pair_frame(guarded, now)),
+            bounded(derived, q), t@ < derived.store.graph().transitions.len(),
+            vocab::derivative_vocab(derived.store.graph(), q@, t@),
+            used <= atom_count(guarded, t) + atom_count(now, t),
+        ensures root_nf(now) ==> used <= event_cost(now),
+    {
+        reveal(residual_bounded);
+        lemma_bounded_frame(derived, now, q);
+        vocab::lemma_derivative_vocab_stable(derived.store.graph(), now.store.graph(), q@, t@);
+        if guarded != derived {
+            lemma_bounded_frame(derived, guarded, q);
+            vocab::lemma_derivative_vocab_stable(derived.store.graph(), guarded.store.graph(), q@, t@);
+        }
+        lemma_atoms_bound(guarded, q, t);
+        lemma_atoms_bound(now, q, t);
+    }
+
     pub open(crate) spec fn instantiation_result(
         pair: CompiledPair, transition: TransitionId, bindings: Subst, event: Event, result: RegexId,
     ) -> bool {
@@ -2409,6 +2593,7 @@ pub(crate) mod verify {
     ) -> bool {
         count <= target <= history.len() && residual_folds(pair, bindings, pair.root,
             history.subrange(target - count, target as int), residual)
+            && bounded(pair, residual)
     }
 
     pub(crate) proof fn lemma_residual_after_suffix_frame(
@@ -2420,6 +2605,7 @@ pub(crate) mod verify {
         ensures residual_after_suffix(after, history, bindings, target, count, residual),
     {
         lemma_fold_frame(before, after, bindings, before.root, history.subrange(target - count, target as int), residual);
+        lemma_bounded_frame(before, after, residual);
     }
 
     pub(crate) proof fn lemma_residual_after_suffix_history_extends(
@@ -2839,7 +3025,6 @@ mod tests {
     use super::*;
     use alloc::vec;
     use history_store::store::HistoryStore;
-    use history_store::{Metered, StoreLimits};
     use history_syntax::syntax::Component;
     use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
     use junco_core::limits::{LimitError, MAX_GRAPH_BYTES, Unmetered};
@@ -2895,15 +3080,12 @@ mod tests {
         bindings: &Bindings,
         limit: u64,
     ) -> KernelResult<RegexId> {
-        let mut limits = Metered::new(StoreLimits {
-            rlimit: Some(limit),
-            ..StoreLimits::default()
-        });
-        pair.fold(
+        pair.fold::<true, _>(
             pair.root,
             word,
             bindings,
-            &mut limits,
+            Some(limit),
+            &mut Unmetered,
             &mut ObservationWorld,
         )
     }
@@ -2913,11 +3095,12 @@ mod tests {
     }
 
     #[test]
-    fn cold_successor_visits_four_nodes_and_warm_successor_only_visits_the_key() {
+    fn successor_costs_one_credit_per_key_atom_cold_or_warm() {
         let source = template(vec![FlatRegex::Test(0)]);
         let mut pair = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )
@@ -2927,22 +3110,21 @@ mod tests {
         let bindings = crate::runtime::RuleRuntime::bindings(&source, &alice).unwrap();
         let fold =
             |pair: &mut CompiledPair, limit| fold_with_limit(pair, &[alice], &bindings, limit);
-        assert_eq!(fold(&mut pair, 3), Err(exhausted(3)));
-        let cold = fold(&mut pair, 4).unwrap();
+        assert_eq!(fold(&mut pair, 0), Err(exhausted(0)));
+        let cold = fold(&mut pair, 1).unwrap();
         assert!(
             pair.answer(cold, &mut Unmetered, &mut ObservationWorld)
                 .unwrap()
         );
         assert_eq!(fold(&mut pair, 1), Ok(cold));
         assert_eq!(pair.work.successor_hits, 1);
-        assert_eq!(fold(&mut pair, 0), Err(exhausted(0)));
     }
 
     fn decide(pair: &mut CompiledPair, word: &[Event], bindings: &Bindings) -> bool {
         let mut limits = Unmetered;
         let mut world = ObservationWorld;
         let out = pair
-            .fold(pair.root, word, bindings, &mut limits, &mut world)
+            .fold::<false, _>(pair.root, word, bindings, None, &mut limits, &mut world)
             .unwrap();
         pair.answer(out, &mut limits, &mut world).unwrap()
     }
@@ -2953,6 +3135,7 @@ mod tests {
         let mut pair = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )
@@ -2981,12 +3164,14 @@ mod tests {
             FlatRegex::Test(0),
             FlatRegex::Concat(vec![1, 0]),
         ]);
+        assert_eq!(crate::compile::match_cost(&source), 2);
         let (alice, bob) = events();
         let bindings = crate::runtime::RuleRuntime::bindings(&source, &alice).unwrap();
         for (skip_guards, hits, classes) in [(false, 3, 1), (true, 0, 4)] {
             let mut pair = CompiledPair::compile(
                 &source,
                 MAX_GRAPH_BYTES,
+                None,
                 &mut Unmetered,
                 &mut ObservationWorld,
             )
@@ -3029,6 +3214,7 @@ mod tests {
         let mut pair = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )
@@ -3051,6 +3237,7 @@ mod tests {
         let mut eager = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )
@@ -3058,6 +3245,7 @@ mod tests {
         let mut lazy = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )
@@ -3087,6 +3275,7 @@ mod tests {
         let mut pair = CompiledPair::compile(
             &source,
             MAX_GRAPH_BYTES,
+            None,
             &mut Unmetered,
             &mut ObservationWorld,
         )

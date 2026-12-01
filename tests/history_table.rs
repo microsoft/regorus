@@ -162,9 +162,9 @@ fn prior_edit_rule(release: &str, edit: &str) -> RuleSource {
     )
 }
 
-fn node_limited_store(nodes: u64) -> Arc<HistoryStore> {
+fn limited_store(rlimit: u64) -> Arc<HistoryStore> {
     Arc::new(HistoryStore::with_limits(StoreLimits {
-        rlimit: Some(nodes),
+        rlimit: Some(rlimit),
         mlimit: None,
     }))
 }
@@ -194,7 +194,7 @@ fn attachment_admits_each_rule_against_the_owning_store() {
             .iter()
             .all(|rule| rule.source.regexes.len() == 4));
         let mut f =
-            Fixture::with_store(&program, MODES[0], node_limited_store(4)).with_entry("data.t.r0");
+            Fixture::with_store(&program, MODES[0], limited_store(4)).with_entry("data.t.r0");
         let read = event(
             &f.store,
             "admission-actor",
@@ -205,7 +205,7 @@ fn attachment_admits_each_rule_against_the_owning_store() {
 
         let pc = f.vm.get_pc();
         assert!(matches!(
-            f.vm.attach_history(node_limited_store(3)),
+            f.vm.attach_history(limited_store(3)),
             Err(VmError::ResourceLimitExceeded { used: 3, limit: 3, pc: actual }) if actual == pc
         ));
         // A failed attach must leave both the old attachment and its staged input usable.
@@ -217,10 +217,33 @@ fn attachment_admits_each_rule_against_the_owning_store() {
 }
 
 #[test]
-fn zero_node_limit_rejects_epsilon_but_not_history_mutations() {
+fn rlimit_admission_charges_nested_normalizers_beyond_stored_regex_entries() {
+    let read = r#"{principal == "alice", action == "read"}"#;
+    let either =
+        r#"{principal == "alice", action == "read"} | {action == "edit", resource == "doc"}"#;
+    // The conjunction needs two normalizers. The union needs those twice, plus the
+    // union normalizer and the two nested calls that merge its single-event alternatives.
+    for (language, tests, regexes, cost) in [(read, 3, 1, 2), (either, 6, 3, 7)] {
+        let program = table(&[rule("require", "{}", language)], 1);
+        let source = &program.history_tables[0].rules[0].source;
+        assert_eq!((source.tests.len(), source.regexes.len()), (tests, regexes));
+        let mut f = Fixture::with_store(&program, MODES[0], limited_store(cost));
+        let alice = event(&f.store, "alice", "read", "doc");
+        f.store.append(&f.history, &[alice]).unwrap();
+        let cap = cost - 1;
+        assert!(matches!(
+            f.vm.attach_history(limited_store(cap)),
+            Err(VmError::ResourceLimitExceeded { used, limit, .. }) if used == cap && limit == cap
+        ));
+        assert_eq!(f.decide(alice).unwrap(), Value::Undefined);
+    }
+}
+
+#[test]
+fn rlimit_zero_rejects_stored_epsilon_but_not_history_mutations() {
     let program = table(&[rule("require", "{}", "[]")], 1);
-    let mut f = Fixture::with_store(&program, MODES[0], node_limited_store(1));
-    let zero = node_limited_store(0);
+    let mut f = Fixture::with_store(&program, MODES[0], limited_store(1));
+    let zero = limited_store(0);
     assert!(matches!(
         f.vm.attach_history(zero.clone()),
         Err(VmError::ResourceLimitExceeded {
@@ -242,22 +265,35 @@ fn zero_node_limit_rejects_epsilon_but_not_history_mutations() {
 }
 
 #[test]
-fn long_replay_gets_a_fresh_node_budget_per_event() {
+fn rlimit_replay_resets_per_event_and_the_six_credit_bound_is_tight() {
     let program = table(&[prior_edit_rule("replay-release", "replay-edit")], 256);
     for mode in MODES {
-        let mut f = Fixture::with_store(&program, mode, node_limited_store(64));
-        let read = event(&f.store, "replay-actor", "replay-read", "replay-doc");
-        let edit = event(&f.store, "replay-actor", "replay-edit", "replay-doc");
-        let release = event(&f.store, "replay-actor", "replay-release", "replay-doc");
-        f.store.append(&f.history, &vec![read; 4_097]).unwrap();
-        assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
-        f.store.append(&f.history, &[edit]).unwrap();
-        assert_eq!(f.decide(release).unwrap(), Value::Undefined);
+        for (cap, reads) in [(5, 4_097), (6, 1)] {
+            let mut f = Fixture::with_store(&program, mode, limited_store(cap));
+            let read = event(&f.store, "replay-actor", "replay-read", "replay-doc");
+            let edit = event(&f.store, "replay-actor", "replay-edit", "replay-doc");
+            let release = event(&f.store, "replay-actor", "replay-release", "replay-doc");
+            f.store.append(&f.history, &vec![read; reads]).unwrap();
+            assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
+            // A read hits the self-loop guard. An edit tests all three atoms in the
+            // guard, then all three again to select the successor.
+            f.store.append(&f.history, &[edit]).unwrap();
+            let decision = f.decide(release);
+            if cap == 5 {
+                assert!(matches!(
+                    decision,
+                    Err(VmError::ResourceLimitExceeded { used: 5, limit: 5, pc })
+                        if matches!(program.instructions.get(pc), Some(Instruction::HistoryStep { .. }))
+                ));
+            } else {
+                assert_eq!(decision.unwrap(), Value::Undefined);
+            }
+        }
     }
 }
 
 #[test]
-fn inspecting_three_key_predicates_costs_three_nodes_even_on_cache_hits() {
+fn rlimit_charges_three_key_atoms_even_if_the_successor_is_cached() {
     let head = r#"{"action": "key-release"}"#;
     let language = r#"{principal == "key-actor", action == "key-read", resource == "key-doc"}"#;
     let program = table(
@@ -268,7 +304,7 @@ fn inspecting_three_key_predicates_costs_three_nodes_even_on_cache_hits() {
         1,
     );
     for mode in MODES {
-        let mut f = Fixture::with_store(&program, mode, node_limited_store(2));
+        let mut f = Fixture::with_store(&program, mode, limited_store(2));
         let read = event(&f.store, "key-actor", "key-read", "key-doc");
         let release = event(&f.store, "key-actor", "key-release", "key-doc");
         f.store.append(&f.history, &[read]).unwrap();
@@ -286,12 +322,9 @@ fn inspecting_three_key_predicates_costs_three_nodes_even_on_cache_hits() {
             assert_eq!(f.decide(read).unwrap(), Value::Undefined);
         }
 
-        #[cfg(feature = "cache")]
-        {
-            let mut eager = Fixture::with_store(&program, mode, node_limited_store(3));
-            eager.store.append(&eager.history, &[read]).unwrap();
-            assert_eq!(eager.decide(release).unwrap(), Value::from(1usize));
-        }
+        let mut fits = Fixture::with_store(&program, mode, limited_store(3));
+        fits.store.append(&fits.history, &[read]).unwrap();
+        assert_eq!(fits.decide(release).unwrap(), Value::from(1usize));
     }
 }
 

@@ -5,6 +5,8 @@
 
 use core::fmt;
 use core::time::Duration;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 use vstd::prelude::{verus_spec, verus_verify};
 
 /// Errors reported when execution resource ceilings are enforced.
@@ -19,11 +21,11 @@ pub enum LimitError {
         /// Configured time limit.
         limit: Duration,
     },
-    /// One rule exceeded its regex constructor budget or its node budget for a single event.
+    /// One rule exceeded a compilation budget or its match credits for a single event.
     ResourceLimitExceeded {
         /// Units consumed before the failure (equal to the configured cap).
         used: u64,
-        /// Configured number of node visits.
+        /// Configured number of credits.
         limit: u64,
     },
     /// Reported when the memory tracker estimates usage beyond the configured limit.
@@ -117,7 +119,7 @@ pub const MAX_GRAPH_BYTES: usize = 100 * 1024;
 /// Host resource observations used by the shared history engine.
 #[verus_verify]
 pub trait Limits {
-    /// Node budget for compiling one rule or matching one rule against one event.
+    /// Credit limit for compiling one rule or matching one rule against one event.
     fn rlimit(&self) -> Option<u64> {
         None
     }
@@ -129,33 +131,57 @@ pub trait Limits {
     fn charge(&mut self, _bytes: usize) -> Result<(), LimitError> {
         Ok(())
     }
+    /// One credit per normalizing smart-constructor call during rule construction.
+    fn spend_constructor(&mut self) -> Result<(), LimitError> {
+        Ok(())
+    }
 }
 
 /// Stack-local budget for compiling one rule or evaluating one concrete event.
 #[verus_verify]
 pub struct NodeBudget {
     limit: Option<u64>,
-    remaining: u64,
+    // None represents more than u64::MAX credits, which exceeds even Some(u64::MAX).
+    used: Option<u64>,
 }
 
 #[verus_verify]
 impl NodeBudget {
-    pub fn new(limit: Option<u64>) -> Self {
-        Self {
-            limit,
-            remaining: limit.unwrap_or(0),
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::verus! {
+        pub closed spec fn used(&self) -> nat {
+            match self.used { Some(n) => n as nat, None => u64::MAX as nat + 1 }
+        }
+        pub closed spec fn limit(&self) -> Option<u64> { self.limit }
+        pub open spec fn within(&self) -> bool {
+            self.limit() matches Some(limit) ==> self.used() <= limit
         }
     }
 
-    pub fn spend(&mut self, units: u64) -> Result<(), LimitError> {
-        if let Some(limit) = self.limit {
-            if units > self.remaining {
-                self.remaining = 0;
-                return Err(LimitError::ResourceLimitExceeded { used: limit, limit });
-            }
-            self.remaining -= units;
+    #[verus_spec(budget => ensures budget.used() == 0, budget.limit() == limit)]
+    pub fn new(limit: Option<u64>) -> Self {
+        Self {
+            limit,
+            used: Some(0),
         }
-        Ok(())
+    }
+
+    #[verus_spec(result => ensures
+        final(self).limit() == old(self).limit(),
+        final(self).used() == if old(self).used() + units > u64::MAX {
+            u64::MAX as nat + 1
+        } else { old(self).used() + units as nat },
+        result is Ok <==> final(self).within())]
+    pub fn spend(&mut self, units: u64) -> Result<(), LimitError> {
+        if let Some(used) = self.used {
+            self.used = used.checked_add(units);
+        }
+        match self.limit {
+            Some(limit) if !matches!(self.used, Some(used) if used <= limit) => {
+                Err(LimitError::ResourceLimitExceeded { used: limit, limit })
+            }
+            _ => Ok(()),
+        }
     }
 }
 

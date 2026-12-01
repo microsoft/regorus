@@ -383,13 +383,25 @@ mlimit, rlimit })` for the native wrapper or `history_store::Store::<E>::with_li
 for typed events. Both take the same `StoreLimits`; `None` disables that limit.
 Limits belong to the store, not to the VM or the serialized program.
 
-`rlimit` bounds regex constructors per rule at admission and matcher node visits
-per actual event during replay. Native admission happens in `attach_history`;
+`rlimit` applies separately to each stage of rule admission. Flattening and
+lowering count source regex entries. Building the matcher charges one credit per
+call that normalizes a test or regex, including calls made by another normalizer.
+Each rule starts with a fresh budget. Native admission happens in `attach_history`;
 the same program can fit one store and exceed another. Failed attachment leaves
-the previous attachment and staged input intact. A successor cache hit is free
-to retrieve, but inspecting the predicates that select its key still costs
-units. Skipping replay at a retained cursor costs none. Exhaustion reports
-`VmError::ResourceLimitExceeded`, not a policy denial.
+the previous attachment and staged input intact.
+
+During replay, one rule can spend at most twice the number of atomic test entries
+in its compiled template **per history event**. The self-loop guard and the
+successor cache key each cost one credit per atomic test evaluated. If `rlimit`
+covers that bound or is unset, the matcher skips the credit checks. With `std`,
+admission warns on stderr and identifies the regex when the limit is smaller.
+The warning does not reject the rule: replay reports `VmError::ResourceLimitExceeded`
+only if an event exhausts its credits. This is an error, not a policy denial.
+
+The bound is on credits, not execution time. Looking up or computing a successor
+does not spend credits beyond its predicate checks, even on a cache miss.
+Skipping replay at a retained cursor costs no match credits. VM instruction,
+time, memory and graph limits still apply independently.
 
 `mlimit` divides accounted bytes, not process RSS. `floor(mlimit / 2)` is a
 hard ceiling for new interned keys and each live graph generation (614,400
@@ -429,7 +441,7 @@ reinterpret it. A batch publishes its cursor only after its fallible work
 completes; an error keeps the batch-entry cursor. When a lazily built graph
 exceeds its 100 KiB payload budget (`HistoryError::GraphBudget`), the rule
 retries once per decision on a fresh graph, replayed through bounded
-dispatches. Native failures are fatal, never rule failures; timer, node and
+dispatches. Native failures are fatal, never rule failures; timer, credit and
 memory limits retain their distinct VM errors.
 
 ### Proof boundaries

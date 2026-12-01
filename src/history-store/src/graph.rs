@@ -988,6 +988,7 @@ impl ArenaTables {
         clippy::shadow_unrelated,
         reason = "Local node identifiers mirror the matched Verus model variants"
     )]
+    #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
     #[verus_spec(result => requires verify::tables_wf(old(self)),
         !verify::tables_graph(old(self)).regexes.contains(view@), ensures
         verify::tables_wf(final(self)),
@@ -1831,6 +1832,11 @@ impl<L: Limits> KernelStore for RuntimeKernel<'_, L> {
     #[verus_spec(result => ensures result matches Err(error) ==> error is Limit)]
     fn checkpoint(&mut self) -> KernelResult<()> {
         self.limits.checkpoint()?;
+        Ok(())
+    }
+    #[verus_spec(result => ensures result matches Err(error) ==> error is Limit)]
+    fn charge_constructor(&mut self) -> KernelResult<()> {
+        self.limits.spend_constructor()?;
         Ok(())
     }
     #[verus_spec(result => ensures result matches Err(error) ==> error is Limit || error is GraphBudget || error is GraphIndex)]

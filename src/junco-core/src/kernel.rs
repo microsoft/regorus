@@ -465,6 +465,7 @@ pub struct Constants {
 #[cfg(not(verus_keep_ghost))]
 pub trait KernelStore {
     fn checkpoint(&mut self) -> KernelResult<()>;
+    fn charge_constructor(&mut self) -> KernelResult<()>;
     fn charge_aux(&mut self, bytes: usize) -> KernelResult<()>;
     fn reserve_derivatives(
         &mut self,
@@ -485,6 +486,18 @@ pub trait KernelStore {
 verus! {
 pub trait KernelStore: KernelStoreSpec {
     fn checkpoint(&mut self) -> (r: KernelResult<()>)
+        ensures final(self).graph() == old(self).graph(),
+            final(self).errors_are_non_owner() == old(self).errors_are_non_owner(),
+            final(self).errors_are_non_invariant() == old(self).errors_are_non_invariant(),
+            final(self).errors_are_non_invalid_policy() == old(self).errors_are_non_invalid_policy(),
+            final(self).errors_are_resource() == old(self).errors_are_resource(),
+            old(self).errors_are_resource() && old(self).valid_store() ==>
+                (r matches Err(error) ==> crate::spec::semantics::resource_error(error)),
+            old(self).errors_are_non_owner() ==> r != Err(HistoryError::WrongHistoryOwner),
+            old(self).errors_are_non_invariant() && old(self).valid_store() ==> no_invariant_failure(r),
+            old(self).errors_are_non_invalid_policy() && old(self).valid_store() ==> !(r matches Err(HistoryError::InvalidPolicy { .. })),
+            final(self).valid_store() == old(self).valid_store(), final(self).restoration() == old(self).restoration();
+    fn charge_constructor(&mut self) -> (r: KernelResult<()>)
         ensures final(self).graph() == old(self).graph(),
             final(self).errors_are_non_owner() == old(self).errors_are_non_owner(),
             final(self).errors_are_non_invariant() == old(self).errors_are_non_invariant(),

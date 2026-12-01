@@ -23,7 +23,7 @@ use junco_core::flat::FlatPair;
 use junco_core::kernel::{
     KernelStore, Primitive, RegexId, RegexView, TestId, TestView, TransitionId,
 };
-use junco_core::limits::{NodeBudget, Unmetered};
+use junco_core::limits::Unmetered;
 use junco_core::observation::ObservationWorld;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics::resource_error;
@@ -98,7 +98,13 @@ impl SymbolicLanguage {
                 == numeric::source_regex(*template, template.root as nat, theta, word))]
     pub fn compile(template: &FlatPair<u64>, budget: usize) -> Result<Self, HistoryError> {
         proof! { reveal(language_wf); reveal(graph); reveal(root); }
-        let pair = CompiledPair::compile(template, budget, &mut Unmetered, &mut ObservationWorld)?;
+        let pair = CompiledPair::compile(
+            template,
+            budget,
+            None,
+            &mut Unmetered,
+            &mut ObservationWorld,
+        )?;
         Ok(Self { pair })
     }
 
@@ -367,9 +373,7 @@ impl SymbolicLanguage {
         let mut words = SmallVec::new();
         words.extend_from_slice(truth);
         let key = EventClass { transition, words };
-        let result = self
-            .pair
-            .successor(key, &mut limits, &mut world, &mut NodeBudget::new(None));
+        let result = self.pair.successor(key, &mut limits, &mut world);
         proof! { symbolic::derivative_extends(entry.store.graph(), self.pair.store.graph()); }
         result
     }

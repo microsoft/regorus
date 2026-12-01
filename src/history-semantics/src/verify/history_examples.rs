@@ -161,7 +161,8 @@ pub(crate) fn fold_decision<L: Limits>(
         assert(model::graph_wf((*pair).store.graph()));
     }
     let ghost entry = *pair;
-    let out = pair.fold(residual, events, bindings, limits, world)?;
+    let rlimit = limits.rlimit();
+    let out = pair.fold::<true, L>(residual, events, bindings, rlimit, limits, world)?;
     proof {
         let graph = (*pair).store.graph();
         let word = history_store::store::verify::events_view(events@);
