@@ -627,6 +627,66 @@ cases:
       x: [str]
       y: [o]
 
+  # OPA 1.2.0 binds each `_` once for base data and once for the package, so it repeats the
+  # values: x is [5, 5] and y is [5, 5, 5, 5].
+  - note: reading through a variable index below a value of `_` with packages deeper below it
+    data:
+      a:
+        s:
+          k:
+            o: str
+            q: 5
+    input:
+      x: q
+    modules:
+      - |
+        package a.s.k.o.p
+      - |
+        package q
+        import rego.v1
+
+        x := [v | v := data.a[_].k[input.x]]
+        y := [v | v := data.a[_][_][input.x]]
+        z := [v | v := data.a[_].k[input.x].p]
+    query: data.q
+    want_result:
+      x: [5]
+      y: [5]
+      z: []
+
+  - note: reading a package through a variable index below a value of `_`
+    data:
+      a:
+        s:
+          k:
+            o: str
+    input:
+      x: o
+    modules:
+      - |
+        package a.s.k.o.p
+    query: "[v | v := data.a[_].k[input.x].p]"
+    error: not supported
+
+  - note: iterating over a scalar read below a value of `_` with packages below it
+    data:
+      a:
+        s:
+          k:
+            o: str
+    input:
+      x: o
+    modules:
+      - |
+        package a.s.k.o.p
+      - |
+        package q
+        import rego.v1
+
+        x := [k | some k, _ in data.a[_].k[input.x]]
+    query: data.q.x
+    error: not supported
+
   - note: reading below a value of a compound key pattern with packages below non-object data
     data:
       a: str

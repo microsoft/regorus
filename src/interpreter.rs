@@ -160,6 +160,10 @@ const MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
 #[error("native evaluation nesting exceeds limit {MAX_NATIVE_EVALUATION_DEPTH}")]
 struct NativeEvaluationDepthExceeded;
 
+// A path component that stands for the unknown key of `_` in a read of data. A data key equal
+// to it is also treated as unknown.
+const ANY_KEY: &str = "\u{0}_";
+
 pub fn is_evaluation_limit_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<NativeEvaluationDepthExceeded>()
@@ -752,36 +756,28 @@ impl Interpreter {
                 let Expr::RefBrack { refr, index, .. } = expr.as_ref() else {
                     return Ok((v, None));
                 };
-                if matches!(index.as_ref(), Expr::Var { span, .. } if span.text() == "_") {
-                    // The key of `_` is unknown: fail only if a package may be below it.
-                    let key = (self.current_module_index, refr.eidx());
-                    let Some(refr_path) = (match self.collection_paths.get(&key) {
-                        Some(collection_path) => collection_path.clone(),
-                        None => self.data_path(refr)?,
-                    }) else {
-                        return Ok((v, None));
-                    };
-                    if self.has_package_below_non_object(
-                        refr_path.get(1..).unwrap_or_default(),
-                        &path,
-                    )? {
-                        bail!(expr.span().error(
-                            "reading below a value of `_` is not supported when packages are below non-object values in data"
-                        ));
-                    }
-                    return Ok((v, None));
-                }
                 // Packages have string keys, which compound key patterns do not match.
                 if !matches!(index.as_ref(), Expr::Var { .. }) {
                     return Ok((v, None));
                 }
-                let key_value = self.eval_expr(index)?;
+                // The key of `_` is unknown: it matches any package name in the path.
+                let wildcard =
+                    matches!(index.as_ref(), Expr::Var { span, .. } if span.text() == "_");
+                let key_value = match wildcard {
+                    true => Value::from(ANY_KEY),
+                    false => self.eval_expr(index)?,
+                };
                 if key_value == Value::Undefined {
                     return Ok((v, None));
                 }
                 // Reuse the path of a dynamic collection instead of evaluating it again.
                 let key = (self.current_module_index, refr.eidx());
-                if let Some(refr_path) = self.collection_paths.get(&key).cloned() {
+                let collection_path = self.collection_paths.get(&key).cloned();
+                if wildcard || collection_path.is_some() {
+                    let refr_path = match collection_path {
+                        Some(collection_path) => collection_path,
+                        None => self.data_path(refr)?,
+                    };
                     let (Some(mut data_path), Value::String(key_name)) = (refr_path, key_value)
                     else {
                         return Ok((v, None));
@@ -1822,8 +1818,8 @@ impl Interpreter {
     }
 
     /// Evaluates the collection of a loop. As in OPA, iterating over a scalar value in base data
-    /// visits the packages without rules below it. Iterating over an array or set with such
-    /// packages below it is not supported.
+    /// visits the packages without rules below it. Iterating over an array or set, or over a
+    /// non-object value read below `_`, with such packages below it is not supported.
     fn eval_collection(&mut self, expr: &ExprRef) -> Result<Value> {
         if self.data_root_path(&get_root_var(expr)?)?.is_none()
             || self.packages_below_non_object()?.is_empty()
@@ -1853,16 +1849,18 @@ impl Interpreter {
         }) else {
             return Ok(value);
         };
-        let fields = path.get(1..).unwrap_or_default();
-        if matches!(value, Value::Array(_) | Value::Set(_)) {
-            if self.has_package_below_non_object(fields, &[])? {
+        // As in OPA, iterating over a non-object value read below `_` may visit packages.
+        if matches!(value, Value::Array(_) | Value::Set(_)) || path.iter().any(|f| f == ANY_KEY) {
+            let mut below = path.get(1..).unwrap_or_default().to_vec();
+            below.push(ANY_KEY.to_string());
+            if self.has_package_below_non_object(&below)? {
                 bail!(expr.span().error(
                     "iterating over a collection in data with packages below it is not supported"
                 ));
             }
             return Ok(value);
         }
-        match self.package_value_below_non_object(fields)? {
+        match self.package_value_below_non_object(path.get(1..).unwrap_or_default())? {
             Value::Undefined => Ok(value),
             packages => Ok(packages),
         }
@@ -3734,10 +3732,15 @@ impl Interpreter {
 
     /// `value`, or if undefined, the packages without rules at `data_path` (starting with `data`).
     fn or_package_value(&mut self, value: Value, data_path: &[String]) -> Result<Value> {
+        let fields = data_path.get(1..).unwrap_or_default();
         match value {
-            Value::Undefined => {
-                self.package_value_below_non_object(data_path.get(1..).unwrap_or_default())
+            Value::Undefined if fields.iter().any(|f| f == ANY_KEY) => {
+                if self.has_package_below_non_object(fields)? {
+                    bail!("reading below a value of `_` is not supported when packages are below non-object values in data");
+                }
+                Ok(Value::Undefined)
             }
+            Value::Undefined => self.package_value_below_non_object(fields),
             value => Ok(value),
         }
     }
@@ -3840,7 +3843,7 @@ impl Interpreter {
                         Expr::String { value, .. } | Expr::RawString { value, .. } => {
                             Some(Some(value.as_string()?.as_ref()))
                         }
-                        Expr::UnaryExpr { .. } => None,
+                        Expr::UnaryExpr { expr, .. } if Self::is_simple_literal(expr)? => None,
                         _ if Self::is_simple_literal(index)? => None,
                         _ => Some(None),
                     },
@@ -3876,23 +3879,16 @@ impl Interpreter {
         Ok(None)
     }
 
-    /// Returns true if a package without rules is below a non-object value in base data, at
-    /// `prefix`, any key, then `rest` or below.
-    fn has_package_below_non_object<S: AsRef<str>>(
-        &mut self,
-        prefix: &[S],
-        rest: &[&str],
-    ) -> Result<bool> {
+    /// Returns true if a package without rules is below a non-object value in base data, at or
+    /// below `fields`, in which `ANY_KEY` matches any key.
+    fn has_package_below_non_object<S: AsRef<str>>(&mut self, fields: &[S]) -> Result<bool> {
         for package in self.packages_below_non_object()?.iter() {
             self.check_execution_time()?;
-            if package.iter().zip(prefix).all(|(p, f)| p == f.as_ref())
+            if package.len() >= fields.len()
                 && package
-                    .get(prefix.len()..)
-                    .and_then(|below| below.get(1..))
-                    .is_some_and(|after_key| {
-                        after_key.len() >= rest.len()
-                            && after_key.iter().zip(rest).all(|(p, r)| p == r)
-                    })
+                    .iter()
+                    .zip(fields)
+                    .all(|(p, f)| p == f.as_ref() || f.as_ref() == ANY_KEY)
             {
                 let package: Vec<&str> = package.iter().map(String::as_str).collect();
                 if !self.has_explicit_data_with_override_ancestor(&package)? {

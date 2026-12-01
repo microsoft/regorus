@@ -1559,6 +1559,7 @@ fn test_eval_rule_package_without_rules_beside_partial_object_at_base_string() -
         (r#"{ "x": 1 }"#, "b[1][k] := 1 if k := \"p\"", false),
         (r#""str""#, "b.p[1] := 1", false),
         (r#""str""#, "b.p[k] := 1 if k := 1", true),
+        (r#""str""#, "b[-k] := 1 if k := 1", true),
     ] {
         let mut engine = Engine::new();
         engine.add_data(Value::from_json_str(&format!(
