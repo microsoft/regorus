@@ -380,17 +380,21 @@ while an execution is suspended reports `HistoryExecutionActive`.
 
 A decision captures the history's revision and length at its first
 `HistoryStep`; later appends are excluded until the next decision. Each dispatch
-advances the rule's symbolic-derivative automaton by at most `batch_size` events
-of that prefix and repeats at the same PC while events remain, so budgets are
-charged per dispatch and suspension keeps the continuation. Intermediate
-nullable prefixes do not grant. Truncation changes the revision: resume or
+consumes at most `batch_size` events of that prefix, newest first. This does
+not reverse concatenation: after consuming a suffix `s`, the residual accepts
+`w` exactly when the rule accepts `w ++ s`. Dispatch repeats at the same PC
+until the pinned prefix is covered; a partial result does not grant. VM budgets
+are charged per dispatch, even if an absorbing state skips events.
+Truncation changes the revision: resume or
 completion reports `HistoryChanged` rather than publishing a stale result.
 Rule caching evaluates each history rule at most once per execution.
 
 Sources are evaluated as DAGs: shared subterms, unused nodes and non-last roots
 are never unfolded. Each `HistoryStore` wrapper keeps bounded, Program-keyed
-caches of compiled rule graphs and of retained per-history prefixes (keyed by
-each history's immutable ID), shared by every VM attached to it. An active
+caches of compiled rule graphs and per-history cursors, shared by every VM
+attached to it. Partial work resumes only at the same endpoint. After an
+append, a completed older result may skip replay if the history, revision,
+bindings and residual still match at the split. An active
 continuation pins its graph, so eviction or graph replacement cannot
 reinterpret it. A batch publishes its cursor only after its fallible work
 completes; an error keeps the batch-entry cursor. When a lazily built graph

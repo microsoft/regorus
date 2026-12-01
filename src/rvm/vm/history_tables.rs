@@ -633,6 +633,33 @@ mod tests {
     }
 
     #[test]
+    fn cold_history_decisions_consume_the_newest_event_first() {
+        let store = Arc::new(HistoryStore::new());
+        let history = store.new_history().unwrap();
+        let read = event(&store, "alice", "read");
+        let edit = event(&store, "alice", "edit");
+        let suffix = program(ANY, r#"[any, {action == "edit"}]"#, 1);
+        let mut suffix_vm = vm(&store, &history, &suffix);
+        for (events, expected) in [([read, read, edit], true), ([edit, read, read], false)] {
+            let instance = lazy_instance(&suffix_vm);
+            assert_eq!(
+                decide(&mut suffix_vm, &store, &history, &events, edit),
+                Value::Bool(expected)
+            );
+            assert_eq!(instance.lock().work_counters().events, 1);
+        }
+
+        let ordered = program(ANY, r#"[{action == "read"}, {action == "edit"}]"#, 1);
+        let mut ordered_vm = vm(&store, &history, &ordered);
+        for (events, expected) in [([read, edit], true), ([edit, read], false)] {
+            assert_eq!(
+                decide(&mut ordered_vm, &store, &history, &events, edit),
+                Value::Bool(expected)
+            );
+        }
+    }
+
+    #[test]
     fn retained_residuals_avoid_replay_without_changing_answers() {
         for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
             let store = Arc::new(HistoryStore::new());
@@ -640,7 +667,7 @@ mod tests {
             let matching = event(&store, "alice", "edit");
             let rejecting = event(&store, "alice", "read");
             store.append(&history, &[matching; 256]).unwrap();
-            let program = program(ANY, r#"star({action == "edit"})"#, 64);
+            let program = program(ANY, r#"star({action == "edit"})"#, 512);
             let mut vm = vm(&store, &history, &program);
             vm.set_execution_mode(mode);
             let mut instance = lazy_instance(&vm);
@@ -649,10 +676,10 @@ mod tests {
                 Value::Bool(true)
             );
 
-            let mut compare = |length, reused_events, expected: Value| {
+            let mut compare = |cold_events, reused_events, expected: Value| {
                 for retain in [true, false] {
                     if !retain {
-                        // A fresh runtime has an empty cursor cache, forcing a full replay.
+                        // A fresh runtime cannot reuse a cursor, but may reach an absorbing state.
                         instance = lazy_instance(&vm);
                     }
                     instance.lock().reset_work_events();
@@ -662,7 +689,7 @@ mod tests {
                     );
                     assert_eq!(
                         instance.lock().work_counters().events,
-                        if retain { reused_events } else { length },
+                        if retain { reused_events } else { cold_events },
                     );
                 }
             };
@@ -670,7 +697,7 @@ mod tests {
             store.append(&history, &[matching]).unwrap();
             compare(257, 1, Value::Bool(true));
             store.append(&history, &[rejecting]).unwrap();
-            compare(258, 1, Value::Bool(false));
+            compare(1, 1, Value::Bool(false));
         }
     }
 
