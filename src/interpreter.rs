@@ -746,7 +746,8 @@ impl Interpreter {
                         let index = self.eval_expr(index)?;
 
                         // Handle indexing into data.
-                        if index != Value::Undefined {
+                        if index != Value::Undefined && PathComponent::from_value(&index).is_some()
+                        {
                             if let Ok(ref_components) = get_rule_path_components(refr) {
                                 if ref_components.first().and_then(PathComponent::as_str)
                                     == Some("data")
@@ -4771,10 +4772,11 @@ impl Interpreter {
         &mut self,
         refr: &Ref<Expr>,
         rule: &Ref<Rule>,
-        index: Option<String>,
+        index: Option<(String, PathComponent)>,
     ) -> Result<()> {
         let rule_components = get_rule_path_components(refr)?;
         let mut path_components = self.current_module_data_path_components()?;
+        let index_key = index.as_ref().map(|(key, _)| key.clone());
         for (idx, component) in rule_components.iter().enumerate() {
             path_components.push(component.clone());
             let path = format_path_components(&path_components)?;
@@ -4782,7 +4784,7 @@ impl Interpreter {
             compiled_policy
                 .rule_path_components
                 .insert(path.clone(), path_components.clone());
-            if idx == rule_components.len().saturating_sub(1) {
+            if idx == rule_components.len().saturating_sub(1) && index.is_none() {
                 compiled_policy.rule_paths.insert(path.clone());
             }
 
@@ -4790,21 +4792,36 @@ impl Interpreter {
                 MapEntry::Occupied(o) => {
                     if idx == rule_components.len().saturating_sub(1) {
                         for (_, i) in o.get() {
-                            if let (Some(old), Some(new)) = (i, &index) {
+                            if let (Some(old), Some(new)) = (i, &index_key) {
                                 if old == new {
                                     bail!(refr.span().error("multiple default rules for the variable with the same index"));
                                 }
-                            } else if index.is_some() || i.is_some() {
+                            } else if index_key.is_some() || i.is_some() {
                                 bail!(refr.span().error("conflict type with the default rules"));
                             }
                         }
                     }
-                    o.into_mut().push((rule.clone(), index.clone()));
+                    o.into_mut().push((rule.clone(), index_key.clone()));
                 }
                 MapEntry::Vacant(v) => {
-                    v.insert(vec![(rule.clone(), index.clone())]);
+                    v.insert(vec![(rule.clone(), index_key.clone())]);
                 }
             }
+        }
+
+        if let Some((_, index_component)) = index {
+            path_components.push(index_component);
+            let leaf_path = format_path_components(&path_components)?;
+            let compiled_policy = self.compiled_policy_mut();
+            compiled_policy
+                .rule_path_components
+                .insert(leaf_path.clone(), path_components);
+            compiled_policy.rule_paths.insert(leaf_path.clone());
+            compiled_policy
+                .default_rules
+                .entry(leaf_path)
+                .or_default()
+                .push((rule.clone(), None));
         }
 
         Ok(())
@@ -4893,21 +4910,27 @@ impl Interpreter {
                             self.memory_check()?;
                         } else if let Rule::Default { .. } = rule.as_ref() {
                             let (refr, index) = match refr.as_ref() {
-                                // TODO: Validate the index
                                 Expr::RefBrack { refr, index, .. } => {
                                     if !matches!(
                                         index.as_ref(),
                                         Expr::Bool { .. }
                                             | Expr::Number { .. }
                                             | Expr::String { .. }
+                                            | Expr::Null { .. }
                                     ) {
                                         // OPA's behavior is ignoring the non-scalar index
                                         bail!(index.span().error("index is not a scalar value"));
                                     }
 
-                                    let index = self.eval_expr(index)?;
+                                    let index_val = self.eval_expr(index)?;
+                                    let index_component = PathComponent::from_value(&index_val)
+                                        .ok_or_else(|| {
+                                            index.span().error("index is not a scalar value")
+                                        })?;
+                                    let canonical_key =
+                                        append_path_value_component("", &index_val)?;
 
-                                    (refr, Some(index.to_string()))
+                                    (refr, Some((canonical_key, index_component)))
                                 }
                                 _ => (refr, None),
                             };

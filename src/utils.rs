@@ -62,7 +62,7 @@ impl PathComponent {
     }
 }
 
-fn format_canonical_number(number: &Number) -> String {
+pub(crate) fn format_canonical_number(number: &Number) -> String {
     if let Number::Float(f) = *number {
         if f == 0.0 {
             return "0".to_string();

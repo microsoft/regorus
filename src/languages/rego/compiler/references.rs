@@ -301,12 +301,7 @@ impl<'a> Compiler<'a> {
         for i in 0..match_length {
             let rule_part = &rule_parts[i];
             let pattern_part = &pattern[i];
-            if pattern_part.is_none() {
-                // Wildcard in pattern matches any non-empty rule component exactly
-                if matches!(rule_part, PathComponent::String(s) if s.is_empty()) {
-                    return false;
-                }
-            } else if pattern_part.as_ref() != Some(rule_part) {
+            if pattern_part.is_some() && pattern_part.as_ref() != Some(rule_part) {
                 return false;
             }
         }
@@ -430,6 +425,18 @@ impl<'a> Compiler<'a> {
                             self.rule_worklist.push(entry);
                         }
                     }
+                    return self.compile_data_virtual_lookup(&full_components, span);
+                }
+
+                // If `root` is a registered namespace prefix in the current package
+                // (e.g., `items[1].v := 7` exists and the query accesses `items[2].v`),
+                // route through qualified virtual/base data lookup so absent members
+                // evaluate to Undefined rather than an UndefinedVariable compile error.
+                let root_path = append_path_component(&self.current_package, root)
+                    .map_err(CompilerError::from)?;
+                if self.policy.inner.rules.contains_key(&root_path)
+                    || self.policy.inner.default_rules.contains_key(&root_path)
+                {
                     return self.compile_data_virtual_lookup(&full_components, span);
                 }
             }

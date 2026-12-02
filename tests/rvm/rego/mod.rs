@@ -989,6 +989,83 @@ fn typed_rule_tree_json_roundtrip_and_direct_entrypoints() -> Result<()> {
 }
 
 #[test]
+fn typed_rule_tree_json_roundtrip_bigint_deep_and_validation() -> Result<()> {
+    // 1. BigInt key (> u64::MAX) survives JSON round-trip without f64 rounding.
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "bigint_json.rego".to_string(),
+        r#"
+        package p
+
+        items[18446744073709551617].v := "exact_u128"
+        items[18446744073709551616].v := "adjacent_u128"
+        selected := data.p.items[input.key].v
+        "#
+        .to_string(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&"data.p.selected".into())?;
+    let program = Compiler::compile_from_policy(&compiled, &["data.p.selected"])?;
+    let json = program.serialize_json().map_err(anyhow::Error::msg)?;
+    let roundtripped = Arc::new(Program::deserialize_json(&json).map_err(anyhow::Error::msg)?);
+
+    let mut vm = RegoVM::new();
+    vm.load_program(roundtripped);
+    vm.set_data(Value::new_object())?;
+    let mut input_obj = BTreeMap::new();
+    input_obj.insert(
+        Value::from("key"),
+        Value::from(18_446_744_073_709_551_617_u128),
+    );
+    vm.set_input(Value::from(input_obj));
+    assert_eq!(
+        vm.execute_entry_point_by_name("data.p.selected")?,
+        Value::from("exact_u128")
+    );
+
+    // 2. Deep non-string-keyed rule_tree (20 numeric levels) round-trips through JSON.
+    let mut deep_engine = Engine::new();
+    let selectors = "[1]".repeat(20);
+    deep_engine.add_policy(
+        "deep_json.rego".to_string(),
+        format!("package p\na{selectors}.v := 42\nresult := data.p.a{selectors}.v\n"),
+    )?;
+    let deep_compiled = deep_engine.compile_with_entrypoint(&"data.p.result".into())?;
+    let deep_program = Compiler::compile_from_policy(&deep_compiled, &["data.p.result"])?;
+    let deep_json = deep_program.serialize_json().map_err(anyhow::Error::msg)?;
+    let deep_rt = Arc::new(Program::deserialize_json(&deep_json).map_err(anyhow::Error::msg)?);
+    let mut deep_vm = RegoVM::new();
+    deep_vm.load_program(deep_rt);
+    deep_vm.set_data(Value::new_object())?;
+    deep_vm.set_input(Value::new_object());
+    assert_eq!(
+        deep_vm.execute_entry_point_by_name("data.p.result")?,
+        Value::from(42)
+    );
+
+    // 3. Malformed untrusted JSON rule_tree: compound key, duplicate key, and odd-length array are rejected.
+    let mut parsed_json: serde_json::Value = serde_json::from_str(&json)?;
+    parsed_json["rule_tree"] = serde_json::json!([[1, 2], 0]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "compound array key in rule_tree must be rejected"
+    );
+
+    parsed_json["rule_tree"] = serde_json::json!([1, 0, 1.0, 0]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "duplicate equivalent keys in rule_tree must be rejected"
+    );
+
+    parsed_json["rule_tree"] = serde_json::json!([1]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "odd-length alternating array in rule_tree must be rejected"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn numeric_namespace_selectors_do_not_alias_string_packages_on_reused_vm() -> Result<()> {
     let entrypoint = "data.consumer.result";
     let mut engine = Engine::new();

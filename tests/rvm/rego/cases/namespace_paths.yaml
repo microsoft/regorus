@@ -384,3 +384,67 @@ cases:
     query: data.p.result
     want_result: 8
 
+  - note: terminal scalar ref-head rules work in interpreter and RVM
+    modules:
+      - |
+        package p
+        leaf[1] := 7
+        leaf[true] := "yes"
+        leaf[null] := "nil"
+        result := [data.p.leaf[1], data.p.leaf[true], data.p.leaf[null]]
+    query: data.p.result
+    want_result:
+      - 7
+      - yes
+      - nil
+
+  - note: terminal scalar ref-head rule falls back to its default
+    modules:
+      - |
+        package p
+        default leaf[1] := false
+        leaf[1] := true if { false }
+    query: data.p.leaf[1]
+    want_result: false
+
+  - note: terminal null scalar default ref-head rule
+    modules:
+      - |
+        package p
+        default leaf[null] := "nil"
+        leaf[null] := "other" if { false }
+    query: data.p.leaf[null]
+    want_result: nil
+
+  - note: dynamic lookup over empty-string ref-head rule key
+    modules:
+      - |
+        package p
+        items[""].v := 7
+        result := items[input.key].v
+    input:
+      key: ""
+    query: data.p.result
+    want_result: 7
+
+  - note: absent static member on local ref-head namespace evaluates to undefined
+    modules:
+      - |
+        package p
+        items[1].v := 7
+        result := items[2].v
+    query: data.p.result
+    want_result: "#undefined"
+
+  - note: compound dynamic index on data ref evaluates to undefined
+    modules:
+      - |
+        package p
+        items[1].v := 7
+        result := data.p.items[input.key]
+    input:
+      key:
+        a: 1
+    query: data.p.result
+    want_result: "#undefined"
+

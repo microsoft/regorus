@@ -334,6 +334,21 @@ fn typed_ref_head_sibling_terminal_array_with_and_unrelated_prefix_conflict() ->
         Value::from("nil")
     );
 
+    // Canonical numeric equivalence catches duplicate defaults on 0 vs -0.0.
+    let mut dup_default_engine = Engine::new();
+    dup_default_engine.add_policy(
+        "dup_default.rego".to_string(),
+        r#"
+        package p
+        default items[0] := 1
+        default items[-0.0] := 2
+        "#
+        .to_string(),
+    )?;
+    assert!(dup_default_engine
+        .eval_rule("data.p.items[0]".to_string())
+        .is_err());
+
     let compiled_leaf = engine.compile_with_entrypoint(&"data.p.leaf[1]".into())?;
     assert_eq!(
         compiled_leaf.eval_with_input(Value::new_object())?,

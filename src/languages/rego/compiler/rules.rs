@@ -56,9 +56,15 @@ impl<'a> Compiler<'a> {
                 if let Rule::Spec { head, .. } = def.as_ref() {
                     match head {
                         RuleHead::Set { .. } => RuleType::PartialSet,
-                        RuleHead::Compr { refr, assign, .. } => match refr.as_ref() {
-                            crate::ast::Expr::RefBrack { .. } if assign.is_some() => {
-                                RuleType::PartialObject
+                        RuleHead::Compr { refr, .. } => match refr.as_ref() {
+                            crate::ast::Expr::RefBrack {
+                                refr: prefix,
+                                index,
+                                ..
+                            } if Self::is_constant_scalar_key(index)
+                                && !Self::has_dynamic_bracket_prefix(prefix) =>
+                            {
+                                RuleType::Complete
                             }
                             crate::ast::Expr::RefBrack { .. } => RuleType::PartialObject,
                             _ => RuleType::Complete,
@@ -120,8 +126,29 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn has_dynamic_bracket_prefix(expr: &ExprRef) -> bool {
+        match expr.as_ref() {
+            Expr::RefBrack { refr, index, .. } => {
+                !Self::is_constant_scalar_key(index) || Self::has_dynamic_bracket_prefix(refr)
+            }
+            Expr::RefDot { refr, .. } => Self::has_dynamic_bracket_prefix(refr),
+            _ => false,
+        }
+    }
+
     fn is_string_literal(expr: &ExprRef) -> bool {
         matches!(expr.as_ref(), Expr::String { .. } | Expr::RawString { .. })
+    }
+
+    fn is_constant_scalar_key(expr: &ExprRef) -> bool {
+        matches!(
+            expr.as_ref(),
+            Expr::String { .. }
+                | Expr::RawString { .. }
+                | Expr::Number { .. }
+                | Expr::Bool { .. }
+                | Expr::Null { .. }
+        )
     }
 
     fn is_simple_literal(expr: &ExprRef) -> bool {
@@ -462,9 +489,13 @@ impl<'a> Compiler<'a> {
                                 .push(None);
 
                             let output_expr = assign.as_ref().map(|assign| assign.value.clone());
-                            let key_expr = match refr.as_ref() {
-                                Expr::RefBrack { index, .. } => Some(index.clone()),
-                                _ => None,
+                            let key_expr = if rule_type == RuleType::PartialObject {
+                                match refr.as_ref() {
+                                    Expr::RefBrack { index, .. } => Some(index.clone()),
+                                    _ => None,
+                                }
+                            } else {
+                                None
                             };
                             (key_expr, output_expr)
                         }
