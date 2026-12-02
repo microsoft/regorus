@@ -158,7 +158,7 @@ p := count([])
     public void CompileFromModules_preserves_host_await_registrations()
     {
         var modules = new[] { new PolicyModule("account.rego", GetAccountPolicy) };
-        var hostAwaitBuiltins = new[] { new HostAwaitBuiltin("get_account") };
+        var hostAwaitBuiltins = new[] { new HostAwaitBuiltin("get_account", 1) };
         using var program = Program.CompileFromModules(
             "{}", modules, new[] { "data.demo.allow" }, hostAwaitBuiltins);
 

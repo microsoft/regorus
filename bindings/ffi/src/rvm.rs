@@ -526,7 +526,10 @@ pub extern "C" fn regorus_rvm_get_builtin_policy(vm: *mut RegorusRvm) -> Regorus
             names.to_json_str()
         }();
 
-        to_rvm_string_result(output)
+        match output {
+            Ok(json) => RegorusResult::ok_string(json),
+            Err(err) => to_rvm_error_result(err),
+        }
     })
 }
 

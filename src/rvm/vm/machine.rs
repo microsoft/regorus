@@ -408,7 +408,8 @@ impl RegoVM {
         }
 
         self.builtin_policy = policy;
-        self.reset_execution_state();
+        self.release_previous_execution_state();
+        self.initialize_execution_state();
         Ok(())
     }
 

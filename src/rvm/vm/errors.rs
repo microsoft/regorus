@@ -382,6 +382,8 @@ impl core::fmt::Debug for VmError {
             Self::InvalidRuleTreeEntry { .. } => "InvalidRuleTreeEntry",
             Self::BuiltinArgumentMismatch { .. } => "BuiltinArgumentMismatch",
             Self::BuiltinNotResolved { .. } => "BuiltinNotResolved",
+            Self::BuiltinDisabled { .. } => "BuiltinDisabled",
+            Self::BuiltinPolicyChangeWhileExecuting { .. } => "BuiltinPolicyChangeWhileExecuting",
             Self::InvalidAddition { .. } => "InvalidAddition",
             Self::InvalidSubtraction { .. } => "InvalidSubtraction",
             Self::InvalidMultiplication { .. } => "InvalidMultiplication",
