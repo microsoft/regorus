@@ -9,6 +9,7 @@ publish = false
 name = "regorus"
 git_tag_enable = true
 git_release_enable = true
+git_release_latest = false
 changelog_update = true
 publish = true
 

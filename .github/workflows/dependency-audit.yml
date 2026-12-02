@@ -3,7 +3,7 @@ name: Dependency Audits
 on:
   pull_request:
   push:
-    branches: ["main"]
+    branches: ["main", "release/0.10"]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -15,16 +15,26 @@ jobs:
   cargo-audit:
     name: Cargo Audit (${{ matrix.lockfile }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      issues: write
     strategy:
       fail-fast: false
       matrix:
-        lockfile:
-          - Cargo.lock
-          - bindings/ffi/Cargo.lock
-          - bindings/java/Cargo.lock
-          - bindings/python/Cargo.lock
-          - bindings/ruby/Cargo.lock
-          - bindings/wasm/Cargo.lock
+        include:
+          - lockfile: Cargo.lock
+            working-directory: .
+          - lockfile: bindings/ffi/Cargo.lock
+            working-directory: bindings/ffi
+          - lockfile: bindings/java/Cargo.lock
+            working-directory: bindings/java
+          - lockfile: bindings/python/Cargo.lock
+            working-directory: bindings/python
+          - lockfile: bindings/ruby/Cargo.lock
+            working-directory: bindings/ruby
+          - lockfile: bindings/wasm/Cargo.lock
+            working-directory: bindings/wasm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -33,7 +43,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile: ${{ matrix.lockfile }}
+          working-directory: ${{ matrix.working-directory }}
 
   cargo-deny:
     name: Cargo Deny (${{ matrix.manifest }})

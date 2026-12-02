@@ -4,9 +4,9 @@ name: bindings/ruby
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
 
 jobs:
   test:
