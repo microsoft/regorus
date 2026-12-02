@@ -39,12 +39,16 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn compute_rule_type(&self, rule_path: &str) -> Result<RuleType> {
+        if !self.policy.inner.rule_paths.contains(rule_path) {
+            return Err(CompilerError::General {
+                message: format!("no definitions found for rule path '{rule_path}'"),
+            }
+            .into());
+        }
         let Some(definitions) = self.policy.inner.rules.get(rule_path) else {
             // Default-only rules (e.g., `default deny := true`) have no regular definitions
             // in the `rules` map — they only exist in `default_rules`. Treat them as Complete.
-            if self.policy.inner.rule_paths.contains(rule_path)
-                && self.policy.inner.default_rules.contains_key(rule_path)
-            {
+            if self.policy.inner.default_rules.contains_key(rule_path) {
                 return Ok(RuleType::Complete);
             }
             return Err(CompilerError::General {
@@ -142,6 +146,7 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn get_or_assign_rule_index(&mut self, rule_path: &str) -> Result<u16> {
         if let Some(&index) = self.rule_index_map.get(rule_path) {
+            self.record_rule_dependency(index);
             let current_entry =
                 WorklistEntry::new(rule_path.to_string(), self.current_call_stack.clone());
             if current_entry.would_create_recursion(index) {
@@ -177,6 +182,7 @@ impl<'a> Compiler<'a> {
         let index = self.rule_index_map.len() as u16;
 
         self.rule_index_map.insert(rule_path.to_string(), index);
+        self.record_rule_dependency(index);
         let entry = WorklistEntry::new(rule_path.to_string(), self.current_call_stack.clone());
         self.rule_worklist.push(entry);
 
@@ -206,6 +212,50 @@ impl<'a> Compiler<'a> {
         }
 
         Ok(index)
+    }
+
+    fn record_rule_dependency(&mut self, index: u16) {
+        if let Some(&caller) = self.current_call_stack.last() {
+            self.rule_dependencies
+                .entry(caller)
+                .or_default()
+                .insert(index);
+        }
+    }
+
+    fn validate_rule_dependencies(&self) -> Result<()> {
+        let mut completed = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        for &root in self.rule_index_map.values() {
+            let mut pending = alloc::vec![(root, false)];
+            while let Some((index, leaving)) = pending.pop() {
+                if leaving {
+                    active.remove(&index);
+                    completed.insert(index);
+                } else if !completed.contains(&index) {
+                    if !active.insert(index) {
+                        let rules: Vec<_> = self
+                            .rule_index_map
+                            .iter()
+                            .filter(|(_, rule_index)| active.contains(rule_index))
+                            .map(|(path, _)| path.as_str())
+                            .collect();
+                        return Err(CompilerError::General {
+                            message: format!(
+                                "Compile-time recursion detected in rule dependencies: {}",
+                                rules.join(", ")
+                            ),
+                        }
+                        .into());
+                    }
+                    pending.push((index, true));
+                    if let Some(dependencies) = self.rule_dependencies.get(&index) {
+                        pending.extend(dependencies.iter().rev().map(|&child| (child, false)));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn find_module_index_for_rule(&self, rule_ref: &crate::ast::NodeRef<Rule>) -> Result<u32> {
@@ -427,7 +477,7 @@ impl<'a> Compiler<'a> {
             result?;
             compiled_rules.insert(entry.rule_path);
         }
-        Ok(())
+        self.validate_rule_dependencies()
     }
 
     fn compile_worklist_rule(
@@ -1013,6 +1063,21 @@ impl<'a> Compiler<'a> {
         self.reset_rule_definition_registers();
 
         let result_register = self.alloc_register()?;
+        for arg in args {
+            let parameter_register = self.alloc_register()?;
+            if let Expr::Var {
+                value: Value::String(name),
+                ..
+            } = arg.as_ref()
+            {
+                self.add_variable(name, parameter_register);
+            } else {
+                return Err(CompilerError::General {
+                    message: "default function parameters must be variables".to_string(),
+                }
+                .at(arg.span()));
+            }
+        }
         let entry_point =
             u32::try_from(self.program.instructions.len()).map_err(|_| CompilerError::General {
                 message: format!("default entry point for '{rule_path}' exceeds u32"),

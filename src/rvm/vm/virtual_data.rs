@@ -301,7 +301,7 @@ impl RegoVM {
                     .as_u64()
                     .and_then(|index| u16::try_from(index).ok())
                     .ok_or(VmError::InvalidRuleIndex {
-                        rule_index: Value::Number(rule_index_value.clone()),
+                        rule_index: Value::Number(rule_index_value.clone()).into(),
                         pc: self.pc,
                     })?;
                 let suffix = path_values.into_iter().skip(components_consumed).collect();
@@ -353,7 +353,7 @@ impl RegoVM {
                     }],
                     ref value => {
                         return Err(VmError::InvalidRuleTreeEntry {
-                            value: value.clone(),
+                            value: value.clone().into(),
                             pc: self.pc,
                         });
                     }
@@ -375,7 +375,7 @@ impl RegoVM {
             }
             _ => {
                 return Err(VmError::InvalidRuleTreeEntry {
-                    value: current_node.clone(),
+                    value: current_node.clone().into(),
                     pc: self.pc,
                 });
             }
@@ -436,6 +436,10 @@ impl RegoVM {
                         ..
                     },
                 ) => {
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.execution_timer_tick(1)?;
+                    }
                     let cache_capacity = root_path
                         .len()
                         .saturating_add(relative_path.len())
@@ -477,6 +481,7 @@ impl RegoVM {
                 ref mut relative_path,
                 ref mut traversal,
             } => loop {
+                self.memory_check()?;
                 let next_entry = if let Some(cursor_frame) = traversal.last_mut() {
                     match cursor_frame.node {
                         Value::Object(ref object) => {
@@ -530,8 +535,17 @@ impl RegoVM {
                         {
                             self.cache_hits =
                                 self.checked_add_one(self.cache_hits, "cache hits counter")?;
+                            #[cfg(feature = "explanations")]
+                            if self.explain_enabled() {
+                                self.explain_reuse_call(rule_index);
+                                self.execution_timer_tick(1)?;
+                            }
                             if cached_result != Value::Undefined {
-                                Self::set_nested_value_static(result, relative_path, cached_result)?;
+                                Self::set_nested_value_static(
+                                    result,
+                                    relative_path,
+                                    cached_result,
+                                )?;
                             }
                             relative_path.truncate(parent_path_len);
                             continue;

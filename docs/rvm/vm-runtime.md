@@ -210,9 +210,9 @@ By default, the VM allows at most 16 active rule calls that use the native threa
 stack. The next call returns `VmError::RuleCallDepthExceeded`, not undefined or a
 rule default. The VM clears the failed execution's state and can be used again.
 
-The limit applies to run-to-completion calls and synchronous virtual-document
-lookups in either mode, including during resume. Explicit suspendable rule
-frames do not count toward it.
+The limit applies to run-to-completion calls, including synchronous
+virtual-document lookups. Suspendable rule calls and virtual-document lookups
+use explicit frames and do not count toward it, including during resume.
 
 Rust callers can change the per-VM limit with
 `vm.set_max_native_rule_call_depth(max)` and read it with
@@ -224,7 +224,7 @@ The private supported native ceiling is 17. Larger settings are retained by the
 setter, but a synchronous uncached rule evaluation rejects them with
 `RuleCallDepthExceeded { limit: 17, .. }` before entering its body. The configured
 setting is not clamped or reset. Explicit suspendable frames remain independent
-of this setting; synchronous virtual-document lookups still check it.
+of this setting.
 
 This VM resource limit can reject valid, nonrecursive policies. It is separate
 from instruction, time, and memory limits. Depth 16 was tested on Windows in
@@ -284,9 +284,8 @@ checks do not establish a universal host-stack guarantee.
 - An independent unbudgeted VM entry, resume, or native conversion nested inside
   a budgeted callback temporarily selects no usage and restores the caller's
   selector on return or unwind. This does not alter run-to-completion
-  thread-baseline accounting. Initial suspendable failures publish
-  `ExecutionState::Error`; unbudgeted failures retain the legacy register
-  contents.
+  thread-baseline accounting. Propagated suspendable failures publish
+  `ExecutionState::Error` and release execution-owned registers and caches.
 - With `allocator-memory-limits`, each valid initial entry point checks the
   global memory ceiling after setup and validation, immediately before dispatch.
   Per-instruction checks remain throttled, and resume behavior is unchanged.
@@ -402,6 +401,11 @@ Strictly surfaced builtin errors from an ordinary definition are propagated
 before a runtime default can run. Normal guard failures and `Undefined` results
 still follow ordinary/`else` selection, and non-strict builtin errors retain
 their existing suppression-to-`Undefined` behavior.
+Strict builtin errors during fallback evaluation also propagate in both
+execution modes. For example, division by zero inside a default array
+comprehension raises an error in strict mode and produces `[]` in non-strict mode.
+Named default-function parameters retain their call arguments during fallback
+evaluation, including inside comprehensions.
 
 For indexed defaults such as `default values["key"] := value`, the compiler
 collects all defaults for the parent object. `RuleInfo::default_is_indexed`
@@ -410,6 +414,13 @@ not overwrite an object returned by an ordinary rule. Runtime indexed defaults
 are evaluated in policy context like other dynamic defaults; static indexed
 defaults use the same v7 metadata so a serialized program retains merge
 semantics.
+
+The missing-key overlay on a separately defined complete parent object is a
+legacy Regorus extension, not OPA-compatible Rego: OPA rejects complete
+parent/child rule conflicts. For portable policies, define independent child
+documents (for example, `default values.runtime := [x | x := input.items[_]]`
+and `values.ordinary := "defined"`); each child's own default is selected
+independently.
 
 Default-only functions remain in function metadata and can be called by
 qualified path or import alias, but they are not registered as data documents

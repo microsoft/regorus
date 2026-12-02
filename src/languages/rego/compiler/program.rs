@@ -15,7 +15,7 @@ use crate::Rc;
 use crate::Value;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use anyhow::anyhow;

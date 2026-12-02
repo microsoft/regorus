@@ -1096,13 +1096,14 @@ fn dynamic_namespace_selected_package_defaults_follow_normal_rules_in_both_vm_mo
 }
 
 #[test]
-fn dynamic_indexed_defaults_preserve_object_semantics_in_both_vm_modes() -> Result<()> {
+fn dynamic_indexed_defaults_preserve_legacy_parent_overlay_extension() -> Result<()> {
     let entrypoint = "data.probe.values";
     let policy = r#"
         package probe
         default values["constant"] := true
         default values["runtime"] := [item | item := input.items[_]]
         values := {"ordinary": "defined"} if input.include_ordinary
+        values := {"ordinary": "defined"} if input.second_definition
     "#;
 
     let mut compiler_engine = Engine::new();
@@ -1128,6 +1129,10 @@ fn dynamic_indexed_defaults_preserve_object_semantics_in_both_vm_modes() -> Resu
         (
             r#"{"items":["a","b"],"include_ordinary":true}"#,
             r#"{"constant":true,"ordinary":"defined","runtime":["a","b"]}"#,
+        ),
+        (
+            r#"{"items":["c"],"second_definition":true}"#,
+            r#"{"constant":true,"ordinary":"defined","runtime":["c"]}"#,
         ),
         (r#"{"items":[3]}"#, r#"{"constant":true,"runtime":[3]}"#),
     ];
@@ -1157,6 +1162,96 @@ fn dynamic_indexed_defaults_preserve_object_semantics_in_both_vm_modes() -> Resu
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn dynamic_defaults_match_opa_namespace_and_child_documents() -> Result<()> {
+    // Expected values verified with OPA 1.23.0, not just interpreter/VM agreement.
+    let policy = r#"
+        package probe
+        default config.enabled := true
+        default values.constant := true
+        default values.runtime := [item | item := input.items[_]]
+        values.ordinary := "defined" if input.include_ordinary
+        values.runtime := ["override"] if input.override
+        result := [config, values]
+    "#;
+    let entrypoint = "data.probe.result";
+    let mut engine = Engine::new();
+    engine.add_policy("probe.rego".to_string(), policy.to_string())?;
+    let compiled = engine.compile_with_entrypoint(&entrypoint.into())?;
+    let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
+    for (input, expected) in [
+        (
+            r#"{"items":["a","b"],"include_ordinary":true}"#,
+            r#"[{"enabled":true},{"constant":true,"ordinary":"defined","runtime":["a","b"]}]"#,
+        ),
+        (
+            r#"{"items":[3]}"#,
+            r#"[{"enabled":true},{"constant":true,"runtime":[3]}]"#,
+        ),
+        (
+            r#"{"items":[3],"override":true}"#,
+            r#"[{"enabled":true},{"constant":true,"runtime":["override"]}]"#,
+        ),
+    ] {
+        let input = Value::from_json_str(input)?;
+        let expected = Value::from_json_str(expected)?;
+        engine.set_input(input.clone());
+        assert_eq!(engine.eval_rule(entrypoint.to_string())?, expected);
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = RegoVM::new();
+            vm.load_program(program.clone());
+            vm.set_execution_mode(mode);
+            vm.set_input(input.clone());
+            assert_eq!(
+                vm.execute_entry_point_by_name(entrypoint)?,
+                expected,
+                "{mode:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_default_functions_bind_named_arguments() -> Result<()> {
+    let entrypoint = "data.probe.result";
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "lib.rego".to_string(),
+        r#"
+        package lib
+        default pick(x) := [y | y := x]
+        pick(x) := [0] if x == 0
+        default only(x, y) := [[x, y] | true]
+        "#
+        .to_string(),
+    )?;
+    engine.add_policy(
+        "probe.rego".to_string(),
+        r#"
+        package probe
+        result := [data.lib.pick(7), data.lib.pick(0), data.lib.only(3, 4)]
+        "#
+        .to_string(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&entrypoint.into())?;
+    let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
+    // OPA 1.23.0: [[7],[0],[[3,4]]].
+    let expected = Value::from_json_str("[[7],[0],[[3,4]]]")?;
+    assert_eq!(engine.eval_rule(entrypoint.to_string())?, expected);
+    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        assert_eq!(
+            vm.execute_entry_point_by_name(entrypoint)?,
+            expected,
+            "{mode:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1511,40 +1606,40 @@ fn qualified_and_imported_default_only_function_calls_match_interpreter() -> Res
 }
 
 #[test]
-fn dynamic_default_errors_match_ordinary_expression_in_both_builtin_modes() -> Result<()> {
+fn dynamic_default_errors_match_opa_in_both_builtin_modes() -> Result<()> {
     let entrypoint = "data.probe.value";
-    let default_policy = r#"
-        package probe
-        default value := [result | result := 1 / input.divisor]
-    "#;
-    let ordinary_policy = r#"
-        package probe
-        value := [result | result := 1 / input.divisor]
-    "#;
-    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
-        for strict_builtin_errors in [false, true] {
-            let mut outcomes = Vec::new();
-            for policy in [default_policy, ordinary_policy] {
+    let input = Value::from_json_str(r#"{"divisor":0}"#)?;
+    for default_policy in [
+        "package probe\ndefault value := [result | result := 1 / input.divisor]",
+        "package probe\ninner := 1 / input.divisor\ndefault value := [result | result := inner]",
+    ] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            for strict_builtin_errors in [false, true] {
                 let mut engine = Engine::new();
-                engine.add_policy("probe.rego".to_string(), policy.to_string())?;
+                engine.add_policy("probe.rego".to_string(), default_policy.to_string())?;
+                engine.set_strict_builtin_errors(strict_builtin_errors);
+                engine.set_input(input.clone());
                 let compiled = engine.compile_with_entrypoint(&entrypoint.into())?;
                 let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
                 let mut vm = RegoVM::new();
                 vm.load_program(program);
                 vm.set_execution_mode(mode);
                 vm.set_strict_builtin_errors(strict_builtin_errors);
-                vm.set_input(Value::from_json_str(r#"{"divisor":0}"#)?);
-                outcomes.push(vm.execute_entry_point_by_name(entrypoint));
-            }
-
-            match (&outcomes[0], &outcomes[1]) {
-                (Ok(default_value), Ok(ordinary_value)) => {
-                    assert_eq!(default_value, ordinary_value);
+                vm.set_input(input.clone());
+                let actual = vm.execute_entry_point_by_name(entrypoint);
+                let interpreted = engine.eval_rule(entrypoint.to_string());
+                // OPA 1.23.0 reports division by zero in strict mode; otherwise [].
+                if strict_builtin_errors {
+                    assert!(
+                        matches!(actual, Err(VmError::InvalidDivision { .. })),
+                        "{mode:?}: {actual:?}"
+                    );
+                    assert!(interpreted.is_err());
+                } else {
+                    let expected = Value::from_json_str("[]")?;
+                    assert_eq!(actual?, expected, "{mode:?}");
+                    assert_eq!(interpreted?, expected);
                 }
-                (Err(_), Err(_)) => {}
-                (default_result, ordinary_result) => panic!(
-                    "{mode:?}, strict={strict_builtin_errors}: default outcome {default_result:?} differs from ordinary outcome {ordinary_result:?}"
-                ),
             }
         }
     }

@@ -183,3 +183,42 @@ cases:
         args: "#undefined"
         value: "invoked-with-undefined"
     want_result: ["invoked-with-undefined"]
+
+  - note: named_default_function_parameters_survive_host_await_rtc
+    data: {}
+    input: {}
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    modules:
+      - |
+        package demo
+        default pick(x, y) := [[response, y] |
+          response := __builtin_host_await(x, "named-default")
+        ]
+        pick(x, y) := [] if false
+        result := pick("request", 9)
+    query: data.demo.result
+    host_await_responses:
+      - id: "named-default"
+        value: 7
+    want_result: [[7, 9]]
+
+  - note: named_default_function_parameters_survive_host_await_suspendable
+    data: {}
+    input: {}
+    skip_interpreter: true
+    execution_mode: suspendable
+    modules:
+      - |
+        package demo
+        default pick(x, y) := [[response, y] |
+          response := __builtin_host_await(x, "named-default")
+        ]
+        pick(x, y) := [] if false
+        result := pick("request", 9)
+    query: data.demo.result
+    host_await_responses_suspendable:
+      - id: "named-default"
+        args: "request"
+        value: 7
+    want_result: [[7, 9]]

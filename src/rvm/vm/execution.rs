@@ -867,10 +867,10 @@ impl RegoVM {
                 continue;
             };
 
-            // A strict builtin failure belongs to the active body whose
-            // runtime default would otherwise absorb it. Inner function/rule
-            // frames without defaults must not hide an outer default-bearing
-            // body; a failure while evaluating any default remains suppressed.
+            // Nested frames must not suppress a strict fallback error.
+            if matches!(data.phase, RuleFramePhase::ExecutingDefault) {
+                return true;
+            }
             if !matches!(data.phase, RuleFramePhase::ExecutingBody) {
                 return false;
             }

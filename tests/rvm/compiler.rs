@@ -931,12 +931,18 @@ fn dynamic_default_dependency_cycles_use_the_existing_recursion_check() -> anyho
         .to_string(),
     )?;
     let compiled = engine.compile_with_entrypoint(&Rc::from("data.test.a"))?;
-    let error = Compiler::compile_from_policy(&compiled, &["data.test.a"])
-        .expect_err("cyclic default dependencies should be rejected");
-    assert!(
-        error.to_string().contains("recursion"),
-        "unexpected cycle diagnostic: {error}"
-    );
+    for entry_points in [
+        vec!["data.test.a"],
+        vec!["data.test.a", "data.test.b"],
+        vec!["data.test.b", "data.test.a"],
+    ] {
+        let error = Compiler::compile_from_policy(&compiled, &entry_points)
+            .expect_err("cyclic default dependencies should be rejected");
+        assert!(
+            error.to_string().contains("recursion"),
+            "unexpected cycle diagnostic: {error}"
+        );
+    }
     Ok(())
 }
 

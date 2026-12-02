@@ -60,26 +60,8 @@ impl RegoVM {
     }
 
     /// Release run state after a propagated suspendable execution error.
-    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
-        let had_active_memory_budget = self.active_memory_budget_config.is_some();
-        self.release_previous_execution_state();
-        if had_active_memory_budget {
-            self.finish_active_memory_budget_execution();
-        }
-        self.execution_state = ExecutionState::Error {
-            error: error.clone(),
-        };
-        error
-    }
-
-    #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
-    pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
-        self.release_previous_execution_state();
-        self.execution_state = ExecutionState::Error {
-            error: error.clone(),
-        };
-        error
+        self.fail_run_to_completion(error)
     }
 
     pub(super) fn initialize_execution_state(&mut self) {

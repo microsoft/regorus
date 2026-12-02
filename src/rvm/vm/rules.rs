@@ -108,11 +108,9 @@ impl RegoVM {
                 continue;
             };
 
-            // The active definition index is advanced to definitions.len()
-            // while executing this rule's default expression. Such errors
-            // retain the existing default-phase suppression behavior.
+            // Strict errors in a fallback must escape nested rule frames too.
             if context.current_definition_index >= rule_info.definitions.len() {
-                return false;
+                return true;
             }
             if rule_info.default_entry_point.is_some() {
                 return true;
@@ -145,6 +143,7 @@ impl RegoVM {
         rule_definitions: &[Vec<u32>],
         rule_info: &RuleInfo,
         function_call_params: Option<&FunctionCallParams>,
+        #[cfg(feature = "explanations")] call: Option<u64>,
     ) -> Result<(Value, bool)> {
         let mut first_successful_result: Option<Value> = None;
         let mut rule_failed_due_to_inconsistency = false;
@@ -341,18 +340,33 @@ impl RegoVM {
             && matches!(rule_info.rule_type, RuleType::Complete);
         if can_apply_indexed_default || can_apply_complete_default {
             if let Some(default_entry_point) = rule_info.default_entry_point {
+                self.registers
+                    .resize(num_retained_registers, Value::Undefined);
                 self.registers.resize(num_registers, Value::Undefined);
-                self.registers.fill(Value::Undefined);
+                self.set_register(result_reg, Value::Undefined)?;
+                self.loop_stack.clear();
+                self.comprehension_stack.clear();
                 if let Some(context) = self.call_rule_stack.last_mut() {
                     context.current_definition_index = rule_definitions.len();
                     context.current_body_index = 0;
                 }
                 match self.jump_to(default_entry_point) {
-                    Ok(value) if rule_info.default_is_indexed => {
-                        Self::merge_indexed_defaults(&mut final_result, value);
+                    Ok(value) => {
+                        #[cfg(feature = "explanations")]
+                        if self.explain_enabled() && value != Value::Undefined {
+                            self.explain_call_default(call);
+                        }
+                        if rule_info.default_is_indexed {
+                            Self::merge_indexed_defaults(&mut final_result, value);
+                        } else {
+                            final_result = value;
+                        }
                     }
-                    Ok(value) => final_result = value,
-                    Err(error) if Self::is_fatal_vm_error(&error) => {
+                    Err(error)
+                        if self.is_fatal_vm_error(&error)
+                            || (self.strict_builtin_errors
+                                && Self::is_strictly_surfaced_builtin_error(&error)) =>
+                    {
                         self.restore_rule_state(
                             &mut previous_loop_stack,
                             &mut previous_comprehension_stack,
@@ -368,6 +382,10 @@ impl RegoVM {
                     .get(usize::from(default_literal_index))
                     .cloned()
                 {
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_call_default(call);
+                    }
                     if rule_info.default_is_indexed {
                         Self::merge_indexed_defaults(&mut final_result, value);
                     } else {
@@ -544,6 +562,8 @@ impl RegoVM {
             &rule_definitions,
             &rule_info,
             function_call_params,
+            #[cfg(feature = "explanations")]
+            call,
         );
 
         let call_context = self.call_rule_stack.pop();
@@ -959,8 +979,10 @@ impl RegoVM {
                 let register_count = frame_data
                     .num_registers
                     .max(frame_data.num_retained_registers);
+                self.registers
+                    .resize(frame_data.num_retained_registers, Value::Undefined);
                 self.registers.resize(register_count, Value::Undefined);
-                self.registers.fill(Value::Undefined);
+                self.set_register(frame_data.result_reg, Value::Undefined)?;
                 if let Some(ctx) = self.call_rule_stack.last_mut() {
                     ctx.current_definition_index = frame_data.total_definitions;
                     ctx.current_body_index = 0;
@@ -1040,8 +1062,7 @@ impl RegoVM {
                     // skip remaining definitions.
                     if rule_info.early_exit_on_first_success {
                         frame_data.current_definition_index = frame_data.total_definitions;
-                        frame_data.phase = RuleFramePhase::Finalizing;
-                        return Ok(None);
+                        return self.rule_frame_schedule_segment(frame_data, rule_info);
                     }
                 }
             }
@@ -1264,6 +1285,10 @@ impl RegoVM {
                     .get(usize::from(frame_data.result_reg))
                     .cloned()
                     .unwrap_or(Value::Undefined);
+                #[cfg(feature = "explanations")]
+                if self.explain_enabled() && result != Value::Undefined {
+                    self.explain_call_default(frame_data.explain_call);
+                }
                 if let Some(mut base) = frame_data.default_base_result.take() {
                     Self::merge_indexed_defaults(&mut base, result);
                     frame_data.accumulated_result = Some(base);
