@@ -264,10 +264,8 @@ cases:
     query: data.test.value
     want_result: 42
 
-  # A strict builtin error in a rule body fails only that body, so the RVM
-  # falls back to the default. The interpreter raises the error instead.
-  - note: default_rule_strict_builtin_error_fails_body
-    skip_interpreter: true
+  # Strict builtin errors propagate instead of selecting defaults or other bodies.
+  - note: default_rule_strict_builtin_error_propagates
     strict_builtin_errors: true
     data: {}
     input: {"x": 5}
@@ -277,10 +275,9 @@ cases:
         default allow := false
         allow if startswith(input.x, "a")
     query: data.test.allow
-    want_result: false
+    want_error: "expects string argument"
 
-  - note: default_rule_strict_builtin_error_other_body_holds
-    skip_interpreter: true
+  - note: default_rule_strict_builtin_error_prevents_other_body
     strict_builtin_errors: true
     data: {}
     input: {"x": 5}
@@ -291,4 +288,4 @@ cases:
         allow if startswith(input.x, "a")
         allow if input.x == 5
     query: data.test.allow
-    want_result: true
+    want_error: "expects string argument"
