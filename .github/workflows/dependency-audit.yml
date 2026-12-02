@@ -3,7 +3,7 @@ name: Dependency Audits
 on:
   pull_request:
   push:
-    branches: ["main"]
+    branches: ["main", "release/0.10"]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:

@@ -13,10 +13,10 @@ name: rust-clippy analyze
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
   pull_request:
     # The branches below must be a subset of the branches above
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
   workflow_dispatch:
   schedule:
     # Run at 8:00 AM every day

@@ -5,9 +5,9 @@ name: bindings/csharp
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "release/0.10" ]
   schedule:
     # Run at 8:00 AM every day
     - cron: "0 8 * * *"
