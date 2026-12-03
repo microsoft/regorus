@@ -34,6 +34,10 @@ pub enum VmError {
     #[error("Execution exceeded memory limit (usage={usage} bytes, limit={limit} bytes, pc={pc})")]
     MemoryLimitExceeded { usage: u64, limit: u64, pc: usize },
 
+    /// A history rule exceeded a construction budget or one event's atomic-test budget.
+    #[error("History rule exceeded rlimit (used={used}, limit={limit}, pc={pc})")]
+    ResourceLimitExceeded { used: u64, limit: u64, pc: usize },
+
     #[error(
         "Execution exceeded memory budget (usage={usage} bytes, budget={budget} bytes, pc={pc})"
     )]
@@ -44,6 +48,41 @@ pub enum VmError {
 
     #[error("Compiled regex exceeded size limit ({limit} bytes, pc={pc})")]
     RegexSizeLimitExceeded { limit: usize, pc: usize },
+
+    #[error("history_step requires the `history` feature (pc={pc})")]
+    HistoryFeatureDisabled { pc: usize },
+
+    /// Typed native history failures are never ordinary rule failures.
+    #[cfg(feature = "history")]
+    #[error("{source} (pc={pc})")]
+    History {
+        source: crate::languages::history_table::HistoryError,
+        pc: usize,
+    },
+
+    #[cfg(feature = "history")]
+    #[error("History attachment and typed input are required (pc={pc})")]
+    HistoryContextMissing { pc: usize },
+
+    #[cfg(feature = "history")]
+    #[error("History execution is active (pc={pc})")]
+    HistoryExecutionActive { pc: usize },
+
+    #[cfg(feature = "history")]
+    #[error("history_step params index {index} out of bounds (pc={pc})")]
+    InvalidHistoryStepParams { index: u16, pc: usize },
+
+    #[cfg(feature = "history")]
+    #[error("History table index {index} out of bounds (pc={pc})")]
+    InvalidHistoryTableIndex { index: u16, pc: usize },
+
+    #[cfg(feature = "history")]
+    #[error("History table {table} rule index {rule} out of bounds (pc={pc})")]
+    InvalidHistoryRuleIndex { table: u16, rule: u16, pc: usize },
+
+    #[cfg(feature = "history")]
+    #[error("history_step batch_size {batch_size} must be greater than zero (pc={pc})")]
+    InvalidHistoryBatchSize { batch_size: u32, pc: usize },
 
     #[error("Value serialization exceeds {limit} nested containers (pc={pc})")]
     SerializationDepthExceeded { limit: usize, pc: usize },
@@ -348,11 +387,27 @@ impl core::fmt::Debug for VmError {
             Self::InstructionLimitExceeded { .. } => "InstructionLimitExceeded",
             Self::TimeLimitExceeded { .. } => "TimeLimitExceeded",
             Self::MemoryLimitExceeded { .. } => "MemoryLimitExceeded",
+            Self::ResourceLimitExceeded { .. } => "ResourceLimitExceeded",
             Self::MemoryBudgetExceeded { .. } => "MemoryBudgetExceeded",
             Self::MemoryBudgetUnsupportedInSuspendableExecution { .. } => {
                 "MemoryBudgetUnsupportedInSuspendableExecution"
             }
             Self::RegexSizeLimitExceeded { .. } => "RegexSizeLimitExceeded",
+            Self::HistoryFeatureDisabled { .. } => "HistoryFeatureDisabled",
+            #[cfg(feature = "history")]
+            Self::History { .. } => "History",
+            #[cfg(feature = "history")]
+            Self::HistoryContextMissing { .. } => "HistoryContextMissing",
+            #[cfg(feature = "history")]
+            Self::HistoryExecutionActive { .. } => "HistoryExecutionActive",
+            #[cfg(feature = "history")]
+            Self::InvalidHistoryStepParams { .. } => "InvalidHistoryStepParams",
+            #[cfg(feature = "history")]
+            Self::InvalidHistoryTableIndex { .. } => "InvalidHistoryTableIndex",
+            #[cfg(feature = "history")]
+            Self::InvalidHistoryRuleIndex { .. } => "InvalidHistoryRuleIndex",
+            #[cfg(feature = "history")]
+            Self::InvalidHistoryBatchSize { .. } => "InvalidHistoryBatchSize",
             Self::SerializationDepthExceeded { .. } => "SerializationDepthExceeded",
             Self::LiteralIndexOutOfBounds { .. } => "LiteralIndexOutOfBounds",
             Self::RegisterNotObject { .. } => "RegisterNotObject",
@@ -440,6 +495,29 @@ impl core::fmt::Display for SuspendDiagnostic<'_> {
     }
 }
 
+impl VmError {
+    pub(super) const fn from_limit(error: crate::LimitError, pc: usize) -> Self {
+        use crate::LimitError;
+        match error {
+            LimitError::TimeLimitExceeded { elapsed, limit } => {
+                Self::TimeLimitExceeded { elapsed, limit, pc }
+            }
+            LimitError::MemoryLimitExceeded { usage, limit } => {
+                Self::MemoryLimitExceeded { usage, limit, pc }
+            }
+            LimitError::ResourceLimitExceeded { used, limit } => {
+                Self::ResourceLimitExceeded { used, limit, pc }
+            }
+            LimitError::RegexSizeLimitExceeded { limit } => {
+                Self::RegexSizeLimitExceeded { limit, pc }
+            }
+            LimitError::SerializationDepthExceeded { limit } => {
+                Self::SerializationDepthExceeded { limit, pc }
+            }
+        }
+    }
+}
+
 impl From<anyhow::Error> for VmError {
     fn from(err: anyhow::Error) -> Self {
         // Preserve LimitError identity so that resource-limit violations are
@@ -448,28 +526,7 @@ impl From<anyhow::Error> for VmError {
         // The error message itself (which includes the limit value) provides
         // sufficient diagnostic information for users.
         if let Some(limit_err) = err.downcast_ref::<crate::LimitError>() {
-            return match *limit_err {
-                crate::LimitError::TimeLimitExceeded { elapsed, limit } => {
-                    VmError::TimeLimitExceeded {
-                        elapsed,
-                        limit,
-                        pc: 0,
-                    }
-                }
-                crate::LimitError::MemoryLimitExceeded { usage, limit } => {
-                    VmError::MemoryLimitExceeded {
-                        usage,
-                        limit,
-                        pc: 0,
-                    }
-                }
-                crate::LimitError::RegexSizeLimitExceeded { limit } => {
-                    VmError::RegexSizeLimitExceeded { limit, pc: 0 }
-                }
-                crate::LimitError::SerializationDepthExceeded { limit } => {
-                    VmError::SerializationDepthExceeded { limit, pc: 0 }
-                }
-            };
+            return Self::from_limit(*limit_err, 0);
         }
         if let Some(overflow) = err.downcast_ref::<crate::number::NumericOverflowError>() {
             return VmError::NumericOverflow {
