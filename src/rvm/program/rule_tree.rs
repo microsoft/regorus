@@ -40,6 +40,31 @@ impl Program {
         Ok(())
     }
 
+    pub(crate) fn add_rule_to_tree_values(
+        &mut self,
+        path: &[Value],
+        rule_name: Value,
+        rule_index: usize,
+    ) -> AnyResult<()> {
+        if path.len() >= Program::MAX_PATH_DEPTH {
+            return Err(anyhow::anyhow!(
+                "Rule path depth exceeds maximum ({} >= {})",
+                path.len(),
+                Program::MAX_PATH_DEPTH
+            ));
+        }
+
+        let capacity = path.len().checked_add(1).unwrap_or(path.len());
+        let mut full_path = Vec::with_capacity(capacity);
+        full_path.extend(path.iter().cloned());
+        full_path.push(rule_name);
+
+        let target = self.rule_tree.make_or_get_value_mut_values(&full_path)?;
+        *target = Value::Number(rule_index.into());
+
+        Ok(())
+    }
+
     /// Check for conflicts between rule tree and data
     /// Returns an error if any rule path conflicts with data paths
     pub fn check_rule_data_conflicts(&self, data: &Value) -> Result<(), crate::rvm::vm::VmError> {
@@ -78,55 +103,57 @@ impl Program {
         match *rule_tree {
             Value::Object(ref rule_obj) => {
                 for (key, rule_value) in rule_obj.iter() {
-                    if let Value::String(ref key_str) = *key {
-                        current_path.push(key_str.to_string());
+                    let key_label = match *key {
+                        Value::String(ref key_str) => key_str.to_string(),
+                        _ => key.to_string(),
+                    };
+                    current_path.push(key_label);
 
-                        let data_value = &data[key];
+                    let data_value = &data[key];
 
-                        match *rule_value {
-                            Value::Number(_) => {
-                                if data_value != &Value::Undefined {
-                                    return Err(crate::rvm::vm::VmError::RuleDataConflict {
-                                        message: format!(
+                    match *rule_value {
+                        Value::Number(_) => {
+                            if data_value != &Value::Undefined {
+                                return Err(crate::rvm::vm::VmError::RuleDataConflict {
+                                    message: format!(
                                             "Conflict: rule defines path '{}' but data also provides this path",
                                             current_path.join("."),
                                         ),
                                         pc: 0,
                                     });
-                                }
                             }
-                            Value::Object(_) => {
-                                if let Value::Object(_) = *data_value {
-                                    Self::check_conflicts_recursive(
-                                        rule_value,
-                                        data_value,
-                                        current_path,
-                                    )?;
-                                } else if data_value != &Value::Undefined
-                                    && Self::contains_rule(rule_value)
-                                {
-                                    return Err(crate::rvm::vm::VmError::RuleDataConflict {
+                        }
+                        Value::Object(_) => {
+                            if let Value::Object(_) = *data_value {
+                                Self::check_conflicts_recursive(
+                                    rule_value,
+                                    data_value,
+                                    current_path,
+                                )?;
+                            } else if data_value != &Value::Undefined
+                                && Self::contains_rule(rule_value)
+                            {
+                                return Err(crate::rvm::vm::VmError::RuleDataConflict {
                                         message: format!(
                                             "Conflict: rule defines subpaths under '{}' but data provides a non-object value at this path",
                                             current_path.join("."),
                                         ),
                                         pc: 0,
                                     });
-                                }
-                            }
-                            _ => {
-                                return Err(crate::rvm::vm::VmError::RuleDataConflict {
-                                    message: format!(
-                                        "Invalid rule tree structure at path '{}'",
-                                        current_path.join("."),
-                                    ),
-                                    pc: 0,
-                                });
                             }
                         }
-
-                        current_path.pop();
+                        _ => {
+                            return Err(crate::rvm::vm::VmError::RuleDataConflict {
+                                message: format!(
+                                    "Invalid rule tree structure at path '{}'",
+                                    current_path.join("."),
+                                ),
+                                pc: 0,
+                            });
+                        }
                     }
+
+                    current_path.pop();
                 }
             }
             _ => {

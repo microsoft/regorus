@@ -32,6 +32,22 @@ Depth errors and typed resource-limit errors are preserved across parsing
 fallbacks. These limits are separate from host `Value` limits and RVM rule-call
 limits; they are not a guarantee for arbitrary native stack sizes.
 
+## Namespace and scalar path components
+
+`package` and `import` paths (`path-ref`) accept only identifier components and
+quoted string bracket components (`package a["1.0.0"]`, `import data.a["b.c"]`).
+Numeric, boolean, and null bracket components are rejected in `package` and
+`import` declarations.
+
+Ref-head rules, `with` targets (`with-target-ref`), and rule entrypoints preserve
+typed scalar key identity:
+- `1`, `"1"`, `true`, `"true"`, `false`, `"false"`, `null`, and `"null"` are
+  distinct keys.
+- Numerically equal literals (`1`, `1.0`, `1e0`; `10`, `1e1`; `0`, `-0.0`) share
+  the same numeric key identity.
+- Lookups into `data` do not implicitly coerce numeric selectors to string
+  package keys (for example, `data.graph[1]` does not resolve `package graph["1"]`).
+
 ```ebnf
 
 module           ::= package  imports rule*
@@ -39,6 +55,9 @@ package          ::= 'package' path-ref
 imports          ::= ( 'import' path-ref ( 'as' var )? )*
 path-ref         ::= path-ref NO_WS '.' NO_WS IDENT
                  | path-ref NO_WS '[' STRING ']'
+                 | IDENT
+with-target-ref  ::= with-target-ref NO_WS '.' NO_WS IDENT
+                 | with-target-ref NO_WS '[' ( STRING | NUMBER | 'true' | 'false' | 'null' ) ']'
                  | IDENT
 rule             ::= default-rule
                  | spec-rule
@@ -72,7 +91,7 @@ assign-op        ::= '=' | ':='
 query            ::= literal-stmt ( sep  literal-stmt )*
 sep              ::= ';' | '\n' | '\r\n'
 literal-stmt     ::= literal with-modifiers
-with-modifiers   ::= ( 'with' path-ref 'as' in-expr )*
+with-modifiers   ::= ( 'with' with-target-ref 'as' in-expr )*
 literal          ::= some
                  | every
                  | expr
