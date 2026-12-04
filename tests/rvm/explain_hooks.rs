@@ -1306,21 +1306,48 @@ r := [f(input.a[0],input.a[1],input.a[2]), f(input.b[0],input.b[1],input.b[2])]
 
 #[test]
 fn invocation_cache_reuse_preserves_original_identity_and_result_source() {
-    for (definition, source, input) in [
-        ("default p := false", CallResultSource::Default, "{}"),
+    for (definition, source, input, expected) in [
+        (
+            "default p := false",
+            CallResultSource::Default,
+            "{}",
+            "false",
+        ),
         (
             "default p := false\np if input.x",
             CallResultSource::Default,
             r#"{"x":false}"#,
+            "false",
         ),
-        ("p := input.x", CallResultSource::Body, r#"{"x":false}"#),
+        (
+            "default p := [x | x := input.fallback]",
+            CallResultSource::Default,
+            r#"{"fallback":false}"#,
+            "[false]",
+        ),
+        (
+            "default p := [x | x := input.fallback]\np if input.x",
+            CallResultSource::Default,
+            r#"{"x":false,"fallback":false}"#,
+            "[false]",
+        ),
+        (
+            "p := input.x",
+            CallResultSource::Body,
+            r#"{"x":false}"#,
+            "false",
+        ),
     ] {
         let policy = format!("package t\n{definition}\nr := [p,p]\n");
         let r = run(&policy, "data.t.r", input);
-        assert_eq!(r.result.as_ref().unwrap(), &v("[false,false]"));
+        let expected = v(expected);
+        assert_eq!(
+            r.result.as_ref().unwrap(),
+            &Value::from(vec![expected.clone(), expected.clone()])
+        );
         let ids = r.call_ids("data.t.p");
         assert_eq!(ids.len(), 1);
-        assert_eq!(r.call_end(ids[0]), (Some(source), Some(Value::Bool(false))));
+        assert_eq!(r.call_end(ids[0]), (Some(source), Some(expected)));
         let uses: Vec<_> = r
             .calls
             .iter()
@@ -1499,7 +1526,7 @@ fn invocation_subtree_cache_reuse_late_recorder_preserves_unknown_identity() {
 }
 
 #[test]
-fn invocation_mixed_mode_error_keeps_terminal_events_for_every_started_call() {
+fn invocation_virtual_lookup_keeps_terminal_events_for_every_started_call() {
     let mut engine = Engine::new();
     for (name, policy) in [
         (
@@ -1533,11 +1560,7 @@ fn invocation_mixed_mode_error_keeps_terminal_events_for_every_started_call() {
             format!("{baseline:?}"),
             "{mode:?}: invocation bookkeeping changed evaluation behavior"
         );
-        if mode == ExecutionMode::RunToCompletion {
-            assert_eq!(result.as_ref().unwrap(), &v("1"));
-        }
-        // Mixed-mode evaluation can already fail. Replacing the program must
-        // terminate any remaining captured invocations without losing one.
+        assert_eq!(result.as_ref().unwrap(), &v("1"));
         vm.load_program(program.clone());
         let calls = fixture.calls();
         assert!(
@@ -1566,29 +1589,27 @@ fn invocation_mixed_mode_error_keeps_terminal_events_for_every_started_call() {
         ended.sort_unstable();
         assert_eq!(
             ended, started,
-            "{mode:?}: invocation events were lost before error/reset cleanup; result={result:?}, calls={calls:?}"
+            "{mode:?}: invocation events were lost before reset; calls={calls:?}"
         );
-        if mode == ExecutionMode::Suspendable {
-            let child = calls
-                .iter()
-                .find_map(|record| match record {
-                    CallRecord::Start(_, event)
-                        if program.rule_infos[usize::from(event.rule_index)].name
-                            == "data.helpers.f" =>
-                    {
-                        Some(event.call_instance)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            assert!(
-                calls.iter().any(|record| matches!(
-                    record, CallRecord::End(context, None, None)
-                        if context.call_instance == Some(child)
-                )),
-                "pending helper must abort, not fabricate completion: {calls:?}"
-            );
-        }
+        let child = calls
+            .iter()
+            .find_map(|record| match record {
+                CallRecord::Start(_, event)
+                    if program.rule_infos[usize::from(event.rule_index)].name
+                        == "data.helpers.f" =>
+                {
+                    Some(event.call_instance)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            calls.iter().any(|record| matches!(
+                record, CallRecord::End(context, Some(CallResultSource::Body), Some(value))
+                    if context.call_instance == Some(child) && *value == v("1")
+            )),
+            "{mode:?}: helper must complete successfully: {calls:?}"
+        );
     }
 }
 
