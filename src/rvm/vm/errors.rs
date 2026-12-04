@@ -174,6 +174,12 @@ pub enum VmError {
     #[error("Builtin function not resolved: {} (pc={pc})", bounded(format_args!("{name}")))]
     BuiltinNotResolved { name: String, pc: usize },
 
+    #[error("Builtin '{name}' is disabled (pc={pc})")]
+    BuiltinDisabled { name: String, pc: usize },
+
+    #[error("Cannot change builtin policy while the VM is running or suspended (pc={pc})")]
+    BuiltinPolicyChangeWhileExecuting { pc: usize },
+
     #[error("Cannot add {left:?} and {right:?} (pc={pc})")]
     InvalidAddition {
         left: DiagnosticValue,
@@ -376,6 +382,8 @@ impl core::fmt::Debug for VmError {
             Self::InvalidRuleTreeEntry { .. } => "InvalidRuleTreeEntry",
             Self::BuiltinArgumentMismatch { .. } => "BuiltinArgumentMismatch",
             Self::BuiltinNotResolved { .. } => "BuiltinNotResolved",
+            Self::BuiltinDisabled { .. } => "BuiltinDisabled",
+            Self::BuiltinPolicyChangeWhileExecuting { .. } => "BuiltinPolicyChangeWhileExecuting",
             Self::InvalidAddition { .. } => "InvalidAddition",
             Self::InvalidSubtraction { .. } => "InvalidSubtraction",
             Self::InvalidMultiplication { .. } => "InvalidMultiplication",
