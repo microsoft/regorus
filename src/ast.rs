@@ -1016,6 +1016,7 @@ pub enum Rule {
     Default {
         span: Span,
         refr: Ref<Expr>,
+        is_function: bool,
         args: Vec<Ref<Expr>>,
         op: AssignOp,
         value: Ref<Expr>,

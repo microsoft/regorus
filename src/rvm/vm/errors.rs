@@ -174,6 +174,13 @@ pub enum VmError {
     #[error("Builtin function not resolved: {} (pc={pc})", bounded(format_args!("{name}")))]
     BuiltinNotResolved { name: String, pc: usize },
 
+    #[error("Function expects exactly {expected} arguments, got {actual} (pc={pc})")]
+    FunctionArgumentMismatch {
+        expected: u32,
+        actual: usize,
+        pc: usize,
+    },
+
     #[error("Cannot add {left:?} and {right:?} (pc={pc})")]
     InvalidAddition {
         left: DiagnosticValue,
@@ -237,6 +244,9 @@ pub enum VmError {
 
     #[error("numeric overflow in {operation} (pc={pc})")]
     NumericOverflow { operation: &'static str, pc: usize },
+
+    #[error("Strict builtin error: {} (pc={pc})", bounded(format_args!("{message}")))]
+    StrictBuiltinError { message: String, pc: usize },
 
     #[error("Entry point index {index} out of bounds (max: {max_index}, pc={pc})")]
     InvalidEntryPointIndex {
@@ -375,6 +385,7 @@ impl core::fmt::Debug for VmError {
             Self::InvalidRuleIndex { .. } => "InvalidRuleIndex",
             Self::InvalidRuleTreeEntry { .. } => "InvalidRuleTreeEntry",
             Self::BuiltinArgumentMismatch { .. } => "BuiltinArgumentMismatch",
+            Self::FunctionArgumentMismatch { .. } => "FunctionArgumentMismatch",
             Self::BuiltinNotResolved { .. } => "BuiltinNotResolved",
             Self::InvalidAddition { .. } => "InvalidAddition",
             Self::InvalidSubtraction { .. } => "InvalidSubtraction",
@@ -387,6 +398,7 @@ impl core::fmt::Debug for VmError {
             Self::AssertionFailed { .. } => "AssertionFailed",
             Self::RuleDataConflict { .. } => "RuleDataConflict",
             Self::ArithmeticError { .. } => "ArithmeticError",
+            Self::StrictBuiltinError { .. } => "StrictBuiltinError",
             Self::NumericOverflow { .. } => "NumericOverflow",
             Self::InvalidEntryPointIndex { .. } => "InvalidEntryPointIndex",
             Self::EntryPointNotFound { .. } => "EntryPointNotFound",
