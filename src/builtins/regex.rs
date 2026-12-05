@@ -140,9 +140,7 @@ impl GlobToken {
             GlobKind::Set(ref a) => match other.kind {
                 GlobKind::Dot => true,
                 GlobKind::Char(c) => Self::set_has(a, c),
-                GlobKind::Set(ref b) => a
-                    .iter()
-                    .any(|&(alo, ahi)| b.iter().any(|&(blo, bhi)| alo <= bhi && blo <= ahi)),
+                GlobKind::Set(ref b) => Self::sets_overlap(a, b),
             },
         }
     }
@@ -150,6 +148,24 @@ impl GlobToken {
     fn set_has(set: &[(u32, u32)], c: char) -> bool {
         let c = u32::from(c);
         set.iter().any(|&(lo, hi)| lo <= c && c <= hi)
+    }
+
+    /// Whether two sets share a code point. Both are sorted, non-overlapping
+    /// range lists (see `glob_normalize`), so one two-pointer pass decides it.
+    fn sets_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while let (Some(&(alo, ahi)), Some(&(blo, bhi))) = (a.get(i), b.get(j)) {
+            if alo <= bhi && blo <= ahi {
+                return true;
+            }
+            // The range that ends first cannot meet any later range of the other set.
+            if ahi < bhi {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        false
     }
 }
 
@@ -196,7 +212,14 @@ fn glob_next_set(index: usize, input: &[char]) -> Result<(usize, GlobKind)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut prev: Option<char> = None;
     let mut cur = index;
+    let mut scanned: usize = 0;
     loop {
+        scanned = scanned.saturating_add(1);
+        if scanned & 1023 == 0 {
+            // A single set can hold any number of ranges, so the set loop
+            // checks memory itself rather than waiting for the token cap.
+            enforce_limit()?;
+        }
         let (next, r, escaped) = match glob_next_rune(cur, input)? {
             GlobRune::End => {
                 return Err(glob_error(input, cur, "found [ without matching ]"));
@@ -311,10 +334,11 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
             }
         }
         tokens.push(GlobToken { kind, flag });
+        // Reject as soon as the cap is passed, before more tokens are built.
+        if tokens.len() > GLOB_MAX_TOKENS {
+            bail!("regex.globs_match: a glob may have at most {GLOB_MAX_TOKENS} tokens");
+        }
         index = next;
-    }
-    if tokens.len() > GLOB_MAX_TOKENS {
-        bail!("regex.globs_match: a glob may have at most {GLOB_MAX_TOKENS} tokens");
     }
     Ok(glob_simplify(tokens))
 }
@@ -747,4 +771,43 @@ fn regex_template_match(
 
     // Ensure that ending literal matches.
     Ok(Value::Bool(template == value))
+}
+
+#[cfg(test)]
+mod sets_overlap_tests {
+    use super::GlobToken;
+    use crate::{vec, Vec};
+
+    #[test]
+    fn sets_overlap_matches_brute_force() {
+        // Sorted, non-overlapping range lists, as glob_normalize produces.
+        type Case<'a> = (&'a [(u32, u32)], &'a [(u32, u32)], bool);
+        let cases: &[Case] = &[
+            (&[(1, 3)], &[(4, 6)], false),
+            (&[(1, 3)], &[(3, 6)], true),
+            (&[(1, 3), (10, 12)], &[(4, 9)], false),
+            (&[(1, 3), (10, 12)], &[(4, 10)], true),
+            (&[(5, 5)], &[(1, 2), (5, 5)], true),
+            (&[], &[(1, 2)], false),
+        ];
+        for &(a, b, want) in cases {
+            assert_eq!(GlobToken::sets_overlap(a, b), want, "a={a:?} b={b:?}");
+            assert_eq!(
+                GlobToken::sets_overlap(b, a),
+                want,
+                "swapped a={a:?} b={b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sets_overlap_handles_many_alternating_ranges() {
+        // 2048 disjoint ranges each; the old nested scan did 4M comparisons here.
+        let a: Vec<(u32, u32)> = (0..2_048_u32).map(|i| (i * 4, i * 4)).collect();
+        let b: Vec<(u32, u32)> = (0..2_048_u32).map(|i| (i * 4 + 2, i * 4 + 2)).collect();
+        assert!(!GlobToken::sets_overlap(&a, &b));
+        let c: Vec<(u32, u32)> = vec![(8001, 8001)];
+        assert!(!GlobToken::sets_overlap(&a, &c));
+        assert!(GlobToken::sets_overlap(&a, &[(8000, 8000), (4, 4)]));
+    }
 }
