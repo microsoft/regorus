@@ -336,7 +336,10 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
         tokens.push(GlobToken { kind, flag });
         // Reject as soon as the cap is passed, before more tokens are built.
         if tokens.len() > GLOB_MAX_TOKENS {
-            bail!("regex.globs_match: a glob may have at most {GLOB_MAX_TOKENS} tokens");
+            return Err(GlobLimitExceeded(format!(
+                "regex.globs_match: a glob may have at most {GLOB_MAX_TOKENS} tokens"
+            ))
+            .into());
         }
         index = next;
     }
@@ -411,6 +414,10 @@ fn glob_trim<'a>(
 /// stack depth.
 const GLOB_MAX_TOKENS: usize = 256;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct GlobLimitExceeded(String);
+
 /// Work allowed for one `regex.globs_match` call. The search backtracks and
 /// can take exponential time on adversarial globs, so it is cut off here.
 const GLOB_STEP_LIMIT: usize = 1_000_000;
@@ -424,7 +431,10 @@ impl GlobBudget {
     fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > GLOB_STEP_LIMIT {
-            bail!("regex.globs_match: the globs are too complex to compare");
+            return Err(GlobLimitExceeded(
+                "regex.globs_match: the globs are too complex to compare".into(),
+            )
+            .into());
         }
         if self.steps & 1023 == 0 {
             enforce_limit()?;
@@ -542,7 +552,7 @@ fn globs_match(span: &Span, params: &[Ref<Expr>], args: &[Value], strict: bool) 
 
     let parse = |param: &Ref<Expr>, glob: &str| {
         parse_glob(glob).map_err(|e| {
-            if strict {
+            if strict && !crate::interpreter::is_evaluation_limit_error(&e) {
                 anyhow::anyhow!(param.span().error(&e.to_string()))
             } else {
                 e

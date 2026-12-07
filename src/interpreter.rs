@@ -161,6 +161,13 @@ const MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
 struct NativeEvaluationDepthExceeded;
 
 pub fn is_evaluation_limit_error(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "regex")]
+    if error
+        .downcast_ref::<crate::builtins::regex::GlobLimitExceeded>()
+        .is_some()
+    {
+        return true;
+    }
     error
         .downcast_ref::<NativeEvaluationDepthExceeded>()
         .is_some()
