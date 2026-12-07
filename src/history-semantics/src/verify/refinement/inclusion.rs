@@ -6,16 +6,14 @@ use super::encoding::*;
 use super::search::{Outcome, follows, outcome_ok};
 use crate::verify::finite_states::lemma_powerset_finite;
 use alloc::boxed::Box;
-use history_syntax::spec::events::{RegexView, RuleView, event_view};
+use history_syntax::MAX_ARITY;
+use history_syntax::spec::records::{RecordView, RegexView, RuleView};
 use history_syntax::syntax::{Component, RuleMode};
-use history_syntax::{Event, MAX_ARITY};
 use junco_core::kernel::verify as model;
 use junco_core::spec::questions::{
-    DomainsView, always_denies, forbid_all, in_domains, never_denies, refines,
+    DomainsView, always_denies, denies_view, forbid_all, in_domains, never_denies, refines,
 };
-use junco_core::spec::semantics::{
-    head_matches, history_view, lang, policy_denies, policy_permits, rule_violated, violated_by,
-};
+use junco_core::spec::semantics::{head_matches, lang, rule_violated_view, violated_by};
 use junco_core::verify::history_specs as language;
 use junco_core::verify::history_specs::{EventView, Regex, Subst};
 use vstd::iset_lib::lemma_iset_subset_finite;
@@ -113,9 +111,13 @@ pub open spec fn no_cex_shorter(d: NDomains, g: Constraint, r: Regex<model::Test
 // ----- policy reduction, rule by rule over split cases. This replaces Proposition Refinement as
 // inclusion (`prop:policy`), which is not mechanized as stated; see appendix `app:mech-diff`. -----
 
+pub open spec fn head_literal(h: NHead, l: Literal) -> bool {
+    n_head_field(h, l.component) == Some(l.value) && l.equal == (h[l.component.0 as int] is Constant)
+}
+
 /// Head constraint `Γ_R`.
 pub open spec fn head_constraint(h: NHead) -> Constraint {
-    Set::new(|l: Literal| l.equal && n_head_field(h, l.component) == Some(l.value)).unwrap_or(Set::empty())
+    Set::new(|l: Literal| head_literal(h, l)).unwrap_or(Set::empty())
 }
 
 /// Denial expression `ρ_R`: the tail for `forbid`, its complement for `require`.
@@ -204,7 +206,7 @@ pub open spec fn stmt_policy_search_composition() -> bool {
 /// `R` never denies iff `ρ_R ⊑_{Γ_R} ∅`; `R` denies every matching candidate and history iff
 /// `Univ ⊑_{Γ_R} ρ_R`. These are constrained forms of the vacuity reductions of appendix
 /// `app:policy-reduction`, which use denial expressions. No executable vacuity query exists; the
-/// typed vacuity questions go through `at_least_as_strict` by `stmt_vacuity_via_refinement`.
+/// record vacuity questions go through `at_least_as_strict` by `stmt_vacuity_via_refinement`.
 pub open spec fn stmt_vacuity_reductions() -> bool {
     forall|d: NDomains, rule: NRule| rule.head.len() == d.len() ==> {
         &&& (forall|theta: Subst, w: Seq<EventView>| n_theta_ok(d, theta) && n_history_in(d, w) ==> !#[trigger] n_rule_denies(rule, theta, w))
@@ -218,10 +220,10 @@ pub open spec fn stmt_vacuity_reductions() -> bool {
 /// Vacuity through refinement (`app:policy-reduction`): a rule never denies iff the
 /// empty policy refines `[R]`, and denies every matching candidate iff `[R]` refines
 /// `[forbid head(R) Univ]`; both are `at_least_as_strict` queries.
-pub open spec fn stmt_vacuity_via_refinement<E: Event>() -> bool {
-    forall|d: DomainsView<E::Component>, r: RuleView<E::Component>| {
-        &&& #[trigger] never_denies::<E>(d, r) <==> refines::<E>(d, Seq::empty(), seq![r])
-        &&& #[trigger] always_denies::<E>(d, r) <==> refines::<E>(d, seq![r], seq![forbid_all(r.head)])
+pub open spec fn stmt_vacuity_via_refinement() -> bool {
+    forall|d: DomainsView, r: RuleView| {
+        &&& #[trigger] never_denies(d, r) <==> refines(d, Seq::empty(), seq![r])
+        &&& #[trigger] always_denies(d, r) <==> refines(d, seq![r], seq![forbid_all(r.head)])
     }
 }
 
@@ -266,16 +268,16 @@ pub proof fn lemma_head_coordinate_pairs(h: NHead, c: Component, v: nat)
     assert(pairs.contains((c, v)));
 }
 
-/// `Γ_R` has exactly the equalities of the head's constant coordinates.
+/// The head pins constants and excludes zero at every binder.
 pub proof fn lemma_head_constraint(h: NHead)
     ensures
         forall|l: Literal| #[trigger] head_constraint(h).contains(l)
-            <==> (l.equal && n_head_field(h, l.component) == Some(l.value)),
+            <==> head_literal(h, l),
 {
-    let make = |p: (Component, nat)| eq_literal(p.0, p.1);
+    let make = |p: (Component, nat)| Literal { component: p.0, value: p.1, equal: h[p.0.0 as int] is Constant };
     let bound = head_coordinate_pairs(h).to_iset().map(make);
     head_coordinate_pairs(h).to_iset().lemma_map_finite(make);
-    let f = |l: Literal| l.equal && n_head_field(h, l.component) == Some(l.value);
+    let f = |l: Literal| head_literal(h, l);
     assert forall|l: Literal| f(l) implies bound.contains(l) by {
         lemma_head_coordinate_pairs(h, l.component, l.value);
         assert(l == make((l.component, l.value)));
@@ -397,14 +399,13 @@ pub proof fn lemma_entails_trans(d: NDomains, a: Constraint, b: Constraint, c: C
     }
 }
 
-/// A constraint satisfied by `θ0` that decides every literal of `gh` (all equalities, also
-/// satisfied by `θ0`) entails `gh`.
+/// A constraint deciding each literal of a head entails it if they have a common witness.
 pub proof fn lemma_decided_entails(d: NDomains, g1: Constraint, gh: Constraint, theta0: Subst)
     requires
         n_theta_ok(d, theta0),
         sat_by(theta0, g1),
         sat_by(theta0, gh),
-        forall|l: Literal| #[trigger] gh.contains(l) ==> l.equal && decides(d, g1, l.component, l.value),
+        forall|l: Literal| #[trigger] gh.contains(l) ==> decides(d, g1, l.component, l.value),
     ensures entails(d, g1, gh),
 {
     assert forall|theta: Subst| n_theta_ok(d, theta) && #[trigger] sat_by(theta, g1) implies sat_by(theta, gh) by {
@@ -415,12 +416,13 @@ pub proof fn lemma_decided_entails(d: NDomains, g1: Constraint, gh: Constraint, 
             if entails(d, g1, set![ne]) {
                 assert(sat_by(theta0, set![ne]));
                 assert(set![ne].contains(ne));
-                assert(false);
+                assert(sat_by(theta, set![ne]));
+            } else {
+                assert(entails(d, g1, set![eq]));
+                assert(sat_by(theta0, set![eq]));
+                assert(sat_by(theta, set![eq]));
+                assert(set![eq].contains(eq));
             }
-            assert(entails(d, g1, set![eq]));
-            assert(sat_by(theta, set![eq]));
-            assert(set![eq].contains(eq));
-            assert(l == eq);
         }
     }
 }
@@ -559,13 +561,14 @@ pub proof fn lemma_head_sat(h: NHead, theta: Subst)
     }
     if sat_by(theta, head_constraint(h)) {
         assert forall|i: int| #![trigger h[i]] 0 <= i < h.len() implies
-            (h[i] matches Some(v) ==> theta[i] == v) by {
+            match h[i] { language::HeadField::Constant(v) => theta[i] == v,
+                language::HeadField::Bind => theta[i] != 0, language::HeadField::Any => true } by {
             let c = Component(i as u8);
             assert(c.0 as int == i);
-            if let Some(v) = h[i] {
-                assert(n_head_field(h, c) == Some(v));
-                assert(head_constraint(h).contains(eq_literal(c, v)));
-                assert(literal_holds(theta, eq_literal(c, v)));
+            if let Some(v) = head_operand(h[i]) {
+                let l = Literal { component: c, value: v, equal: h[i] is Constant };
+                assert(head_constraint(h).contains(l));
+                assert(literal_holds(theta, l));
             }
         }
     }
@@ -634,7 +637,7 @@ pub proof fn lemma_firing_policy_iff(d: NDomains, p: Seq<NRule>, g: Constraint,
         lemma_rule_denies_iff(p[j], theta, w);
         lemma_head_constraint(p[j].head);
         assert forall|l: Literal| #[trigger] gj.contains(l)
-            implies l.equal && decides(d, g, l.component, l.value) by {
+            implies decides(d, g, l.component, l.value) by {
             assert(n_head_field(p[j].head, l.component) == Some(l.value));
             assert(head_pairs(p).contains((l.component, l.value)));
         }
@@ -650,7 +653,7 @@ pub proof fn lemma_firing_policy_iff(d: NDomains, p: Seq<NRule>, g: Constraint,
 }
 
 /// Transfer one numeric inclusion witness to an uncovered rule witness, including explicit
-/// failure of coverage. This is shared by the reduction, search composition, and typed bridge.
+/// failure of coverage. This is shared by the reduction, search composition, and record bridge.
 pub proof fn lemma_policy_counterexample_transfer(d: NDomains, p: Seq<NRule>, rule: NRule,
     g: Constraint, theta: Subst, w: Seq<EventView>)
     requires
@@ -878,51 +881,51 @@ pub proof fn theorem_vacuity_reductions()
     }
 }
 
-pub proof fn theorem_vacuity_via_refinement<E: Event>()
-    ensures stmt_vacuity_via_refinement::<E>(),
+pub proof fn theorem_vacuity_via_refinement()
+    ensures stmt_vacuity_via_refinement(),
 {
-    assert forall|d: DomainsView<E::Component>, r: RuleView<E::Component>|
-        #[trigger] never_denies::<E>(d, r) <==> refines::<E>(d, Seq::empty(), seq![r]) by {
+    assert forall|d: DomainsView, r: RuleView|
+        #[trigger] never_denies(d, r) <==> refines(d, Seq::empty(), seq![r]) by {
         let single = seq![r];
-        assert forall|c: E, h: Seq<E>| policy_denies(single, c, h) <==> rule_violated(r, c, h) by {
+        assert forall|c: RecordView, h: Seq<RecordView>| denies_view(single, c, h) <==> rule_violated_view(r, c, h) by {
             assert(single[0] == r);
         }
-        assert(forall|c: E, h: Seq<E>| !policy_denies(Seq::<RuleView<E::Component>>::empty(), c, h));
-        if never_denies::<E>(d, r) {
-            assert forall|c: E, h: Seq<E>| in_domains::<E>(d, c, h) && policy_permits(Seq::empty(), c, h)
-                implies #[trigger] policy_permits(single, c, h) by {
-                assert(!rule_violated(r, c, h));
+        assert(forall|c: RecordView, h: Seq<RecordView>| !denies_view(Seq::<RuleView>::empty(), c, h));
+        if never_denies(d, r) {
+            assert forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && !denies_view(Seq::empty(), c, h)
+                implies !#[trigger] denies_view(single, c, h) by {
+                assert(!rule_violated_view(r, c, h));
             }
         }
-        if refines::<E>(d, Seq::empty(), single) {
-            assert forall|c: E, h: Seq<E>| in_domains::<E>(d, c, h) implies !#[trigger] rule_violated(r, c, h) by {
-                assert(policy_permits(single, c, h));
+        if refines(d, Seq::empty(), single) {
+            assert forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) implies !#[trigger] rule_violated_view(r, c, h) by {
+                assert(!denies_view(single, c, h));
             }
         }
     }
-    assert forall|d: DomainsView<E::Component>, r: RuleView<E::Component>|
-        #[trigger] always_denies::<E>(d, r) <==> refines::<E>(d, seq![r], seq![forbid_all(r.head)]) by {
+    assert forall|d: DomainsView, r: RuleView|
+        #[trigger] always_denies(d, r) <==> refines(d, seq![r], seq![forbid_all(r.head)]) by {
         let single = seq![r];
         let all = seq![forbid_all(r.head)];
-        assert forall|c: E, h: Seq<E>| policy_denies(single, c, h) <==> rule_violated(r, c, h) by {
+        assert forall|c: RecordView, h: Seq<RecordView>| denies_view(single, c, h) <==> rule_violated_view(r, c, h) by {
             assert(single[0] == r);
         }
-        assert forall|c: E, h: Seq<E>| policy_denies(all, c, h) <==> head_matches(r.head, event_view(c)) by {
+        assert forall|c: RecordView, h: Seq<RecordView>| denies_view(all, c, h) <==> head_matches(r.head, c) by {
             assert(all[0] == forbid_all(r.head));
-            assert(lang(RegexView::<E::Component>::All, r.head, event_view(c), history_view(h)));
-            assert(rule_violated(forbid_all(r.head), c, h) == head_matches(r.head, event_view(c)));
+            assert(lang(RegexView::All, r.head, c, h));
+            assert(rule_violated_view(forbid_all(r.head), c, h) == head_matches(r.head, c));
         }
-        if always_denies::<E>(d, r) {
-            assert forall|c: E, h: Seq<E>| in_domains::<E>(d, c, h) && policy_permits(single, c, h)
-                implies #[trigger] policy_permits(all, c, h) by {
-                assert(!rule_violated(r, c, h));
+        if always_denies(d, r) {
+            assert forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && !denies_view(single, c, h)
+                implies !#[trigger] denies_view(all, c, h) by {
+                assert(!rule_violated_view(r, c, h));
             }
         }
-        if refines::<E>(d, single, all) {
-            assert forall|c: E, h: Seq<E>| in_domains::<E>(d, c, h) && head_matches(r.head, event_view(c))
-                implies #[trigger] rule_violated(r, c, h) by {
-                assert(policy_denies(all, c, h));
-                assert(!policy_permits(all, c, h));
+        if refines(d, single, all) {
+            assert forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && head_matches(r.head, c)
+                implies #[trigger] rule_violated_view(r, c, h) by {
+                assert(denies_view(all, c, h));
+                assert(denies_view(all, c, h));
             }
         }
     }

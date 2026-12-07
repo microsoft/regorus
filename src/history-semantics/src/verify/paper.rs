@@ -8,15 +8,15 @@
 //!
 //! | Paper label | `stmt_` (this module) | Mechanized statement | Proof | File |
 //! |---|---|---|---|---|
-//! | `sec:events` (product events) | — (definition) | `event_view`, `event_laws` | event-law lemmas | `crates/history-syntax/src/spec/events.rs` |
+//! | `sec:events` (record fields) | — (definition) | `record_view`, `record_ty` | record lemmas | `crates/history-syntax/src/spec/records.rs` |
 //! | `lem:similarity-language` | `stmt_lem_similarity_language` | `stmt_similarity_preserves_language` | `theorem_similarity_preserves_language` | `history_algebra.rs` |
 //! | `lem:sderiv` | `stmt_lem_sderiv` | `stmt_symbolic_derivative_correct` | `theorem_symbolic_derivative_correct` | `history_algebra.rs` |
 //! | `thm:sderiv` | `stmt_thm_sderiv` | `stmt_symbolic_run_correct` | `theorem_symbolic_run_correct` | `history_algebra.rs` |
 //! | `thm:matcher` | `stmt_thm_matcher` | `stmt_rule_decision` (steps 2–3; step 1 holds by the definition of `pair_lang`), `stmt_similar_tails_same_decision` (normalization) | `theorem_rule_decision`, `theorem_similar_tails_same_decision` | `history_algebra.rs` |
-//! | `thm:matcher` (monitor level) | `stmt_matcher` | `check_step` uses the pre-call retained history. A grant violates no rule; a denial identifies the first violated rule. Runs without eviction are trace safe. | `theorem_matcher`; `theorem_monitor_check`, `theorem_trace_safe`, `theorem_analyzer_to_monitor` and `monitor_client` in `tests/reviewer.rs` | `spec/monitor.rs` |
+//! | `thm:matcher` (monitor level) | `stmt_matcher` | `check_step` uses the retained history before the call: a grant means no rule is violated, a denial identifies the first violation. Every history reached without eviction is trace safe. | `theorem_matcher`; `theorem_monitor_check`, `theorem_trace_safe`, `theorem_analyzer_to_monitor` and the exec client `monitor_client` in `crates/history-semantics/tests/reviewer.rs` | `crates/history-semantics/src/spec/monitor.rs` |
 //! | `def:violates`, `def:policy-violates` | — (definition) | `rule_violated`, `policy_denies`, `least_violation` | — | `crates/junco-core/src/spec/semantics.rs` |
 //! | `def:policy-refinement` | — (definition) | `refines`, `covers` | — | `crates/junco-core/src/spec/questions.rs` |
-//! | `app:policy-reduction` | `stmt_app_policy_reduction` | `stmt_refines_iff_covers`, `stmt_redundant_iff_covered` (over events); `stmt_vacuity_reductions` (numeric, constrained form); `stmt_vacuity_via_refinement` (typed vacuity through `at_least_as_strict`) | `theorem_refines_iff_covers`, `theorem_redundant_iff_covered`, `theorem_vacuity_reductions`, `theorem_vacuity_via_refinement` | `refinement/semantics.rs`, `refinement/inclusion.rs` |
+//! | `app:policy-reduction` | `stmt_app_policy_reduction` | `stmt_refines_iff_covers`, `stmt_redundant_iff_covered` (over sparse records); `stmt_vacuity_reductions` (numeric, constrained form); `stmt_vacuity_via_refinement` (record vacuity through `at_least_as_strict`) | `theorem_refines_iff_covers`, `theorem_redundant_iff_covered`, `theorem_vacuity_reductions`, `theorem_vacuity_via_refinement` | `refinement/semantics.rs`, `refinement/inclusion.rs` |
 //! | `prop:policy` | `stmt_prop_policy` | not mechanized as stated; the rule-by-rule reduction `stmt_policy_reduction` and its composition with search outcomes `stmt_policy_search_composition` replace it | `theorem_policy_reduction`, `theorem_policy_search_composition` | `refinement/inclusion.rs` |
 //! | `def:constraints`, `def:split` | — (definition) | `Constraint`, `paper_split`; `stmt_paper_split_ok` shows `Split` is a valid split family | `theorem_paper_split_ok` | `refinement/inclusion.rs` |
 //! | `def:atoms`, `def:realize`, `def:successors` | — (definition) | `Assignment`, `realizes`, `steps_ok` | — | `refinement/search.rs` |
@@ -43,7 +43,7 @@ use crate::validator::{Decision, verify as validator};
 use crate::verify::finite_impl;
 use crate::verify::history_algebra as algebra;
 use crate::verify::refinement::{encoding, finiteness, inclusion, pruning, search, semantics};
-use history_syntax::Event;
+use history_store::record::verify::Transaction;
 use junco_core::HistoryError;
 use junco_core::event::Request;
 use junco_core::kernel::verify as model;
@@ -106,9 +106,9 @@ pub proof fn theorem_thm_matcher()
 /// result satisfies `check_step` grants only when no rule is violated, denies with the index and
 /// mode of the first violated rule in source order, and never fails with an invariant error.
 /// A check without eviction and any rollback preserve `trace_safe`.
-pub open spec fn stmt_matcher<E: Event, M>() -> bool {
-    &&& forall|before: ValidatorView<E>, request: Request<E, M>, result: Result<Decision<E, M>, HistoryError>|
-        #[trigger] check_step(before, request, result) ==> match result {
+pub open spec fn stmt_matcher<M>() -> bool {
+    &&& forall|before: ValidatorView, tx: Transaction, request: Request<M>, result: Result<Decision<M>, HistoryError>|
+        #[trigger] check_step(before, tx, request, result) ==> match result {
             Ok(Decision::Grant(_)) => forall|i: int| 0 <= i < before.rules.len()
                 ==> !sem::rule_violated(#[trigger] before.rules[i], request.event, before.history),
             Ok(Decision::Denied(denial)) => exists|i: int| 0 <= i < before.rules.len()
@@ -118,19 +118,19 @@ pub open spec fn stmt_matcher<E: Event, M>() -> bool {
                 && forall|j: int| 0 <= j < i ==> !sem::rule_violated(#[trigger] before.rules[j], request.event, before.history),
             Err(error) => !(error is Invariant),
         }
-    &&& forall|before: ValidatorView<E>, after: ValidatorView<E>, request: Request<E, M>, result: Result<Decision<E, M>, HistoryError>|
-        trace_safe(before) && #[trigger] check_frame(before, after, request, result) && check_step(before, request, result)
-            && after.evicted == before.evicted
+    &&& forall|before: ValidatorView, after: ValidatorView, tx: Transaction, request: Request<M>, result: Result<Decision<M>, HistoryError>|
+        trace_safe(before) && #[trigger] check_frame(before, after, request, result) && #[trigger] check_step(before, tx, request, result)
+        && after.evicted == before.evicted
         ==> trace_safe(after)
-    &&& forall|before: ValidatorView<E>, after: ValidatorView<E>, result: Result<(), HistoryError>|
+    &&& forall|before: ValidatorView, after: ValidatorView, result: Result<(), HistoryError>|
         trace_safe(before) && #[trigger] rollback_step(before, after, result) ==> trace_safe(after)
 }
 
-pub proof fn theorem_matcher<E: Event, M>()
-    ensures stmt_matcher::<E, M>(),
+pub proof fn theorem_matcher<M>()
+    ensures stmt_matcher::<M>(),
 {
-    assert forall|before: ValidatorView<E>, request: Request<E, M>, result: Result<Decision<E, M>, HistoryError>|
-        #[trigger] check_step(before, request, result) implies match result {
+    assert forall|before: ValidatorView, tx: Transaction, request: Request<M>, result: Result<Decision<M>, HistoryError>|
+        #[trigger] check_step(before, tx, request, result) implies match result {
             Ok(Decision::Grant(_)) => forall|i: int| 0 <= i < before.rules.len()
                 ==> !sem::rule_violated(#[trigger] before.rules[i], request.event, before.history),
             Ok(Decision::Denied(denial)) => exists|i: int| 0 <= i < before.rules.len()
@@ -156,13 +156,13 @@ pub proof fn theorem_matcher<E: Event, M>()
             Err(_) => {},
         }
     }
-    assert forall|before: ValidatorView<E>, after: ValidatorView<E>, request: Request<E, M>, result: Result<Decision<E, M>, HistoryError>|
-        trace_safe(before) && #[trigger] check_frame(before, after, request, result) && check_step(before, request, result)
-            && after.evicted == before.evicted
+    assert forall|before: ValidatorView, after: ValidatorView, tx: Transaction, request: Request<M>, result: Result<Decision<M>, HistoryError>|
+        trace_safe(before) && #[trigger] check_frame(before, after, request, result) && #[trigger] check_step(before, tx, request, result)
+        && after.evicted == before.evicted
         implies trace_safe(after) by {
-        validator::lemma_check_preserves_trace_safe(before, after, request, result);
+        validator::lemma_check_preserves_trace_safe(before, after, tx, request, result);
     }
-    assert forall|before: ValidatorView<E>, after: ValidatorView<E>, result: Result<(), HistoryError>|
+    assert forall|before: ValidatorView, after: ValidatorView, result: Result<(), HistoryError>|
         trace_safe(before) && #[trigger] rollback_step(before, after, result) implies trace_safe(after) by {
         validator::lemma_rollback_preserves_trace_safe(before, after, result);
     }
@@ -171,20 +171,20 @@ pub proof fn theorem_matcher<E: Event, M>()
 /// Reductions of refinement, redundancy and vacuity (appendix `app:policy-reduction`): refinement
 /// is rule-by-rule coverage, redundancy is coverage by the rest, and the vacuity questions are
 /// constrained inclusions of denial expressions.
-pub open spec fn stmt_app_policy_reduction<E: Event>() -> bool {
-    &&& semantics::stmt_refines_iff_covers::<E>()
-    &&& semantics::stmt_redundant_iff_covered::<E>()
+pub open spec fn stmt_app_policy_reduction() -> bool {
+    &&& semantics::stmt_refines_iff_covers()
+    &&& semantics::stmt_redundant_iff_covered()
     &&& inclusion::stmt_vacuity_reductions()
-    &&& inclusion::stmt_vacuity_via_refinement::<E>()
+    &&& inclusion::stmt_vacuity_via_refinement()
 }
 
-pub proof fn theorem_app_policy_reduction<E: Event>()
-    ensures stmt_app_policy_reduction::<E>(),
+pub proof fn theorem_app_policy_reduction()
+    ensures stmt_app_policy_reduction(),
 {
-    semantics::theorem_refines_iff_covers::<E>();
-    semantics::theorem_redundant_iff_covered::<E>();
+    semantics::theorem_refines_iff_covers();
+    semantics::theorem_redundant_iff_covered();
     inclusion::theorem_vacuity_reductions();
-    inclusion::theorem_vacuity_via_refinement::<E>();
+    inclusion::theorem_vacuity_via_refinement();
 }
 
 /// Proposition Refinement as inclusion (`prop:policy`) is not mechanized as stated; what the
@@ -302,7 +302,7 @@ pub proof fn theorem_lem_finite_states()
 }
 
 /// Every row of the table above, plus the auxiliary statements, in one proof.
-pub proof fn theorem_paper_index<E: Event>()
+pub proof fn theorem_paper_index()
     ensures
         stmt_lem_similarity_language(),
         stmt_lem_sderiv::<SrcTest>(),
@@ -310,8 +310,8 @@ pub proof fn theorem_paper_index<E: Event>()
         stmt_thm_sderiv::<SrcTest>(),
         stmt_thm_sderiv::<model::Test>(),
         stmt_thm_matcher(),
-        stmt_matcher::<E, ()>(),
-        stmt_app_policy_reduction::<E>(),
+        stmt_matcher::<()>(),
+        stmt_app_policy_reduction(),
         stmt_prop_policy(),
         inclusion::stmt_paper_split_ok(),
         stmt_lem_succ(),
@@ -321,10 +321,10 @@ pub proof fn theorem_paper_index<E: Event>()
         stmt_lem_prune(),
         stmt_lem_simulation(),
         stmt_lem_finite_states(),
-        semantics::stmt_genericity::<E>(),
+        semantics::stmt_genericity(),
         encoding::stmt_numeric_genericity(),
         encoding::stmt_source_regex_local(),
-        encoding::stmt_front_end_denies::<E>(),
+        encoding::stmt_front_end_denies(),
 {
     theorem_lem_similarity_language();
     theorem_lem_sderiv::<SrcTest>();
@@ -332,8 +332,8 @@ pub proof fn theorem_paper_index<E: Event>()
     theorem_thm_sderiv::<SrcTest>();
     theorem_thm_sderiv::<model::Test>();
     theorem_thm_matcher();
-    theorem_matcher::<E, ()>();
-    theorem_app_policy_reduction::<E>();
+    theorem_matcher::<()>();
+    theorem_app_policy_reduction();
     theorem_prop_policy();
     inclusion::theorem_paper_split_ok();
     theorem_lem_succ();
@@ -343,10 +343,10 @@ pub proof fn theorem_paper_index<E: Event>()
     theorem_lem_prune();
     theorem_lem_simulation();
     theorem_lem_finite_states();
-    semantics::theorem_genericity::<E>();
+    semantics::theorem_genericity();
     encoding::theorem_numeric_genericity();
     encoding::theorem_source_regex_local();
-    encoding::theorem_front_end_denies::<E>();
+    encoding::theorem_front_end_denies();
 }
 
 } // verus!

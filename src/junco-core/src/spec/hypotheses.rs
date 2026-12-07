@@ -1,12 +1,7 @@
-//! The hypothesis bundles every monitor and analyzer guarantee assumes about its event type.
-//! They have no uninterpreted conjunct: `key_laws` is proved for every built-in key type
-//! (`junco_core::verify::hypotheses`), so `event_obligations::<E>()` is a theorem for the
-//! built-in events.
+//! Laws needed by the numeric kernel's hash-table keys.
 
-use crate::spec::semantics::*;
+use history_syntax::KeyHash;
 use history_syntax::key_hash::specs::KeyHashSpec;
-use history_syntax::spec::events::event_laws;
-use history_syntax::{Event, KeyHash};
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 
@@ -20,7 +15,7 @@ pub open spec fn eq_equivalence<T: PartialEq>() -> bool {
 }
 
 /// `hash_spec` is constant on `eq_spec` classes, so a table keyed by it is a map on those classes.
-/// Proved per key type in `junco_core::verify::hypotheses`; never assumed.
+/// Proved per key type in `junco_core::verify::keys`.
 pub open spec fn hash_respects_eq<K: PartialEq + KeyHash>() -> bool {
     forall|a: K, b: K| #[trigger] a.eq_spec(&b) ==> a.hash_spec() == b.hash_spec()
 }
@@ -29,12 +24,6 @@ pub open spec fn hash_respects_eq<K: PartialEq + KeyHash>() -> bool {
 /// and `key_hash` agrees with `hash_spec`, which respects `eq_spec`.
 pub open spec fn key_laws<K: Eq + KeyHash>() -> bool {
     K::obeys_eq_spec() && eq_equivalence::<K>() && K::obeys_hash_spec() && hash_respects_eq::<K>()
-}
-
-/// The one bundle every monitor and analyzer guarantee assumes about the event type `E`
-/// (`event_laws` from `history_syntax::spec::events` plus `key_laws` of its component type).
-pub open spec fn event_obligations<E: Event>() -> bool {
-    event_laws::<E>() && key_laws::<E::Component>()
 }
 
 } // verus!

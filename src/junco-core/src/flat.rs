@@ -30,6 +30,8 @@ pub enum FlatHead<C> {
 pub enum FlatTerm<C> {
     Constant(C),
     Variable(Component),
+    /// The reserved numeric value zero, not an interned constant.
+    Absent,
 }
 
 #[verus_verify]
@@ -47,7 +49,7 @@ pub enum FlatTest<C> {
     Or(Vec<u32>),
 }
 
-// Variant order and names are the version-9 portable wire format.
+// Variant order and names are the version-10 portable wire format.
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -148,45 +150,45 @@ pub mod verify {
 
     /// Equality has the same actual/expected orientation as the owned DSL.
     pub open spec fn head_matches<C>(
-        head: Seq<FlatHead<C>>, candidate: Seq<C>, eq: spec_fn(Component, C, C) -> bool,
+        head: Seq<FlatHead<C>>, candidate: Seq<C>, eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     ) -> bool {
         1 <= head.len() <= MAX_ARITY && event_wf(candidate, head.len())
             && (forall|i: int| 0 <= i < head.len() ==> match #[trigger] head[i] {
                 FlatHead::Constant(expected) => eq(Component(i as u8), candidate[i], expected),
+                FlatHead::Bind => Some(candidate[i]) != absent,
                 _ => true,
             })
     }
 
     pub open spec fn test_sem<C>(
         tests: Seq<FlatTest<C>>, id: nat, candidate: Seq<C>, event: Seq<C>,
-        eq: spec_fn(Component, C, C) -> bool,
+        eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     ) -> bool
         decreases id,
     {
         id < tests.len() && event_wf(event, candidate.len()) && match tests[id as int] {
             FlatTest::Bool(value) => value,
             FlatTest::Atom { field, term, positive } => {
-                let expected = match term {
-                    FlatTerm::Constant(value) => value,
-                    FlatTerm::Variable(variable) => candidate[field_index(variable)],
-                };
-                field_index(field) < event.len()
-                    && (match term { FlatTerm::Variable(v) => field_index(v) < candidate.len(), _ => true })
-                    && positive == eq(field, event[field_index(field)], expected)
+                field_index(field) < event.len() && match term {
+                    FlatTerm::Constant(value) => positive == eq(field, event[field_index(field)], value),
+                    FlatTerm::Variable(v) => field_index(v) < candidate.len()
+                        && positive == eq(field, event[field_index(field)], candidate[field_index(v)]),
+                    FlatTerm::Absent => positive == (Some(event[field_index(field)]) == absent),
+                }
             },
             FlatTest::And(children) => references_before(children@, id)
                 && (forall|i: int| 0 <= i < children@.len() ==>
-                    test_sem(tests, children@[i] as nat, candidate, event, eq)),
+                    test_sem(tests, children@[i] as nat, candidate, event, eq, absent)),
             FlatTest::Or(children) => references_before(children@, id)
                 && (exists|i: int| 0 <= i < children@.len()
-                    && test_sem(tests, children@[i] as nat, candidate, event, eq)),
+                    && test_sem(tests, children@[i] as nat, candidate, event, eq, absent)),
         }
     }
 
     /// Whole-word languages over concrete event tuples, not numeric graph states.
     pub open spec fn flat_lang<C>(
         tests: Seq<FlatTest<C>>, regexes: Seq<FlatRegex>, id: nat,
-        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool,
+        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     ) -> bool
         decreases id,
     {
@@ -197,36 +199,36 @@ pub mod verify {
                 FlatRegex::All => true,
                 FlatRegex::Epsilon => word.len() == 0,
                 FlatRegex::Test(test) => word.len() == 1
-                    && test_sem(tests, test as nat, candidate, word[0], eq),
+                    && test_sem(tests, test as nat, candidate, word[0], eq, absent),
                 FlatRegex::Union(children) => references_before(children@, id)
                     && (exists|i: int| 0 <= i < children@.len()
-                        && flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq)),
+                        && flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq, absent)),
                 FlatRegex::Intersect(children) => references_before(children@, id)
                     && (forall|i: int| 0 <= i < children@.len() ==>
-                        flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq)),
+                        flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq, absent)),
                 FlatRegex::Concat(children) => references_before(children@, id)
                     && (exists|parts: Seq<Seq<Seq<C>>>| parts.len() == children@.len()
                         && word == parts.flatten()
                         && (forall|i: int| 0 <= i < children@.len() ==>
-                            flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq))),
+                            flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq, absent))),
                 FlatRegex::Star(child) => child < id
                     && (exists|parts: Seq<Seq<Seq<C>>>| word == parts.flatten()
                         && (forall|i: int| 0 <= i < parts.len() ==>
-                            flat_lang(tests, regexes, child as nat, candidate, parts[i], eq))),
+                            flat_lang(tests, regexes, child as nat, candidate, parts[i], eq, absent))),
                 FlatRegex::Complement(child) => child < id
-                    && !flat_lang(tests, regexes, child as nat, candidate, word, eq),
+                    && !flat_lang(tests, regexes, child as nat, candidate, word, eq, absent),
             }
     }
 
     /// Sharing, repeated edges and unreachable suffixes do not change a stored test.
     pub proof fn lemma_test_prefix<C>(
         tests: Seq<FlatTest<C>>, extended: Seq<FlatTest<C>>, id: nat,
-        candidate: Seq<C>, event: Seq<C>, eq: spec_fn(Component, C, C) -> bool,
+        candidate: Seq<C>, event: Seq<C>, eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     )
         requires id < tests.len(), extended.len() >= tests.len(),
             extended.take(tests.len() as int) == tests,
-        ensures test_sem(tests, id, candidate, event, eq)
-            == test_sem(extended, id, candidate, event, eq),
+        ensures test_sem(tests, id, candidate, event, eq, absent)
+            == test_sem(extended, id, candidate, event, eq, absent),
         decreases id,
     {
         assert(extended[id as int] == tests[id as int]);
@@ -234,9 +236,9 @@ pub mod verify {
             FlatTest::And(children) | FlatTest::Or(children) => {
                 if references_before(children@, id) {
                     assert forall|i: int| 0 <= i < children@.len() implies
-                        test_sem(tests, children@[i] as nat, candidate, event, eq)
-                            == test_sem(extended, children@[i] as nat, candidate, event, eq) by {
-                        lemma_test_prefix(tests, extended, children@[i] as nat, candidate, event, eq);
+                        test_sem(tests, children@[i] as nat, candidate, event, eq, absent)
+                            == test_sem(extended, children@[i] as nat, candidate, event, eq, absent) by {
+                        lemma_test_prefix(tests, extended, children@[i] as nat, candidate, event, eq, absent);
                     }
                 }
             },
@@ -248,106 +250,106 @@ pub mod verify {
     pub proof fn lemma_lang_prefix<C>(
         tests: Seq<FlatTest<C>>, more_tests: Seq<FlatTest<C>>,
         regexes: Seq<FlatRegex>, more_regexes: Seq<FlatRegex>, id: nat,
-        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool,
+        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     )
         requires id < regexes.len(), more_tests.len() >= tests.len(),
             more_tests.take(tests.len() as int) == tests,
             more_regexes.len() >= regexes.len(), more_regexes.take(regexes.len() as int) == regexes,
             forall|i: int| 0 <= i < regexes.len() ==>
                 regex_wf(#[trigger] regexes[i], i as nat, tests.len()),
-        ensures flat_lang(tests, regexes, id, candidate, word, eq)
-            == flat_lang(more_tests, more_regexes, id, candidate, word, eq),
+        ensures flat_lang(tests, regexes, id, candidate, word, eq, absent)
+            == flat_lang(more_tests, more_regexes, id, candidate, word, eq, absent),
         decreases id,
     {
         assert(more_regexes[id as int] == regexes[id as int]);
         match regexes[id as int] {
             FlatRegex::Test(test) => {
                 if word.len() == 1 {
-                    lemma_test_prefix(tests, more_tests, test as nat, candidate, word[0], eq);
+                    lemma_test_prefix(tests, more_tests, test as nat, candidate, word[0], eq, absent);
                 }
             },
             FlatRegex::Concat(children) => {
                 assert forall|parts: Seq<Seq<Seq<C>>>| parts.len() == children@.len() implies
                     ((forall|i: int| 0 <= i < children@.len() ==>
-                        flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq))
+                        flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq, absent))
                     == (forall|i: int| 0 <= i < children@.len() ==>
-                        flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, parts[i], eq))) by {
+                        flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, parts[i], eq, absent))) by {
                     assert forall|i: int| 0 <= i < children@.len() implies
-                        flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq)
-                        == flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, parts[i], eq) by {
+                        flat_lang(tests, regexes, children@[i] as nat, candidate, parts[i], eq, absent)
+                        == flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, parts[i], eq, absent) by {
                         lemma_lang_prefix(tests, more_tests, regexes, more_regexes,
-                            children@[i] as nat, candidate, parts[i], eq);
+                            children@[i] as nat, candidate, parts[i], eq, absent);
                     }
                 }
-                assert(flat_lang(tests, regexes, id, candidate, word, eq)
-                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq));
+                assert(flat_lang(tests, regexes, id, candidate, word, eq, absent)
+                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq, absent));
             },
             FlatRegex::Union(children) | FlatRegex::Intersect(children) => {
                 assert forall|i: int| 0 <= i < children@.len() implies
-                    flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq)
-                        == flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, word, eq) by {
+                    flat_lang(tests, regexes, children@[i] as nat, candidate, word, eq, absent)
+                        == flat_lang(more_tests, more_regexes, children@[i] as nat, candidate, word, eq, absent) by {
                     lemma_lang_prefix(tests, more_tests, regexes, more_regexes,
-                        children@[i] as nat, candidate, word, eq);
+                        children@[i] as nat, candidate, word, eq, absent);
                 }
-                assert(flat_lang(tests, regexes, id, candidate, word, eq)
-                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq));
+                assert(flat_lang(tests, regexes, id, candidate, word, eq, absent)
+                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq, absent));
             },
             FlatRegex::Star(child) => {
                 assert forall|parts: Seq<Seq<Seq<C>>>| #![trigger parts.len()]
                     ((forall|i: int| 0 <= i < parts.len() ==>
-                        flat_lang(tests, regexes, child as nat, candidate, parts[i], eq))
+                        flat_lang(tests, regexes, child as nat, candidate, parts[i], eq, absent))
                     == (forall|i: int| 0 <= i < parts.len() ==>
-                        flat_lang(more_tests, more_regexes, child as nat, candidate, parts[i], eq))) by {
+                        flat_lang(more_tests, more_regexes, child as nat, candidate, parts[i], eq, absent))) by {
                     assert forall|i: int| 0 <= i < parts.len() implies
-                        flat_lang(tests, regexes, child as nat, candidate, parts[i], eq)
-                        == flat_lang(more_tests, more_regexes, child as nat, candidate, parts[i], eq) by {
+                        flat_lang(tests, regexes, child as nat, candidate, parts[i], eq, absent)
+                        == flat_lang(more_tests, more_regexes, child as nat, candidate, parts[i], eq, absent) by {
                         lemma_lang_prefix(tests, more_tests, regexes, more_regexes,
-                            child as nat, candidate, parts[i], eq);
+                            child as nat, candidate, parts[i], eq, absent);
                     }
                 }
-                assert(flat_lang(tests, regexes, id, candidate, word, eq)
-                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq));
+                assert(flat_lang(tests, regexes, id, candidate, word, eq, absent)
+                    == flat_lang(more_tests, more_regexes, id, candidate, word, eq, absent));
             },
             FlatRegex::Complement(child) => {
                 lemma_lang_prefix(tests, more_tests, regexes, more_regexes,
-                    child as nat, candidate, word, eq);
+                    child as nat, candidate, word, eq, absent);
             },
             _ => {},
         }
     }
 
     pub proof fn lemma_empty_operators<C>(empty: Vec<u32>, candidate: Seq<C>, word: Seq<Seq<C>>,
-        eq: spec_fn(Component, C, C) -> bool)
+        eq: spec_fn(Component, C, C) -> bool, absent: Option<C>)
         requires empty@.len() == 0,
             forall|i: int| 0 <= i < word.len() ==> event_wf(#[trigger] word[i], candidate.len()),
         ensures
-            test_sem(seq![FlatTest::And(empty)], 0, candidate, candidate, eq),
-            !test_sem(seq![FlatTest::Or(empty)], 0, candidate, candidate, eq),
-            !flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Union(empty)], 0, candidate, word, eq),
-            flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Intersect(empty)], 0, candidate, word, eq),
-            flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq)
+            test_sem(seq![FlatTest::And(empty)], 0, candidate, candidate, eq, absent),
+            !test_sem(seq![FlatTest::Or(empty)], 0, candidate, candidate, eq, absent),
+            !flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Union(empty)], 0, candidate, word, eq, absent),
+            flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Intersect(empty)], 0, candidate, word, eq, absent),
+            flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq, absent)
                 <==> word.len() == 0,
     {
-        if flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq) {
+        if flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq, absent) {
             let parts = choose|parts: Seq<Seq<Seq<C>>>| parts.len() == 0 && word == parts.flatten();
             assert(parts =~= Seq::empty());
         }
         if word.len() == 0 {
             let parts: Seq<Seq<Seq<C>>> = Seq::empty();
             assert(parts.flatten() =~= word);
-            assert(flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq));
+            assert(flat_lang(Seq::<FlatTest<C>>::empty(), seq![FlatRegex::Concat(empty)], 0, candidate, word, eq, absent));
         }
     }
 
     pub proof fn lemma_complement_is_whole_word<C>(
         tests: Seq<FlatTest<C>>, regexes: Seq<FlatRegex>, id: nat, child: u32,
-        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool,
+        candidate: Seq<C>, word: Seq<Seq<C>>, eq: spec_fn(Component, C, C) -> bool, absent: Option<C>,
     )
         requires id < regexes.len(), regexes[id as int] == FlatRegex::Complement(child),
             child < id,
             forall|i: int| 0 <= i < word.len() ==> event_wf(#[trigger] word[i], candidate.len()),
-        ensures flat_lang(tests, regexes, id, candidate, word, eq)
-            <==> !flat_lang(tests, regexes, child as nat, candidate, word, eq),
+        ensures flat_lang(tests, regexes, id, candidate, word, eq, absent)
+            <==> !flat_lang(tests, regexes, child as nat, candidate, word, eq, absent),
     {}
     }
 }

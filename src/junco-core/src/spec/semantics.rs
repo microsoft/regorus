@@ -1,16 +1,9 @@
-//! The typed semantics of rules (paper `sec:rules`, Definitions `def:violates` and
-//! `def:policy-violates`), first over component tuples, then over events through `event_view`.
-//!
-//! Component equality is `PartialEqSpec::eq_spec`, not representation equality. Connecting
-//! native projections/equality to this model remains conditional on their respective contracts.
+//! Record semantics of rules and policies, independent of store coordinates and byte codes.
 
-use history_syntax::event::specs::EventSpec;
-use history_syntax::spec::events::{
-    AtomView, HeadView, PatternView, RegexView, RuleView, TestView, event_view,
-};
-use history_syntax::{Comparison, Event, Rule, RuleMode};
+use crate::errors::HistoryError;
+use history_syntax::spec::records::*;
+use history_syntax::{Comparison, Record, Rule, RuleMode};
 use vstd::prelude::*;
-use vstd::std_specs::cmp::PartialEqSpec;
 
 verus! {
 
@@ -27,75 +20,77 @@ pub open spec fn resource_error(error: crate::errors::HistoryError) -> bool {
         | crate::errors::HistoryError::Limit(_))
 }
 
-/// Every source constant has the tag of the coordinate where it is compared.
-pub open spec fn rule_constants_tagged<E: Event>(rule: RuleView<E::Component>) -> bool {
-    forall|i: int, value: E::Component| 0 <= i < rule.head.len()
-        && #[trigger] crate::spec::questions::rule_constants(rule)[i].contains(value)
-        ==> E::coordinate_spec(value) == i
+pub open spec fn input_error(error: HistoryError) -> bool {
+    matches!(error, HistoryError::FieldType { .. } | HistoryError::FieldCapacity { .. }
+        | HistoryError::DuplicateField { .. })
 }
 
-// ----- heads, scoping, and tails over component tuples -----
-
 /// The variable name of a head or atom pattern, if it is a variable.
-pub open spec fn pattern_name<T>(pattern: PatternView<T>) -> Option<Seq<char>> {
+pub open spec fn pattern_name(pattern: PatternView) -> Option<Seq<char>> {
     match pattern { PatternView::Constant(_) => None, PatternView::Variable(name) => Some(name) }
 }
 
 /// Two patterns do not share a variable name.
-pub open spec fn distinct_names<T, U>(left: PatternView<T>, right: PatternView<U>) -> bool {
+pub open spec fn distinct_names(left: PatternView, right: PatternView) -> bool {
     match (pattern_name(left), pattern_name(right)) {
         (Some(a), Some(b)) => a != b,
         _ => true,
     }
 }
 
-/// Head variables have pairwise distinct names (`sec:rules`).
-pub open spec fn head_scoped<C>(head: HeadView<C>) -> bool {
+/// A head cannot mention a field twice or bind the same name at different fields.
+pub open spec fn head_scoped(head: HeadView) -> bool {
     forall|i: int, j: int| 0 <= i < j < head.len() ==>
-        distinct_names(#[trigger] head[i], #[trigger] head[j])
+        (#[trigger] head[i]).0 != (#[trigger] head[j]).0 && distinct_names(head[i].1, head[j].1)
 }
 
-/// A head pattern matches a component: a constant up to `eq_spec`, a variable always.
-pub open spec fn head_pattern_matches<T: PartialEq>(pattern: PatternView<T>, actual: T) -> bool {
+pub open spec fn occurrence_names<T>(rows: Seq<(FieldView,T)>) -> Seq<FieldView> {
+    rows.map_values(|row: (FieldView,T)| row.0)
+}
+
+/// First-match lookup is deterministic even for an ill-scoped head.
+pub open spec fn head_pattern(head: HeadView, f: FieldView) -> Option<PatternView> {
+    match occurrence_names(head).index_of_first(f) {
+        Some(i) => Some(head[i].1), None => None,
+    }
+}
+
+pub open spec fn head_pattern_matches(pattern: PatternView, actual: ValueView) -> bool {
     match pattern {
-        PatternView::Constant(expected) => actual.eq_spec(&expected),
+        PatternView::Constant(expected) => actual == expected,
         PatternView::Variable(_) => true,
     }
 }
 
-/// The head unifies with the candidate tuple (`sec:rules`).
-pub open spec fn head_matches<C: PartialEq>(head: HeadView<C>, candidate: Seq<C>) -> bool {
-    head.len() == candidate.len()
-        && forall|i: int| 0 <= i < head.len() ==>
-            head_pattern_matches(#[trigger] head[i], candidate[i])
+/// Only mentioned fields constrain the candidate; even a variable requires a present value.
+pub open spec fn head_matches(head: HeadView, candidate: RecordView) -> bool {
+    forall|i: int| 0 <= i < head.len() ==> candidate.contains_key((#[trigger] head[i]).0)
+        && head_pattern_matches(head[i].1, candidate[head[i].0])
 }
 
-/// Substitution is coordinate-local: an identically spelled name in another coordinate is absent.
-pub open spec fn resolve_pattern<T>(
-    pattern: PatternView<T>, head: PatternView<T>, candidate: T,
-) -> Option<T> {
+/// Variable substitution is field-local and never yields an absent value.
+pub open spec fn resolve_pattern(
+    pattern: PatternView, head: HeadView, f: FieldView, candidate: RecordView,
+) -> Option<ValueView> {
     match pattern {
         PatternView::Constant(value) => Some(value),
-        PatternView::Variable(name) => match head {
-            PatternView::Variable(bound) => if name == bound { Some(candidate) } else { None },
-            PatternView::Constant(_) => None,
-        },
+        PatternView::Variable(name) => if head_pattern(head, f) == Some(PatternView::Variable(name))
+            && candidate.contains_key(f) { Some(candidate[f]) } else { None },
     }
 }
 
-/// A tail pattern is a constant or the head variable of its own coordinate.
-pub open spec fn pattern_scoped<T>(pattern: PatternView<T>, head: PatternView<T>) -> bool {
+pub open spec fn pattern_scoped(pattern: PatternView, head: HeadView, f: FieldView) -> bool {
     match pattern {
         PatternView::Constant(_) => true,
-        PatternView::Variable(name) => pattern_name(head) == Some(name),
+        PatternView::Variable(name) => head_pattern(head, f) == Some(PatternView::Variable(name)),
     }
 }
 
-pub open spec fn atom_scoped<C>(atom: AtomView<C>, head: HeadView<C>) -> bool {
-    atom.component < head.len() && pattern_scoped(atom.pattern, head[atom.component as int])
+pub open spec fn atom_scoped(atom: AtomView, head: HeadView) -> bool {
+    pattern_scoped(atom.pattern, head, atom.field)
 }
 
-pub open spec fn test_scoped<C>(test: TestView<C>, head: HeadView<C>) -> bool
+pub open spec fn test_scoped(test: TestView, head: HeadView) -> bool
     decreases test,
 {
     match test {
@@ -109,9 +104,8 @@ pub open spec fn test_scoped<C>(test: TestView<C>, head: HeadView<C>) -> bool
     }
 }
 
-/// Every variable of the tail is the head variable of its own coordinate (component-locality,
-/// `sec:events`).
-pub open spec fn regex_scoped<C>(regex: RegexView<C>, head: HeadView<C>) -> bool
+/// Every variable in the tail is bound by the head at the same field.
+pub open spec fn regex_scoped(regex: RegexView, head: HeadView) -> bool
     decreases regex,
 {
     match regex {
@@ -128,30 +122,28 @@ pub open spec fn regex_scoped<C>(regex: RegexView<C>, head: HeadView<C>) -> bool
 }
 
 /// An atom comparison against a resolved operand; an unresolved operand is false.
-pub open spec fn comparison_sem<T: PartialEq>(comparison: Comparison, actual: T, expected: Option<T>) -> bool {
+pub open spec fn comparison_sem(comparison: Comparison, actual: ValueView, expected: Option<ValueView>) -> bool {
     match expected {
         None => false,
         Some(value) => match comparison {
-            Comparison::Eq => actual.eq_spec(&value),
-            Comparison::Neq => !actual.eq_spec(&value),
+            Comparison::Eq => actual == value,
+            Comparison::Neq => actual != value,
         },
     }
 }
 
-/// Component tests read one event coordinate and the candidate's binding of that coordinate.
-pub open spec fn atom_sem<C: PartialEq>(
-    comparison: Comparison, atom: AtomView<C>, head: HeadView<C>,
-    candidate: Seq<C>, event: Seq<C>,
+/// Missing fields satisfy neither equality nor inequality.
+pub open spec fn atom_sem(
+    comparison: Comparison, atom: AtomView, head: HeadView,
+    candidate: RecordView, event: RecordView,
 ) -> bool {
-    atom.component < head.len() && atom.component < candidate.len() && atom.component < event.len()
-        && comparison_sem(comparison, event[atom.component as int],
-            resolve_pattern(atom.pattern, head[atom.component as int], candidate[atom.component as int]))
+    event.contains_key(atom.field) && comparison_sem(comparison, event[atom.field],
+        resolve_pattern(atom.pattern, head, atom.field, candidate))
 }
 
-/// Boolean combinations of component tests over one history event.
-pub open spec fn test_sem<C: PartialEq>(
-    test: TestView<C>, head: HeadView<C>,
-    candidate: Seq<C>, event: Seq<C>,
+/// Boolean combinations of field tests over one history record.
+pub open spec fn test_sem(
+    test: TestView, head: HeadView, candidate: RecordView, event: RecordView,
 ) -> bool
     decreases test,
 {
@@ -167,9 +159,8 @@ pub open spec fn test_sem<C: PartialEq>(
 }
 
 /// Whole-word language semantics of a tail, in oldest-to-newest event order (`sec:rules`).
-pub open spec fn lang<C: PartialEq>(
-    regex: RegexView<C>, head: HeadView<C>, candidate: Seq<C>,
-    word: Seq<Seq<C>>,
+pub open spec fn lang(
+    regex: RegexView, head: HeadView, candidate: RecordView, word: Seq<RecordView>,
 ) -> bool
     decreases regex,
 {
@@ -183,10 +174,10 @@ pub open spec fn lang<C: PartialEq>(
         RegexView::Intersect(children) => forall|i: int| 0 <= i < children.len() ==>
             lang(children[i], head, candidate, word),
         RegexView::Not(child) => !lang(*child, head, candidate, word),
-        RegexView::Concat(children) => exists|parts: Seq<Seq<Seq<C>>>|
+        RegexView::Concat(children) => exists|parts: Seq<Seq<RecordView>>|
             parts.len() == children.len() && word == parts.flatten()
             && forall|i: int| 0 <= i < children.len() ==> lang(children[i], head, candidate, parts[i]),
-        RegexView::Star(child) => exists|parts: Seq<Seq<Seq<C>>>|
+        RegexView::Star(child) => exists|parts: Seq<Seq<RecordView>>|
             word == parts.flatten()
             && forall|i: int| 0 <= i < parts.len() ==> lang(*child, head, candidate, parts[i]),
     }
@@ -199,29 +190,99 @@ pub open spec fn violated_by(mode: RuleMode, inside: bool) -> bool {
     match mode { RuleMode::Require => !inside, RuleMode::Forbid => inside }
 }
 
-/// Head variables have distinct names and every tail variable is the head variable of its own
-/// component (`sec:rules`, "a tail whose variables occur in h"; component-locality, `sec:events`).
-pub open spec fn rule_wf<C>(rule: RuleView<C>) -> bool {
-    1 <= rule.head.len() <= history_syntax::MAX_ARITY && head_scoped(rule.head) && regex_scoped(rule.tail, rule.head)
+/// Field and pattern occurrences in source order, including repeated uses.
+pub open spec fn test_occurrences(test: TestView) -> HeadView
+    decreases test,
+{
+    match test {
+        TestView::True | TestView::False => Seq::empty(),
+        TestView::Atom { pattern, .. } => seq![(pattern.field, pattern.pattern)],
+        TestView::And(xs) | TestView::Or(xs) => test_child_occurrences(xs).flatten(),
+    }
 }
 
-/// A head with two tails, both reading only the head's variables (the `tail_included` inputs).
-pub open spec fn head_tails_wf<C>(head: HeadView<C>, left: RegexView<C>, right: RegexView<C>) -> bool {
-    1 <= head.len() <= history_syntax::MAX_ARITY && head_scoped(head) && regex_scoped(left, head) && regex_scoped(right, head)
+pub open spec fn test_child_occurrences(xs: Seq<TestView>) -> Seq<HeadView>
+    decreases xs,
+{
+    Seq::new(xs.len(), |i: int|
+        if 0 <= i < xs.len() { test_occurrences(xs[i]) } else { Seq::empty() })
 }
 
-/// The matcher's answer on component tuples: `None` if the head does not match, else tail
-/// membership of the history.
-pub open spec fn rule_evaluation_view<C: PartialEq>(
-    rule: RuleView<C>, candidate: Seq<C>, history: Seq<Seq<C>>,
+pub open spec fn regex_occurrences(regex: RegexView) -> HeadView
+    decreases regex,
+{
+    match regex {
+        RegexView::Empty | RegexView::All | RegexView::Epsilon => Seq::empty(),
+        RegexView::Test(test) => test_occurrences(test),
+        RegexView::Star(child) | RegexView::Not(child) => regex_occurrences(*child),
+        RegexView::Union(xs) | RegexView::Concat(xs) | RegexView::Intersect(xs) =>
+            regex_child_occurrences(xs).flatten(),
+    }
+}
+
+pub open spec fn regex_child_occurrences(xs: Seq<RegexView>) -> Seq<HeadView>
+    decreases xs,
+{
+    Seq::new(xs.len(), |i: int|
+        if 0 <= i < xs.len() { regex_occurrences(xs[i]) } else { Seq::empty() })
+}
+
+pub open spec fn rule_occurrences(rule: RuleView) -> HeadView {
+    rule.head + regex_occurrences(rule.tail)
+}
+
+pub open spec fn occurrence_fields(rows: HeadView) -> Set<FieldView> {
+    occurrence_names(rows).to_set()
+}
+
+pub open spec fn rule_fields(rule: RuleView) -> Set<FieldView> {
+    occurrence_fields(rule_occurrences(rule))
+}
+
+pub open spec fn occurrence_constants(rows: HeadView) -> Seq<(FieldView,ValueView)> {
+    rows.filter_map(|row: (FieldView,PatternView)| match row.1 {
+        PatternView::Constant(v) => Some((row.0,v)), PatternView::Variable(_) => None,
+    })
+}
+
+pub open spec fn rule_constants(rule: RuleView) -> Seq<(FieldView,ValueView)> {
+    occurrence_constants(rule_occurrences(rule))
+}
+
+pub open spec fn rule_consistently_typed(rule: RuleView) -> bool {
+    let cs = rule_constants(rule);
+    forall|i: int,j: int| 0 <= i < cs.len() && 0 <= j < cs.len()
+        && (#[trigger] cs[i]).0 == (#[trigger] cs[j]).0 ==> value_ty(cs[i].1) == value_ty(cs[j].1)
+}
+
+/// The field types required by constants. For a consistently typed rule all witnesses agree.
+pub open spec fn rule_ty(rule: RuleView) -> TyMap {
+    let cs = rule_constants(rule);
+    let names = occurrence_names(cs);
+    Map::new(names.to_set(), |f: FieldView| value_ty(cs[names.index_of(f)].1))
+}
+
+pub open spec fn rule_wf(rule: RuleView) -> bool {
+    head_scoped(rule.head) && regex_scoped(rule.tail, rule.head) && rule_consistently_typed(rule)
+        && rule_fields(rule).len() <= history_syntax::MAX_ARITY
+}
+
+/// Both tails must fit in one registry and type environment.
+pub open spec fn head_tails_wf(head: HeadView, left: RegexView, right: RegexView) -> bool {
+    rule_wf(RuleView { mode: RuleMode::Forbid, head, tail: RegexView::Union(seq![left,right]) })
+}
+
+/// A head mismatch is distinct from a matching head with an unsatisfied tail.
+pub open spec fn rule_evaluation_view(
+    rule: RuleView, candidate: RecordView, history: Seq<RecordView>,
 ) -> Option<bool> {
     if !head_matches(rule.head, candidate) { None }
     else { Some(lang(rule.tail, rule.head, candidate, history)) }
 }
 
-/// Rule violation on tuples: fired, and the mode disagrees with tail membership (`def:violates`).
-pub open spec fn rule_violated_view<C: PartialEq>(
-    rule: RuleView<C>, candidate: Seq<C>, history: Seq<Seq<C>>,
+/// A rule is violated if it fires and its mode disagrees with tail membership.
+pub open spec fn rule_violated_view(
+    rule: RuleView, candidate: RecordView, history: Seq<RecordView>,
 ) -> bool {
     match rule_evaluation_view(rule, candidate, history) {
         None => false,
@@ -229,53 +290,64 @@ pub open spec fn rule_violated_view<C: PartialEq>(
     }
 }
 
-// ----- events -----
-
-/// A history of events as the tuples the semantics reads (`event_view`, oldest first).
-pub open spec fn history_view<E: Event>(history: Seq<E>) -> Seq<Seq<E::Component>> {
-    history.map(|i: int, e: E| event_view(e))
+/// The record maps of a history, oldest first.
+pub open spec fn history_view(history: Seq<Record>) -> Seq<RecordView> {
+    history.map_values(|e: Record| e@)
 }
 
 /// The views of a sequence of source rules, in order.
-pub open spec fn rule_views<E: Event>(rules: Seq<Rule<E>>) -> Seq<RuleView<E::Component>> {
-    rules.map(|i: int, r: Rule<E>| r@)
+pub open spec fn rule_views(rules: Seq<Rule>) -> Seq<RuleView> {
+    rules.map_values(|r: Rule| r@)
 }
 
 /// Evaluates the tail over the committed history, excluding the candidate; a head mismatch is
 /// `None`.
-pub open spec fn rule_evaluation<E: Event>(
-    rule: RuleView<E::Component>, candidate: E, history: Seq<E>,
+pub open spec fn rule_evaluation(
+    rule: RuleView, candidate: Record, history: Seq<Record>,
 ) -> Option<bool> {
-    rule_evaluation_view(rule, event_view(candidate), history_view(history))
+    rule_evaluation_view(rule, candidate@, history_view(history))
 }
 
 /// Definition Rule violation (`def:violates`), over events.
-pub open spec fn rule_violated<E: Event>(
-    rule: RuleView<E::Component>, candidate: E, history: Seq<E>,
+pub open spec fn rule_violated(
+    rule: RuleView, candidate: Record, history: Seq<Record>,
 ) -> bool {
-    rule_violated_view(rule, event_view(candidate), history_view(history))
+    rule_violated_view(rule, candidate@, history_view(history))
 }
 
 /// Definition Policy violation (`def:policy-violates`): some rule is violated.
-pub open spec fn policy_denies<E: Event>(
-    rules: Seq<RuleView<E::Component>>, candidate: E, history: Seq<E>,
+pub open spec fn policy_denies(
+    rules: Seq<RuleView>, candidate: Record, history: Seq<Record>,
 ) -> bool {
     exists|i: int| 0 <= i < rules.len() && #[trigger] rule_violated(rules[i], candidate, history)
 }
 
 /// The policy permits the candidate after the history: no rule is violated.
-pub open spec fn policy_permits<E: Event>(
-    rules: Seq<RuleView<E::Component>>, candidate: E, history: Seq<E>,
+pub open spec fn policy_permits(
+    rules: Seq<RuleView>, candidate: Record, history: Seq<Record>,
 ) -> bool {
     !policy_denies(rules, candidate, history)
 }
 
 /// `index` is the first violated rule in source order (the monitor's reported rule).
-pub open spec fn least_violation<E: Event>(
-    rules: Seq<RuleView<E::Component>>, candidate: E, history: Seq<E>, index: int,
+pub open spec fn least_violation(
+    rules: Seq<RuleView>, candidate: Record, history: Seq<Record>, index: int,
 ) -> bool {
     0 <= index < rules.len() && rule_violated(rules[index], candidate, history)
         && forall|j: int| 0 <= j < index ==> !rule_violated(rules[j], candidate, history)
+}
+
+pub open spec fn history_well_typed(history: Seq<RecordView>) -> bool {
+    lub_exists(history.map_values(|r: RecordView| record_ty(r)))
+}
+
+pub open spec fn retained_types(rules: Seq<RuleView>, history: Seq<RecordView>) -> Seq<TyMap> {
+    rules.map_values(|r: RuleView| rule_ty(r)) + history.map_values(|r: RecordView| record_ty(r))
+}
+
+pub open spec fn well_typed(rules: Seq<RuleView>, history: Seq<RecordView>, candidate: RecordView) -> bool {
+    (forall|i: int| 0 <= i < rules.len() ==> rule_consistently_typed(#[trigger] rules[i]))
+        && lub_exists(retained_types(rules, history) + seq![record_ty(candidate)])
 }
 
 } // verus!

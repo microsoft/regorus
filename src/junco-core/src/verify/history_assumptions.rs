@@ -54,7 +54,7 @@ verus! {
 // `same_numeric_reference`, `CompiledRule::same_owner`) are faithful because every compared type
 // has a unique-per-allocation value: `HistoryStore` is constructed only by `HistoryStore::new`,
 // one static singleton per arity, and stores of different arity differ in `domains@.len()`;
-// `Store<E>` is constructed only by `Store::new`, whose `id` comes from the verified never-recycled
+// `Store` is constructed only by `Store::new`, whose `id` comes from the verified never-recycled
 // store-id allocator, and neither type is `Clone`. Keep both facts when adding constructors.
 pub uninterp spec fn arc_identity<T>(arc: Arc<T>) -> vstd::resource::Loc;
 pub uninterp spec fn reference_identity<T>(value: &T) -> vstd::resource::Loc;

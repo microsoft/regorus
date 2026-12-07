@@ -1,345 +1,241 @@
-//! The policy questions the analyzer decides (paper Section 5, Definition
-//! `def:policy-refinement`, appendix `app:policy-reduction`), declared domains, symbolic
-//! counterexamples with their real instances, fresh-value capacity, and per-case minimality.
-//! Everything is stated over real events `E` through the semantics (`junco_core::spec::semantics`).
+//! Policy refinement, coverage, and tail inclusion over named records. A declared domain
+//! asserts presence as well as membership. Undeclared fields may be absent.
 
-use crate::spec::semantics::*;
-use history_syntax::event::specs::EventSpec;
-use history_syntax::spec::events::{
-    AtomView, HeadView, PatternView, RegexView, RuleView, TestView, arity, event_view,
-};
-use history_syntax::{Event, MAX_ARITY, RuleMode};
+use crate::spec::semantics::{head_matches, history_view, lang, policy_denies, rule_violated_view};
+use alloc::string::String;
+use history_syntax::spec::records::*;
+use history_syntax::{MAX_ARITY, Record, RuleMode, Ty, Value};
 use vstd::prelude::*;
-use vstd::std_specs::cmp::PartialEqSpec;
 
 verus! {
 
-broadcast use vstd::seq::group_seq_lemmas;
+broadcast use {vstd::seq::group_seq_lemmas, vstd::map::group_map_lemmas};
 
-// ----- declared domains -----
+pub type DomainsView = Map<FieldView, Option<Set<ValueView>>>;
+/// Includes every registered field, even when it has no known present values. Absence
+/// is a separate, always-known class (not a `ValueView` and never a fresh choice).
+pub type KnownView = Map<FieldView, Set<ValueView>>;
 
-/// The values a coordinate ranges over: all values of its type (`None`), or a declared finite
-/// set. The paper assumes infinite domains (`sec:events`); declared finite domains are an
-/// implementation feature (`Domains::with_domain`).
-pub type DomainsView<C> = Seq<Option<Set<C>>>;
+pub open spec fn domain_at(d: DomainsView, k: FieldView) -> Option<Set<ValueView>> {
+    if d.contains_key(k) { d[k] } else { None }
+}
 
-/// `value` lies in the domain: always for an undeclared coordinate, up to `eq_spec` for a declared
-/// set.
-pub open spec fn in_domain<T: PartialEq>(domain: Option<Set<T>>, value: T) -> bool {
-    match domain {
+pub open spec fn in_domain(domain: Option<Set<ValueView>>, value: ValueView) -> bool {
+    match domain { None => true, Some(vs) => vs.contains(value) }
+}
+
+pub open spec fn all_of_type(vs: Set<ValueView>, t: Ty) -> bool {
+    forall|v: ValueView| #[trigger] vs.contains(v) ==> value_ty(v) == t
+}
+
+pub open spec fn domains_wf(d: DomainsView) -> bool {
+    d.dom().len() <= MAX_ARITY && forall|k: FieldView| #[trigger] d.contains_key(k) ==> match d[k] {
         None => true,
-        Some(values) => exists|w: T| values.contains(w) && value.eq_spec(&w),
+        Some(vs) => vs.len() > 0 && (exists|t: Ty| #[trigger] all_of_type(vs, t)),
     }
 }
 
-/// A component tuple lies coordinate-wise in the domains.
-pub open spec fn event_in<C: PartialEq>(domains: DomainsView<C>, event: Seq<C>) -> bool {
-    1 <= domains.len() <= MAX_ARITY && event.len() == domains.len()
-        && forall|i: int| 0 <= i < domains.len() ==> in_domain(#[trigger] domains[i], event[i])
+pub open spec fn event_in(d: DomainsView, e: RecordView) -> bool {
+    forall|k: FieldView| #[trigger] domain_at(d, k) is Some ==>
+        e.contains_key(k) && in_domain(domain_at(d, k), e[k])
 }
 
-/// Every event of a history lies in the domains.
-pub open spec fn history_in<C: PartialEq>(domains: DomainsView<C>, history: Seq<Seq<C>>) -> bool {
-    forall|i: int| 0 <= i < history.len() ==> #[trigger] event_in(domains, history[i])
+pub open spec fn history_in(d: DomainsView, h: Seq<RecordView>) -> bool {
+    forall|i: int| 0 <= i < h.len() ==> #[trigger] event_in(d, h[i])
 }
 
-/// `v` equals no member of `values`.
-pub open spec fn misses<T: PartialEq>(values: Set<T>, v: T) -> bool {
-    forall|w: T| values.contains(w) ==> !v.eq_spec(&w)
+pub open spec fn in_domains(d: DomainsView, c: RecordView, h: Seq<RecordView>) -> bool {
+    event_in(d, c) && history_in(d, h)
 }
 
-/// A real candidate and history inside the declared domains (undeclared coordinate = every
-/// value of its type).
-pub open spec fn in_domains<E: Event>(
-    domains: DomainsView<E::Component>, candidate: E, history: Seq<E>,
-) -> bool {
-    event_in(domains, event_view(candidate)) && history_in(domains, history_view(history))
+pub open spec fn denies_view(p: Seq<RuleView>, c: RecordView, h: Seq<RecordView>) -> bool {
+    exists|i: int| 0 <= i < p.len() && #[trigger] rule_violated_view(p[i], c, h)
 }
 
-/// Declared domains: one slot per coordinate; a declared set is nonempty and tagged with its
-/// coordinate; `Set` is finite by construction in this vstd.
-pub open spec fn domains_wf<E: Event>(domains: DomainsView<E::Component>) -> bool {
-    domains.len() == arity::<E>() && forall|i: int| 0 <= i < domains.len() ==> match #[trigger] domains[i] {
-        None => true,
-        Some(values) => values.len() > 0
-            && forall|v: E::Component| values.contains(v) ==> E::coordinate_spec(v) == i,
+pub proof fn lemma_concrete_denial(p: Seq<RuleView>, c: Record, h: Seq<Record>)
+    ensures policy_denies(p, c, h) == denies_view(p, c@, history_view(h)),
+{
+    if policy_denies(p, c, h) {
+        let i = choose|i: int| 0 <= i < p.len() && #[trigger] crate::spec::semantics::rule_violated(p[i], c, h);
+        assert(rule_violated_view(p[i], c@, history_view(h)));
+    } else if denies_view(p, c@, history_view(h)) {
+        let i = choose|i: int| 0 <= i < p.len() && #[trigger] rule_violated_view(p[i], c@, history_view(h));
+        assert(crate::spec::semantics::rule_violated(p[i], c, h));
     }
 }
 
-// ----- the questions (`def:policy-refinement`, `app:policy-reduction`) -----
-
-/// `P ⊑ Q` (`def:policy-refinement`): every pair in the domains permitted by `P` is permitted by
-/// `Q`.
-pub open spec fn refines<E: Event>(
-    domains: DomainsView<E::Component>, p: Seq<RuleView<E::Component>>, q: Seq<RuleView<E::Component>>,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) && policy_permits(p, c, h)
-        ==> #[trigger] policy_permits(q, c, h)
+pub open spec fn refines(d: DomainsView, p: Seq<RuleView>, q: Seq<RuleView>) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && !denies_view(p, c, h)
+        ==> !#[trigger] denies_view(q, c, h)
 }
 
-/// `P` covers `rule`: every pair the rule violates is denied by `P` (`app:policy-reduction`).
-pub open spec fn covers<E: Event>(
-    domains: DomainsView<E::Component>, p: Seq<RuleView<E::Component>>, rule: RuleView<E::Component>,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) && #[trigger] rule_violated(rule, c, h)
-        ==> policy_denies(p, c, h)
+pub open spec fn covers(d: DomainsView, p: Seq<RuleView>, rule: RuleView) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && #[trigger] rule_violated_view(rule, c, h)
+        ==> denies_view(p, c, h)
 }
 
-/// The rule violates no pair in the domains.
-pub open spec fn never_denies<E: Event>(
-    domains: DomainsView<E::Component>, rule: RuleView<E::Component>,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) ==> !#[trigger] rule_violated(rule, c, h)
+pub open spec fn never_denies(d: DomainsView, rule: RuleView) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) ==> !#[trigger] rule_violated_view(rule, c, h)
 }
 
-/// The rule violates every pair in the domains whose candidate matches its head.
-pub open spec fn always_denies<E: Event>(
-    domains: DomainsView<E::Component>, rule: RuleView<E::Component>,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) && head_matches(rule.head, event_view(c))
-        ==> #[trigger] rule_violated(rule, c, h)
+pub open spec fn always_denies(d: DomainsView, rule: RuleView) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && head_matches(rule.head, c)
+        ==> #[trigger] rule_violated_view(rule, c, h)
 }
 
-/// `forbid head Univ`: denies every candidate matching `head` (vacuity through refinement).
-pub open spec fn forbid_all<C>(head: HeadView<C>) -> RuleView<C> {
+pub open spec fn forbid_all(head: HeadView) -> RuleView {
     RuleView { mode: RuleMode::Forbid, head, tail: RegexView::All }
 }
 
-/// Tail inclusion for every matching candidate in the domains: `L(left) ⊆ L(right)` read with
-/// the head's bindings.
-pub open spec fn tails_included<E: Event>(
-    domains: DomainsView<E::Component>, head: HeadView<E::Component>,
-    left: RegexView<E::Component>, right: RegexView<E::Component>,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) && head_matches(head, event_view(c))
-        && #[trigger] lang(left, head, event_view(c), history_view(h))
-        ==> lang(right, head, event_view(c), history_view(h))
+pub open spec fn tails_included(d: DomainsView, head: HeadView, left: RegexView, right: RegexView) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && head_matches(head, c)
+        && #[trigger] lang(left, head, c, h) ==> lang(right, head, c, h)
 }
 
-// ----- symbolic counterexamples and their real instances -----
+/// Keep concrete names and constant representatives in the symbolic row witness. Logical
+/// equality everywhere below is equality of their views, not of Rust representations.
+pub enum SymbolicView { Constant(Value), Fresh(nat) }
+pub type SymbolicRecordView = Seq<(String, SymbolicView)>;
+pub struct CexView { pub candidate: SymbolicRecordView, pub history: Seq<SymbolicRecordView> }
+pub enum InclusionView { Holds, Counterexample(CexView), Exhausted }
+pub type FreshChoice = spec_fn(FieldView) -> spec_fn(nat) -> Value;
 
-/// `Value<T>`: a constant, or a numbered value of an undeclared coordinate that equals no
-/// constant the analyzer knows.
-pub enum ValueView<T> { Constant(T), Fresh(nat) }
-
-pub type ComponentsView<C> = Seq<ValueView<C>>;
-
-/// `Counterexample<E>`: a candidate and a history (oldest first).
-pub struct CexView<C> { pub candidate: ComponentsView<C>, pub history: Seq<ComponentsView<C>> }
-
-/// `Inclusion<E>`: the answer to a query.
-pub enum InclusionView<C> { Holds, Counterexample(CexView<C>), Exhausted }
-
-/// Per-coordinate choice of a value for each fresh number.
-pub type FreshChoice<C> = Seq<spec_fn(nat) -> C>;
-
-/// The real value a symbolic value denotes under the choice `f` of its coordinate.
-pub open spec fn value_of<T>(v: ValueView<T>, f: spec_fn(nat) -> T) -> T {
-    match v { ValueView::Constant(c) => c, ValueView::Fresh(n) => f(n) }
+pub open spec fn symbol_at(row: SymbolicRecordView, k: FieldView) -> Option<SymbolicView> {
+    let names = field_names(row);
+    if names.contains(k) { Some(row[names.index_of(k)].1) } else { None }
 }
 
-/// The real tuple a symbolic tuple denotes.
-pub open spec fn event_of<C>(c: ComponentsView<C>, f: FreshChoice<C>) -> Seq<C> {
-    Seq::new(c.len(), |i: int| value_of(c[i], f[i]))
+pub open spec fn value_of(s: SymbolicView, f: spec_fn(nat) -> Value) -> Value {
+    match s { SymbolicView::Constant(v) => v, SymbolicView::Fresh(n) => f(n) }
 }
 
-/// The real history a symbolic history denotes.
-pub open spec fn history_of<C>(cex: CexView<C>, f: FreshChoice<C>) -> Seq<Seq<C>> {
-    cex.history.map(|i: int, c: ComponentsView<C>| event_of(c, f))
+/// Concrete, finite input rows for `Record::new`. Choosing a value never creates or removes a field.
+pub open spec fn rows_of(row: SymbolicRecordView, f: FreshChoice) -> Seq<(String, Value)> {
+    row.map_values(|p: (String, SymbolicView)| (p.0, value_of(p.1, f(p.0@))))
 }
 
-/// Fresh numbers used at one coordinate.
-pub open spec fn fresh_used<C>(cex: CexView<C>, coordinate: int) -> ISet<nat> {
-    ISet::new(|n: nat| (0 <= coordinate < cex.candidate.len()
-        && cex.candidate[coordinate] == ValueView::<C>::Fresh(n))
-        || exists|i: int| 0 <= i < cex.history.len() && 0 <= coordinate < cex.history[i].len()
-            && #[trigger] cex.history[i][coordinate] == ValueView::<C>::Fresh(n))
+pub open spec fn event_of(row: SymbolicRecordView, f: FreshChoice) -> RecordView {
+    fields_view(rows_of(row, f))
 }
 
-/// Every symbolic tuple of the counterexample has `arity` coordinates.
-pub open spec fn cex_arity<C>(cex: CexView<C>, arity: nat) -> bool {
-    cex.candidate.len() == arity
-        && forall|i: int| 0 <= i < cex.history.len() ==> #[trigger] cex.history[i].len() == arity
+pub open spec fn history_of(cex: CexView, f: FreshChoice) -> Seq<RecordView> {
+    cex.history.map_values(|row: SymbolicRecordView| event_of(row, f))
 }
 
-/// Fresh numbers at coordinate `i` map to pairwise distinct values tagged `i`, inside the
-/// domain, equal to no known constant.
-pub open spec fn choice_ok<E: Event>(
-    f: spec_fn(nat) -> E::Component, used: ISet<nat>, known: Set<E::Component>,
-    domain: Option<Set<E::Component>>, i: int,
-) -> bool {
+pub open spec fn uses(row: SymbolicRecordView, k: FieldView, n: nat) -> bool {
+    symbol_at(row, k) == Some(SymbolicView::Fresh(n))
+}
+
+pub open spec fn fresh_used(cex: CexView, k: FieldView) -> ISet<nat> {
+    ISet::new(|n: nat| uses(cex.candidate, k, n) || exists|i: int| 0 <= i < cex.history.len()
+        && #[trigger] uses(cex.history[i], k, n))
+}
+
+pub open spec fn symbolic_row_wf(d: DomainsView, known: KnownView, row: SymbolicRecordView) -> bool {
+    &&& row.len() <= MAX_ARITY && field_names(row).no_duplicates()
+    &&& field_names(row).to_set().subset_of(known.dom())
+    &&& forall|k: FieldView| match #[trigger] symbol_at(row, k) {
+        Some(SymbolicView::Constant(v)) => known[k].contains(v@) && in_domain(domain_at(d, k), v@),
+        Some(SymbolicView::Fresh(_)) | None => domain_at(d, k) is None,
+    }
+}
+
+pub open spec fn cex_wf(d: DomainsView, known: KnownView, cex: CexView) -> bool {
+    &&& known.dom().len() <= MAX_ARITY && domains_wf(d) && d.dom().subset_of(known.dom())
+    &&& symbolic_row_wf(d, known, cex.candidate)
+    &&& forall|i: int| 0 <= i < cex.history.len() ==> #[trigger] symbolic_row_wf(d, known, cex.history[i])
+}
+
+pub open spec fn fresh_value(v: Value, t: Ty, known: Set<ValueView>, domain: Option<Set<ValueView>>) -> bool {
+    value_ty(v@) == t && !known.contains(v@) && in_domain(domain, v@)
+}
+
+pub open spec fn choice_ok(f: spec_fn(nat) -> Value, used: ISet<nat>, known: Set<ValueView>,
+    domain: Option<Set<ValueView>>, t: Ty) -> bool {
+    &&& all_of_type(known, t)
     &&& forall|m: nat, n: nat| #![trigger used.contains(m), used.contains(n)]
-        used.contains(m) && used.contains(n) && m != n ==> !f(m).eq_spec(&f(n))
-    &&& forall|n: nat, k: E::Component| #![trigger used.contains(n), known.contains(k)]
-        used.contains(n) && known.contains(k) ==> !f(n).eq_spec(&k)
-    &&& forall|n: nat| #[trigger] used.contains(n) ==> in_domain(domain, f(n)) && E::coordinate_spec(f(n)) == i
+        used.contains(m) && used.contains(n) && m != n ==> f(m)@ != f(n)@
+    &&& forall|n: nat| #[trigger] used.contains(n) ==> fresh_value(f(n), t, known, domain)
 }
 
-/// A choice of fresh values admissible at every coordinate of the counterexample.
-pub open spec fn admissible<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>,
-    cex: CexView<E::Component>, f: FreshChoice<E::Component>,
-) -> bool {
-    &&& domains.len() == arity::<E>() && known.len() == arity::<E>() && f.len() == arity::<E>()
-    &&& cex_arity(cex, arity::<E>())
-    &&& forall|i: int| 0 <= i < arity::<E>()
-        ==> choice_ok::<E>(#[trigger] f[i], fresh_used(cex, i), known[i], domains[i], i)
+pub open spec fn field_choice_ok(d: DomainsView, known: KnownView, cex: CexView, k: FieldView,
+    f: spec_fn(nat) -> Value) -> bool {
+    exists|t: Ty| #[trigger] choice_ok(f, fresh_used(cex, k), known[k], domain_at(d, k), t)
 }
 
-/// `(c, h)` is the real pair the symbolic counterexample denotes under `f`.
-pub open spec fn instantiates<E: Event>(
-    cex: CexView<E::Component>, f: FreshChoice<E::Component>, c: E, h: Seq<E>,
-) -> bool {
-    event_view(c) == event_of(cex.candidate, f) && history_view(h) == history_of(cex, f)
+pub open spec fn admissible(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice) -> bool {
+    cex_wf(d, known, cex) && forall|k: FieldView| known.contains_key(k) ==>
+        #[trigger] field_choice_ok(d, known, cex, k, f(k))
 }
 
-/// Some admissible choice denotes a real pair.
-pub open spec fn cex_has_instance<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-) -> bool {
-    exists|f: FreshChoice<E::Component>, c: E, h: Seq<E>|
-        admissible::<E>(domains, known, cex, f) && #[trigger] instantiates::<E>(cex, f, c, h)
+/// A concrete, bounded input for `materialize_rows`. The public record constructor
+/// sorts the live prefix; the rest of the buffer has no semantic meaning.
+pub type RowBuffer = [(String, Value); MAX_ARITY];
+
+pub open spec fn realizable(r: RecordView) -> bool {
+    exists|buf: RowBuffer, len: usize| len <= MAX_ARITY
+        && field_names(buf@.take(len as int)).no_duplicates() && #[trigger] fields_view(buf@.take(len as int)) == r
 }
 
-/// Every real instance lies in the domains and satisfies `fails`.
-pub open spec fn every_instance<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-    fails: spec_fn(E, Seq<E>) -> bool,
-) -> bool {
-    forall|f: FreshChoice<E::Component>, c: E, h: Seq<E>|
-        admissible::<E>(domains, known, cex, f) && #[trigger] instantiates::<E>(cex, f, c, h)
-        ==> in_domains::<E>(domains, c, h) && fails(c, h)
+pub open spec fn instantiates(cex: CexView, f: FreshChoice, c: RecordView, h: Seq<RecordView>) -> bool {
+    c == event_of(cex.candidate, f) && h == history_of(cex, f)
 }
 
-/// Coordinate `i` offers at least `k` pairwise distinct values tagged `i`, inside its domain,
-/// equal to no known constant.
-pub open spec fn fresh_capacity<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-) -> bool {
-    exists|vs: Seq<E::Component>| #[trigger] vs.len() == k
-        && (forall|a: int, b: int| 0 <= a < b < vs.len() ==> !vs[a].eq_spec(&vs[b]))
-        && forall|a: int| 0 <= a < vs.len() ==> E::coordinate_spec(#[trigger] vs[a]) == i
-            && in_domain(domains[i], vs[a]) && misses(known[i], vs[a])
+pub open spec fn cex_has_instance(d: DomainsView, known: KnownView, cex: CexView) -> bool {
+    exists|f: FreshChoice, c: RecordView, h: Seq<RecordView>| admissible(d, known, cex, f)
+        && #[trigger] instantiates(cex, f, c, h) && in_domains(d, c, h)
+        && realizable(c) && (forall|i: int| 0 <= i < h.len() ==> #[trigger] realizable(h[i]))
+        && lub_exists((h.push(c)).map_values(|r: RecordView| record_ty(r)))
 }
 
-/// Capacity for exactly the fresh values the counterexample uses (zero at declared coordinates).
-pub open spec fn capacity_for<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-) -> bool {
-    forall|i: int| 0 <= i < arity::<E>()
-        ==> #[trigger] fresh_capacity::<E>(domains, known, i, fresh_used(cex, i).len())
+pub type Question = spec_fn(RecordView, Seq<RecordView>) -> bool;
+
+pub open spec fn every_instance(d: DomainsView, known: KnownView, cex: CexView, fails: Question) -> bool {
+    forall|f: FreshChoice, c: RecordView, h: Seq<RecordView>| admissible(d, known, cex, f)
+        && #[trigger] instantiates(cex, f, c, h) ==> in_domains(d, c, h) && fails(c, h)
 }
 
-// ----- minimality (over events) -----
-
-/// `c2` agrees with `c` on equality with every known constant (so it lies in the same candidate
-/// case of every split the analyzer makes).
-pub open spec fn same_profile<C: PartialEq>(known: Seq<Set<C>>, c: Seq<C>, c2: Seq<C>) -> bool {
-    &&& c.len() == known.len() && c2.len() == known.len()
-    &&& forall|i: int, k: C| 0 <= i < known.len() && #[trigger] known[i].contains(k)
-        ==> (c[i].eq_spec(&k) == c2[i].eq_spec(&k))
+/// Each member is a present, realizable value distinct from every known value. The
+/// implicit absent class occupies no slot in this pool, even when there are no constants.
+pub open spec fn fresh_pool(vs: Seq<Value>, k: nat, t: Ty, fixed: Set<ValueView>, d: Option<Set<ValueView>>) -> bool {
+    &&& vs.len() == k && all_of_type(fixed, t)
+    &&& forall|a: int, b: int| 0 <= a < b < vs.len() ==> (#[trigger] vs[a])@ != (#[trigger] vs[b])@
+    &&& forall|a: int| 0 <= a < vs.len() ==> fresh_value(#[trigger] vs[a], t, fixed, d)
 }
 
-/// No failing pair in the domains has a history shorter than `n`.
-pub open spec fn shortest<E: Event>(
-    domains: DomainsView<E::Component>, n: nat, fails: spec_fn(E, Seq<E>) -> bool,
-) -> bool {
-    forall|c: E, h: Seq<E>| in_domains::<E>(domains, c, h) && h.len() < n ==> !#[trigger] fails(c, h)
+pub open spec fn fresh_capacity(d: DomainsView, known: KnownView, field: FieldView, k: nat) -> bool {
+    exists|t: Ty, vs: Seq<Value>| #[trigger] fresh_pool(vs, k, t, known[field], domain_at(d, field))
 }
 
-/// No failing pair with the constant profile of `c` has a history shorter than `n` (minimum
-/// length per inclusion query, Theorem `thm:search`).
-pub open spec fn shortest_in_case<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, c: E, n: nat,
-    fails: spec_fn(E, Seq<E>) -> bool,
-) -> bool {
-    forall|c2: E, h: Seq<E>| in_domains::<E>(domains, c2, h) && h.len() < n
-        && same_profile(known, event_view(c), event_view(c2)) ==> !#[trigger] fails(c2, h)
+pub open spec fn capacity_for(d: DomainsView, known: KnownView, cex: CexView) -> bool {
+    forall|k: FieldView| known.contains_key(k) ==> #[trigger] fresh_capacity(d, known, k, fresh_used(cex, k).len())
 }
 
-/// Per-case minimality: every real instance is shortest among candidates with its constant
-/// profile.
-pub open spec fn minimal_in_case<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-    fails: spec_fn(E, Seq<E>) -> bool,
-) -> bool {
-    forall|f: FreshChoice<E::Component>, c: E, h: Seq<E>|
-        admissible::<E>(domains, known, cex, f) && #[trigger] instantiates::<E>(cex, f, c, h)
-        ==> shortest_in_case::<E>(domains, known, c, cex.history.len(), fails)
+/// Distinguish absence independently of every present constant, including at a field
+/// with no known present values. Unregistered fields are invisible to candidate cases.
+pub open spec fn same_profile(known: KnownView, c: RecordView, c2: RecordView) -> bool {
+    forall|k: FieldView| #[trigger] known.contains_key(k) ==>
+        c.contains_key(k) == c2.contains_key(k) && (c.contains_key(k) ==>
+            forall|v: ValueView| #[trigger] known[k].contains(v) ==> (c[k] == v) == (c2[k] == v))
 }
 
-// ----- the constants a rule mentions (what `known` and freshness are relative to) -----
-
-/// The constant of a head or atom pattern, if any.
-pub open spec fn pattern_constant<C>(pattern: PatternView<C>) -> Set<C> {
-    match pattern { PatternView::Constant(c) => Set::empty().insert(c), PatternView::Variable(_) => Set::empty() }
+pub open spec fn shortest(d: DomainsView, n: nat, fails: Question) -> bool {
+    forall|c: RecordView, h: Seq<RecordView>| in_domains(d, c, h) && h.len() < n ==> !#[trigger] fails(c, h)
 }
 
-/// A finite union, built from finite sets rather than an unrestricted comprehension.
-pub open spec fn constants_union<C>(sets: Seq<Set<C>>) -> Set<C>
-    decreases sets.len(),
-{
-    if sets.len() == 0 { Set::empty() }
-    else { constants_union(sets.drop_last()).union(sets.last()) }
+pub open spec fn shortest_in_case(d: DomainsView, known: KnownView, c: RecordView, n: nat, fails: Question) -> bool {
+    forall|c2: RecordView, h: Seq<RecordView>| in_domains(d, c2, h) && h.len() < n
+        && same_profile(known, c, c2) ==> !#[trigger] fails(c2, h)
 }
 
-/// The constants a test compares coordinate `coordinate` against.
-pub open spec fn test_constant_at<C>(test: TestView<C>, coordinate: int) -> Set<C>
-    decreases test,
-{
-    match test {
-        TestView::True | TestView::False => Set::empty(),
-        TestView::Atom { pattern, .. } =>
-            if coordinate == pattern.component { pattern_constant(pattern.pattern) } else { Set::empty() },
-        TestView::And(cs) | TestView::Or(cs) => test_constant_forest(cs, coordinate),
-    }
+pub open spec fn minimal_in_case(d: DomainsView, known: KnownView, cex: CexView, fails: Question) -> bool {
+    forall|f: FreshChoice, c: RecordView, h: Seq<RecordView>| admissible(d, known, cex, f)
+        && #[trigger] instantiates(cex, f, c, h) ==> shortest_in_case(d, known, c, cex.history.len(), fails)
 }
 
-pub open spec fn test_constant_forest<C>(tests: Seq<TestView<C>>, coordinate: int) -> Set<C>
-    decreases tests,
-{
-    if tests.len() == 0 { Set::empty() }
-    else { test_constant_forest(tests.drop_last(), coordinate).union(test_constant_at(tests.last(), coordinate)) }
-}
-
-/// The constants a test mentions, per coordinate.
-pub open spec fn test_constants<C>(test: TestView<C>, arity: nat) -> Seq<Set<C>> {
-    Seq::new(arity, |j: int| test_constant_at(test, j))
-}
-
-/// The constants a tail compares coordinate `coordinate` against.
-pub open spec fn regex_constant_at<C>(regex: RegexView<C>, coordinate: int) -> Set<C>
-    decreases regex,
-{
-    match regex {
-        RegexView::Empty | RegexView::All | RegexView::Epsilon => Set::empty(),
-        RegexView::Test(test) => test_constant_at(test, coordinate),
-        RegexView::Union(cs) | RegexView::Concat(cs) | RegexView::Intersect(cs) => regex_constant_forest(cs, coordinate),
-        RegexView::Star(child) | RegexView::Not(child) => regex_constant_at(*child, coordinate),
-    }
-}
-
-pub open spec fn regex_constant_forest<C>(regexes: Seq<RegexView<C>>, coordinate: int) -> Set<C>
-    decreases regexes,
-{
-    if regexes.len() == 0 { Set::empty() }
-    else { regex_constant_forest(regexes.drop_last(), coordinate).union(regex_constant_at(regexes.last(), coordinate)) }
-}
-
-/// The constants a tail mentions, per coordinate.
-pub open spec fn regex_constants<C>(regex: RegexView<C>, arity: nat) -> Seq<Set<C>> {
-    Seq::new(arity, |j: int| regex_constant_at(regex, j))
-}
-
-/// The constants of a head, per coordinate.
-pub open spec fn head_constants<C>(head: HeadView<C>) -> Seq<Set<C>> {
-    head.map(|i: int, pattern: PatternView<C>| pattern_constant(pattern))
-}
-
-/// Exact finite constants of the head and tail, separately at every coordinate.
-pub open spec fn rule_constants<C>(rule: RuleView<C>) -> Seq<Set<C>> {
-    Seq::new(rule.head.len(), |i: int|
-        regex_constants(rule.tail, rule.head.len())[i].union(head_constants(rule.head)[i]))
+/// Field-indexed projection of the semantics' head-and-tail constant list.
+pub open spec fn constants_at(constants: Seq<(FieldView, ValueView)>, k: FieldView) -> Set<ValueView> {
+    constants.filter(|p: (FieldView, ValueView)| p.0 == k).map_values(|p: (FieldView, ValueView)| p.1).to_set()
 }
 
 } // verus!

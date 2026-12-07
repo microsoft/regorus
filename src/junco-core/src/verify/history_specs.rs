@@ -683,6 +683,7 @@ pub proof fn lemma_interp_prepend<L>(sem: spec_fn(L, EventView) -> bool, e: Even
 pub enum Term {
     Constant(nat),
     Variable(Component),
+    Absent,
 }
 
 pub enum SrcTest {
@@ -705,7 +706,7 @@ pub open spec fn head_field_match(head: HeadField, request: nat, binding: nat) -
     match head {
         HeadField::Any => binding == 0,
         HeadField::Constant(value) => request == value && binding == 0,
-        HeadField::Bind => binding == request,
+        HeadField::Bind => binding == request && request != 0,
     }
 }
 
@@ -722,6 +723,7 @@ pub open spec fn term_value(theta: Subst, term: Term) -> nat {
     match term {
         Term::Constant(value) => value,
         Term::Variable(field) => field_value(theta, field),
+        Term::Absent => 0,
     }
 }
 
@@ -743,6 +745,7 @@ pub open spec fn term_wf(field: Component, term: Term, head: Head) -> bool {
     field.0 < head.len() && match term {
         Term::Constant(value) => 0 < value <= u64::MAX,
         Term::Variable(variable) => variable == field && head_field(head, field) is Bind,
+        Term::Absent => true,
     }
 }
 

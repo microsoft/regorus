@@ -1,78 +1,100 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Core-owned byte identities and histories with the shared Program-keyed graph cache.
+//! One Junco record store per wrapper: its field registry, budgets, shared histories, and the
+//! Program-keyed graph cache.
 
 #![allow(clippy::redundant_pub_crate)]
 
 use super::limits::RegorusLimits;
 use super::HistoryError;
-use crate::rvm::program::Program;
+use crate::rvm::program::{HistoryTableRule, Program};
 use crate::utils::limits::ExecutionTimer;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use history_semantics::runtime::RuleRuntime;
-pub use history_store::store::{Event, HistoryHandle};
-use history_store::store::{HistoryRecord, HistoryStore as CoreHistoryStore};
-use history_store::{Metered, StoreLimits};
-use history_syntax::{Component, RuleMode};
-use junco_core::compile::{lower_flat, FlatEncoder};
-use junco_core::flat::FlatPair;
+use history_store::limits::GraphReservation;
+use history_store::store::Event as NumericEvent;
+use history_store::{History, Store, StoreLimits};
+use history_syntax::{Record, RuleMode, MAX_ARITY};
+use junco_core::flat::{FlatHead, FlatPair, FlatTerm, FlatTest};
 use junco_core::limits::Limits as _;
 use junco_core::observation::ObservationWorld;
 #[cfg(feature = "std")]
 use parking_lot::Mutex;
 #[cfg(not(feature = "std"))]
 use spin::Mutex;
-use vstd::prelude::*;
 
 const HISTORY_CACHE_CAPACITY: usize = 16;
-/// Coordinates per event: principal, action, resource.
-const ARITY: usize = 3;
 
-/// A Program-keyed table cache over the process-wide arity-3 history store. Identities and
-/// histories are shared by every wrapper; wrapper construction is not an isolation boundary.
-#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+/// A Junco record store with up to `MAX_ARITY` named fields and a Program-keyed table cache.
+/// A field's first value or rule constant fixes its type for every history of this store.
 pub struct HistoryStore {
-    core: Arc<CoreHistoryStore>,
+    store: Arc<Store>,
     tables: Mutex<Vec<TableCacheEntry>>,
-    pub(crate) meter: Metered,
 }
 
-impl Default for HistoryStore {
-    fn default() -> Self {
-        Self::with_limits(StoreLimits::default())
+impl core::fmt::Debug for HistoryStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HistoryStore").finish_non_exhaustive()
+    }
+}
+
+/// A shared, appendable record history owned by one [`HistoryStore`].
+#[derive(Clone)]
+pub struct HistoryHandle(pub(crate) Arc<Mutex<History>>);
+
+impl core::fmt::Debug for HistoryHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HistoryHandle").finish_non_exhaustive()
     }
 }
 
 /// A retained program Arc prevents pointer identity from being reused while cached.
-#[derive(Debug)]
 struct TableCacheEntry {
     program: Arc<Program>,
     table: usize,
     runtime: Arc<HistoryTableRuntime>,
 }
 
-#[derive(Debug)]
 pub(crate) struct HistoryTableRuntime {
     pub(crate) rules: Vec<HistoryRuleSlot>,
 }
 
-#[derive(Debug)]
 pub(crate) struct HistoryRuleSlot {
     pub(crate) mode: RuleMode,
     pub(crate) template: FlatPair<u64>,
-    pub(crate) current: Mutex<Arc<Mutex<RuleRuntime>>>,
+    pub(crate) current: Mutex<Arc<RuleGeneration>>,
+}
+
+/// One graph generation. Its arena stays charged to the store while any cursor pins it,
+/// including after replacement or table eviction.
+pub(crate) struct RuleGeneration {
+    runtime: Mutex<RuleRuntime>,
+    _arena: GraphReservation,
+}
+
+impl core::ops::Deref for RuleGeneration {
+    type Target = Mutex<RuleRuntime>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl core::fmt::Debug for RuleGeneration {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RuleGeneration").finish_non_exhaustive()
+    }
 }
 
 impl HistoryRuleSlot {
     /// Replace only the exhausted generation; other callers may already have won.
     pub(crate) fn replace(
         &self,
-        exhausted: &Arc<Mutex<RuleRuntime>>,
-        replacement: Arc<Mutex<RuleRuntime>>,
-    ) -> Arc<Mutex<RuleRuntime>> {
+        exhausted: &Arc<RuleGeneration>,
+        replacement: Arc<RuleGeneration>,
+    ) -> Arc<RuleGeneration> {
         let mut current = self.current.lock();
         if Arc::ptr_eq(&current, exhausted) {
             // Residual IDs belong to one graph; a replacement replays from its new root.
@@ -82,90 +104,251 @@ impl HistoryRuleSlot {
     }
 }
 
-// Only external encoding accesses the native store; its internals carry no ghost model.
-#[verus_verify(external_body)]
-struct ByteEncoder<'a> {
-    store: &'a HistoryStore,
-}
-
-verus! {
-impl FlatEncoder<String> for ByteEncoder<'_> {
-    open spec fn equality() -> junco_core::verify::encoding::Equality<String> {
-        |_, left: String, right: String| left@ == right@
+impl Default for HistoryStore {
+    fn default() -> Self {
+        Self::with_limits(StoreLimits::default())
     }
-    open spec fn domain() -> junco_core::verify::encoding::Domain<String> {
-        |_, _| true
-    }
-    open spec fn maps(&self) -> junco_core::verify::encoding::Codebook<String> {
-        Seq::empty()
-    }
-    // Native byte-store locking/encoding is not a blanket proof opt-in.
-    open spec fn obeys_encoding_spec(&self) -> bool { false }
-    open spec fn encoding_calls(&self) -> nat { 0 }
-    #[verifier::prophetic]
-    open spec fn restoration(&self) -> (junco_core::verify::encoding::Codebook<String>, bool) {
-        (Seq::empty(), false)
-    }
-
-    // The byte interner stays in core; this native adapter routes each coordinate to its domain.
-    #[verifier::external_body]
-    fn encode(&mut self, field: Component, value: &String) -> Result<u64, HistoryError> {
-        self.store.intern(field, value)
-    }
-}
 }
 
 impl HistoryStore {
-    /// Create an empty table cache over the process-wide identities and histories.
+    /// Create an empty store with no memory or matcher limits.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create a table cache with immutable matcher and retained-memory limits.
+    /// Create a store with immutable matcher and retained-memory limits.
+    ///
+    /// # Panics
+    /// Panics if the process exhausts store identifiers.
+    #[allow(clippy::expect_used)]
     pub fn with_limits(limits: StoreLimits) -> Self {
         Self {
-            core: CoreHistoryStore::new(ARITY),
+            store: Arc::new(
+                Store::with_limits(MAX_ARITY, limits).expect("history store identifiers"),
+            ),
             tables: Mutex::new(Vec::new()),
-            meter: Metered::new(limits),
         }
     }
 
-    /// Return the immutable limits for this wrapper.
+    /// Return the immutable limits for this store.
     pub fn limits(&self) -> StoreLimits {
-        self.meter.limits()
+        self.store.limits()
     }
 
-    /// Shared accounting for this wrapper, not for the process-wide identity domains.
-    pub fn limiter(&self) -> Metered {
-        self.meter.clone()
-    }
-
-    /// Accounted byte keys and live graph arenas; not process memory usage.
+    /// Accounted graph reservations and interned bytes; not process memory usage.
     pub fn graph_bytes(&self) -> usize {
-        self.meter.graph_bytes()
+        self.store.graph_bytes()
     }
 
-    /// Logical bytes retained by histories created through this wrapper.
+    /// Logical bytes retained by this store's histories.
     pub fn history_bytes(&self) -> usize {
-        self.meter.history_bytes()
+        self.store.history_bytes()
     }
 
-    /// Intern the complete UTF-8 bytes of one coordinate without normalization or prefix matching.
-    pub fn intern(&self, component: Component, path: &str) -> Result<u64, HistoryError> {
-        self.core.intern(
-            component,
-            path.as_bytes(),
-            &mut RegorusLimits {
-                timer: &mut ExecutionTimer::new(None),
-                store: Some(&self.meter),
-            },
-            &mut ObservationWorld,
-        )
+    pub(crate) fn limits_for<'a>(&self, timer: &'a mut ExecutionTimer) -> RegorusLimits<'a> {
+        RegorusLimits {
+            timer,
+            meter: Some(self.store.limiter()),
+        }
     }
 
-    /// Build a validated event from one interned ID per coordinate (`[principal, action, resource]`).
-    pub fn event(&self, slots: &[u64]) -> Result<Event, HistoryError> {
-        self.core.event(slots)
+    pub(crate) fn owns(&self, history: &History) -> bool {
+        Arc::ptr_eq(&self.store, history.store())
+    }
+
+    /// Encode a request against this store's fields, registering new names and types.
+    pub(crate) fn encode(
+        &self,
+        record: &Record,
+        timer: &mut ExecutionTimer,
+    ) -> Result<NumericEvent, HistoryError> {
+        self.store
+            .encode_record(record, &mut self.limits_for(timer), &mut ObservationWorld)
+    }
+
+    /// Create an empty history owned by this store.
+    pub fn new_history(&self) -> Result<HistoryHandle, HistoryError> {
+        Ok(HistoryHandle(Arc::new(Mutex::new(History::new(
+            Arc::clone(&self.store),
+        )?))))
+    }
+
+    fn owned<'a>(&self, history: &'a HistoryHandle) -> Result<&'a Mutex<History>, HistoryError> {
+        if self.owns(&history.0.lock()) {
+            Ok(&history.0)
+        } else {
+            Err(HistoryError::WrongHistoryOwner)
+        }
+    }
+
+    /// Append records in order. Every record is encoded first, so a field-type conflict
+    /// appends nothing; committing may evict the oldest records under `mlimit`.
+    pub fn append(&self, history: &HistoryHandle, records: &[Record]) -> Result<(), HistoryError> {
+        let history = self.owned(history)?;
+        let mut timer = ExecutionTimer::new(None);
+        for record in records {
+            self.encode(record, &mut timer)?;
+        }
+        let mut history = history.lock();
+        for record in records {
+            history.push(record.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Remove a suffix; equal or larger lengths are no-ops.
+    pub fn truncate(&self, history: &HistoryHandle, len: usize) -> Result<(), HistoryError> {
+        self.owned(history)?.lock().truncate(len)
+    }
+
+    /// Return the retained record count.
+    pub fn len(&self, history: &HistoryHandle) -> Result<usize, HistoryError> {
+        Ok(self.owned(history)?.lock().len())
+    }
+
+    /// Return a copy of the retained records, oldest first.
+    pub fn records(&self, history: &HistoryHandle) -> Result<Vec<Record>, HistoryError> {
+        Ok(self.owned(history)?.lock().as_slice().to_vec())
+    }
+
+    /// Map a portable rule's named coordinates and constants onto this store.
+    fn lower(
+        &self,
+        rule: &HistoryTableRule,
+        limits: &mut RegorusLimits<'_>,
+    ) -> Result<FlatPair<u64>, HistoryError> {
+        let world = &mut ObservationWorld;
+        // Registering through an unconstrained rule leaves variable-only fields untyped.
+        let probe = history_syntax::Rule::new(
+            history_syntax::RuleMode::Require,
+            history_syntax::Head::new(rule.fields.iter().enumerate().map(|(i, field)| {
+                (
+                    field.clone(),
+                    history_syntax::Pattern::variable(alloc::format!("v{i}")),
+                )
+            })),
+            history_syntax::RegexExpr::all(),
+        );
+        self.store
+            .lower_rule(&probe, limits, world)
+            .map_err(compile_to_history)?;
+        let registered = self.store.fields();
+        let mut coordinates = Vec::new();
+        coordinates
+            .try_reserve_exact(rule.fields.len())
+            .map_err(|_| HistoryError::AllocationFailed)?;
+        for field in &rule.fields {
+            let index = registered
+                .iter()
+                .position(|entry| entry.0 == *field)
+                .ok_or(HistoryError::Invariant {
+                    message: "registered history field is missing",
+                })?;
+            coordinates.push(history_syntax::Component::new(index));
+        }
+        let at = |local: history_syntax::Component| {
+            coordinates
+                .get(local.index())
+                .copied()
+                .ok_or(HistoryError::Invariant {
+                    message: "history rule field has no store coordinate",
+                })
+        };
+        let constant = |local: history_syntax::Component,
+                        value: &history_syntax::Value,
+                        budget: &mut RegorusLimits<'_>|
+         -> Result<u64, HistoryError> {
+            let field = rule
+                .fields
+                .get(local.index())
+                .ok_or(HistoryError::Invariant {
+                    message: "history rule constant uses an unnamed field",
+                })?
+                .clone();
+            let event = self.store.encode_record(
+                &Record::new([(field, value.clone())]),
+                budget,
+                &mut ObservationWorld,
+            )?;
+            Ok(event.component(at(local)?.index()))
+        };
+        let mut head = Vec::new();
+        head.try_reserve_exact(self.store.capacity())
+            .map_err(|_| HistoryError::AllocationFailed)?;
+        head.resize(self.store.capacity(), FlatHead::Any);
+        for (local, slot) in rule.source.head.iter().enumerate().take(rule.fields.len()) {
+            let local = history_syntax::Component::new(local);
+            *head
+                .get_mut(at(local)?.index())
+                .ok_or(HistoryError::Invariant {
+                    message: "history store coordinate is out of range",
+                })? = match *slot {
+                FlatHead::Any => FlatHead::Any,
+                FlatHead::Bind => FlatHead::Bind,
+                FlatHead::Constant(ref value) => {
+                    FlatHead::Constant(constant(local, value, limits)?)
+                }
+            };
+        }
+        let mut tests = Vec::new();
+        tests
+            .try_reserve_exact(rule.source.tests.len())
+            .map_err(|_| HistoryError::AllocationFailed)?;
+        for test in &rule.source.tests {
+            limits.checkpoint()?;
+            tests.push(match *test {
+                FlatTest::Bool(value) => FlatTest::Bool(value),
+                FlatTest::Atom {
+                    field,
+                    ref term,
+                    positive,
+                } => FlatTest::Atom {
+                    field: at(field)?,
+                    term: match *term {
+                        FlatTerm::Constant(ref value) => {
+                            FlatTerm::Constant(constant(field, value, limits)?)
+                        }
+                        FlatTerm::Variable(bound) => FlatTerm::Variable(at(bound)?),
+                        FlatTerm::Absent => FlatTerm::Absent,
+                    },
+                    positive,
+                },
+                FlatTest::And(ref children) => FlatTest::And(children.clone()),
+                FlatTest::Or(ref children) => FlatTest::Or(children.clone()),
+            });
+        }
+        let lowered = FlatPair {
+            head,
+            tests,
+            regexes: rule.source.regexes.clone(),
+            root: rule.source.root,
+        };
+        lowered
+            .validate()
+            .map_err(|_| HistoryError::invalid_policy("$", "invalid portable history source"))?;
+        Ok(lowered)
+    }
+
+    /// Build one graph generation, charging its arena to this store until it is dropped.
+    pub(crate) fn generation(
+        &self,
+        template: &FlatPair<u64>,
+        precompile: bool,
+        limits: &mut RegorusLimits<'_>,
+        world: &mut ObservationWorld,
+    ) -> Result<Arc<RuleGeneration>, HistoryError> {
+        let arena = self.store.reserve_graph_arena()?;
+        let runtime = RuleRuntime::new(
+            self.store.numeric_store(),
+            template,
+            precompile,
+            limits,
+            world,
+        )?;
+        Ok(Arc::new(RuleGeneration {
+            runtime: Mutex::new(runtime),
+            _arena: arena,
+        }))
     }
 
     pub(crate) fn table_runtime(
@@ -173,17 +356,8 @@ impl HistoryStore {
         program: &Arc<Program>,
         table: usize,
     ) -> Result<Arc<HistoryTableRuntime>, HistoryError> {
-        {
-            let mut tables = self.tables.lock();
-            if let Some(position) = tables
-                .iter()
-                .position(|entry| Arc::ptr_eq(&entry.program, program) && entry.table == table)
-            {
-                let entry = tables.remove(position);
-                let runtime = Arc::clone(&entry.runtime);
-                tables.insert(0, entry);
-                return Ok(runtime);
-            }
+        if let Some(cached) = self.cached(program, table) {
+            return Ok(cached);
         }
         let source = program
             .history_tables
@@ -196,38 +370,15 @@ impl HistoryStore {
             .try_reserve_exact(source.rules.len())
             .map_err(|_| HistoryError::AllocationFailed)?;
         let mut timer = ExecutionTimer::new(None);
-        let mut limits = RegorusLimits {
-            timer: &mut timer,
-            store: Some(&self.meter),
-        };
+        let mut limits = self.limits_for(&mut timer);
         let mut world = ObservationWorld;
         for rule in &source.rules {
-            // Deserialized programs may carry any validated arity; bindings would silently skip it.
-            if rule.source.head.len() != self.core.arity() {
-                return Err(HistoryError::invalid_policy(
-                    "head",
-                    "history head arity does not match the store",
-                ));
-            }
-            let template = lower_flat(
-                &rule.source,
-                &mut ByteEncoder { store: self },
-                &mut limits,
-                &mut world,
-            )?;
-            let runtime = RuleRuntime::new_accounted(
-                &self.core,
-                &template,
-                true,
-                &self.meter,
-                &mut limits,
-                &mut world,
-            )?;
-            runtime.warn_match_cost(&rule.source);
+            let template = self.lower(rule, &mut limits)?;
+            let generation = self.generation(&template, true, &mut limits, &mut world)?;
             rules.push(HistoryRuleSlot {
                 mode: rule.mode,
                 template,
-                current: Mutex::new(Arc::new(Mutex::new(runtime))),
+                current: Mutex::new(generation),
             });
         }
         let runtime = Arc::new(HistoryTableRuntime { rules });
@@ -243,14 +394,12 @@ impl HistoryStore {
             tables.insert(0, entry);
             return Ok(cached);
         }
-        if tables.len() < HISTORY_CACHE_CAPACITY {
+        if tables.len() >= HISTORY_CACHE_CAPACITY {
+            tables.pop();
+        } else {
             tables
                 .try_reserve(1)
                 .map_err(|_| HistoryError::AllocationFailed)?;
-        }
-        limits.enforce_memory()?;
-        if tables.len() >= HISTORY_CACHE_CAPACITY {
-            tables.pop();
         }
         tables.insert(
             0,
@@ -263,308 +412,80 @@ impl HistoryStore {
         Ok(runtime)
     }
 
-    /// Create a history kept alive by its handles and read-only records.
-    pub fn new_history(self: &Arc<Self>) -> Result<HistoryHandle, HistoryError> {
-        self.core.new_history_accounted(
-            &self.meter,
-            &mut RegorusLimits {
-                timer: &mut ExecutionTimer::new(None),
-                store: Some(&self.meter),
-            },
-            &mut ObservationWorld,
-        )
+    fn cached(&self, program: &Arc<Program>, table: usize) -> Option<Arc<HistoryTableRuntime>> {
+        let mut tables = self.tables.lock();
+        let position = tables
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.program, program) && entry.table == table)?;
+        let entry = tables.remove(position);
+        let runtime = Arc::clone(&entry.runtime);
+        tables.insert(0, entry);
+        Some(runtime)
     }
+}
 
-    pub(crate) fn validate_event(&self, event: &Event) -> Result<(), HistoryError> {
-        self.core.validate_event(event)
-    }
-
-    pub(crate) fn history_record(
-        &self,
-        history: &HistoryHandle,
-    ) -> Result<HistoryRecord, HistoryError> {
-        self.core.history_record(history)
-    }
-
-    /// Atomically append validated events. Shedding old rows invalidates prior snapshots.
-    pub fn append(&self, history: &HistoryHandle, events: &[Event]) -> Result<(), HistoryError> {
-        self.core.append(
-            history,
-            events,
-            &mut RegorusLimits {
-                timer: &mut ExecutionTimer::new(None),
-                store: Some(&self.meter),
-            },
-            &mut ObservationWorld,
-        )
-    }
-
-    /// Remove a suffix, invalidating prior snapshots only when events are removed.
-    pub fn truncate(&self, history: &HistoryHandle, len: usize) -> Result<(), HistoryError> {
-        self.core.truncate(history, len)
-    }
-
-    /// Return the current event count after verifying ownership.
-    pub fn len(&self, history: &HistoryHandle) -> Result<usize, HistoryError> {
-        self.core.len(history)
+fn compile_to_history(error: junco_core::CompileError) -> HistoryError {
+    match error {
+        junco_core::CompileError::Runtime(error) => error,
+        _ => HistoryError::invalid_policy("$", "invalid portable history source"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects
-    )]
+    #![allow(clippy::unwrap_used)]
 
-    use super::super::{ACTION, PRINCIPAL, RESOURCE};
     use super::*;
-    use alloc::collections::BTreeSet;
+    use history_syntax::Value;
 
-    fn event(store: &HistoryStore) -> Event {
-        store
-            .event(&[
-                store.intern(PRINCIPAL, "alice").unwrap(),
-                store.intern(ACTION, "edit").unwrap(),
-                store.intern(RESOURCE, "doc").unwrap(),
-            ])
-            .unwrap()
+    fn record(action: &str, amount: i64) -> Record {
+        Record::new([
+            ("action", Value::str(action)),
+            ("amount", Value::int(amount)),
+        ])
     }
 
     #[test]
-    fn exact_identities_and_large_domain() {
+    fn type_conflicts_append_nothing_and_truncation_is_suffix_only() {
         let store = HistoryStore::new();
-        let paths = ["a", "A", "/a", "a/", "a\0", "é", "e\u{301}"];
-        let mut ids = BTreeSet::new();
-        for path in paths {
-            let id = store.intern(PRINCIPAL, path).unwrap();
-            assert_eq!(id, store.intern(PRINCIPAL, path).unwrap());
-            assert!(ids.insert(id));
-        }
-        let first = store.intern(RESOURCE, "common/prefix/0").unwrap();
-        let mut resources = BTreeSet::from([first]);
-        for index in 1..5000 {
-            assert!(resources.insert(
-                store
-                    .intern(RESOURCE, &alloc::format!("common/prefix/{index}"))
-                    .unwrap()
-            ));
-        }
-        assert_eq!(first, store.intern(RESOURCE, "common/prefix/0").unwrap());
-        assert_eq!(resources.len(), 5000);
-        let action = store.intern(ACTION, "a").unwrap();
-        store.intern(PRINCIPAL, "new").unwrap();
-        assert_eq!(action, store.intern(ACTION, "a").unwrap());
-        let long = "x".repeat(4096);
-        assert_ne!(
-            store.intern(RESOURCE, &long).unwrap(),
-            store.intern(RESOURCE, &(long + "/")).unwrap()
-        );
-    }
-
-    fn typed_only_event() -> Event {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        struct Typed;
-        impl history_syntax::Event for Typed {
-            type Component = history_syntax::Component3<(), (), ()>;
-            type Arity = history_syntax::N3;
-            fn component(self, index: usize) -> Self::Component {
-                match index {
-                    0 => history_syntax::Component3::C0(()),
-                    1 => history_syntax::Component3::C1(()),
-                    _ => history_syntax::Component3::C2(()),
-                }
-            }
-            fn coordinate(component: Self::Component) -> usize {
-                match component {
-                    history_syntax::Component3::C0(()) => 0,
-                    history_syntax::Component3::C1(()) => 1,
-                    history_syntax::Component3::C2(()) => 2,
-                }
-            }
-        }
-        let store = Arc::new(history_store::Store::<Typed>::new().unwrap());
-        let history = history_store::History::from_events(store, [Typed]).unwrap();
-        history.numeric().as_slice()[0]
-    }
-
-    #[test]
-    fn byte_key_charges_follow_the_inserting_wrapper() {
-        let first = "regorus-byte-budget-a";
-        let second = "regorus-byte-budget-b";
-        let bytes = first.len() + 24;
-        let store = HistoryStore::with_limits(StoreLimits {
-            mlimit: Some(2 * bytes),
-            rlimit: None,
-        });
-        let peer = HistoryStore::new();
-        let id = store.intern(ACTION, first).unwrap();
-        assert_eq!(store.intern(ACTION, first).unwrap(), id);
-        assert_eq!(peer.intern(ACTION, first).unwrap(), id);
-        assert_eq!((store.graph_bytes(), peer.graph_bytes()), (bytes, 0));
-        let expected = u64::try_from(bytes).unwrap();
-        assert!(matches!(
-            store.intern(ACTION, second),
-            Err(HistoryError::Limit(junco_core::limits::LimitError::MemoryLimitExceeded {
-                usage, limit
-            })) if usage == 2 * expected && limit == expected
-        ));
-        assert_eq!(store.graph_bytes(), bytes);
-        let second_id = peer.intern(ACTION, second).unwrap();
-        assert_eq!(store.intern(ACTION, second).unwrap(), second_id);
-        assert_eq!((store.graph_bytes(), peer.graph_bytes()), (bytes, bytes));
-    }
-
-    #[test]
-    fn pressured_batches_match_single_appends_but_publish_one_revision() {
-        const W: usize = core::mem::size_of::<Event>();
-        let peer = Arc::new(HistoryStore::new());
-        let mut events = Vec::new();
-        for i in 1..=49 {
-            events.push(
-                peer.event(&[
-                    peer.intern(PRINCIPAL, "regorus-retention").unwrap(),
-                    peer.intern(ACTION, &alloc::format!("regorus-retention-{i}"))
-                        .unwrap(),
-                    peer.intern(RESOURCE, "regorus-retention").unwrap(),
-                ])
-                .unwrap(),
-            );
-        }
-        for (limit, initial, sibling, n) in [
-            (16 * W, 0, 0, 9),
-            (16 * W, 3, 0, 32),
-            (16 * W + 1, 2, 4, 33),
-            (0, 1, 1, 48),
-            (16 * W, 0, 8, 41),
-        ] {
-            let run = |batch| {
-                let store = Arc::new(HistoryStore::with_limits(StoreLimits {
-                    mlimit: Some(limit),
-                    rlimit: Some(0),
-                }));
-                let other = store.new_history().unwrap();
-                let history = store.new_history().unwrap();
-                peer.append(&other, &events[..sibling]).unwrap();
-                peer.append(&history, &events[..initial]).unwrap();
-                let record = peer.history_record(&history).unwrap();
-                let entry_revision = record.read().revision();
-                let incoming = &events[initial..initial + n];
-                if batch {
-                    peer.append(&history, incoming).unwrap();
-                    assert_eq!(record.read().revision(), entry_revision + 1);
-                } else {
-                    for row in incoming {
-                        peer.append(&history, core::slice::from_ref(row)).unwrap();
-                    }
-                }
-                let rows = record.read().as_slice().to_vec();
-                let bytes = store.history_bytes();
-                assert_eq!(bytes, (rows.len() + store.len(&other).unwrap()) * W);
-                let revision = record.read().revision();
-                assert!(matches!(
-                    peer.append(&history, &[events[0], typed_only_event()]),
-                    Err(HistoryError::UnknownId { .. })
-                ));
-                assert_eq!(record.read().as_slice(), &rows);
-                assert_eq!(record.read().revision(), revision);
-                assert_eq!(store.history_bytes(), bytes);
-                drop(history);
-                drop(other);
-                assert_eq!(store.history_bytes(), rows.len() * W);
-                drop(record);
-                assert_eq!(store.history_bytes(), 0);
-                rows
-            };
-            let rows = run(true);
-            assert_eq!(rows, run(false));
-            if n == 9 {
-                assert_eq!(rows, events[2..9]);
-            }
-            if limit == 0 || sibling == 8 {
-                assert_eq!(rows, events[initial + n - 1..initial + n]);
-            }
-        }
-        assert_eq!(peer.history_bytes(), 0);
-    }
-
-    #[test]
-    fn ownership_atomic_append_and_revisions() {
-        let store = Arc::new(HistoryStore::new());
-        let peer = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
-        let valid = event(&store);
-        // Wrappers are caches over one process-wide identity and history store.
-        assert_eq!(event(&peer), valid);
-        peer.append(&history, &[]).unwrap();
-        assert_eq!(peer.len(&history).unwrap(), 0);
-        let typed = typed_only_event();
-        // Event fields are private: each typed-only coordinate is rejected while building.
-        for index in 0..3 {
-            let mut slots = [valid.component(0), valid.component(1), valid.component(2)];
-            slots[index] = typed.component(index);
-            assert!(matches!(
-                store.event(&slots),
-                Err(HistoryError::UnknownId { domain: "component", id }) if id == typed.component(index)
-            ));
-        }
+        store
+            .append(&history, &[record("a", 1), record("b", 2)])
+            .unwrap();
+        let conflict = Record::new([("amount", Value::str("ten"))]);
         assert!(matches!(
-            store.append(&history, &[valid, typed]),
-            Err(HistoryError::UnknownId {
-                domain: "component",
-                ..
-            })
+            store.append(&history, &[record("c", 3), conflict]),
+            Err(HistoryError::FieldType { .. })
         ));
-        assert!(matches!(
-            peer.validate_event(&typed),
-            Err(HistoryError::UnknownId {
-                domain: "component",
-                ..
-            })
-        ));
-        assert_eq!(store.len(&history).unwrap(), 0);
-        // Generic interning stays within the arity-3 store.
-        assert!(matches!(
-            store.intern(Component(3), "x"),
-            Err(HistoryError::InvalidPolicy { .. })
-        ));
-        assert!(matches!(
-            store.event(&[valid.component(0), valid.component(1)]),
-            Err(HistoryError::InvalidPolicy { .. })
-        ));
-        store.append(&history, &[valid, valid]).unwrap();
-        assert_eq!(store.len(&history.clone()).unwrap(), 2);
-        let record = store.history_record(&history).unwrap();
-        assert_eq!(record.read().revision(), 0);
-        store.truncate(&history, 3).unwrap();
-        store.truncate(&history, 2).unwrap();
-        assert_eq!(record.read().revision(), 0);
+        assert_eq!(
+            store.records(&history).unwrap(),
+            [record("a", 1), record("b", 2)]
+        );
+        store.truncate(&history, 5).unwrap();
         store.truncate(&history, 1).unwrap();
-        assert_eq!(record.read().revision(), 1);
+        assert_eq!(store.records(&history).unwrap(), [record("a", 1)]);
+    }
+
+    #[test]
+    fn histories_belong_to_their_store() {
+        let store = HistoryStore::new();
+        let other = HistoryStore::new();
+        let history = store.new_history().unwrap();
+        assert!(matches!(
+            other.append(&history, &[record("a", 1)]),
+            Err(HistoryError::WrongHistoryOwner)
+        ));
+        assert!(matches!(
+            other.len(&history),
+            Err(HistoryError::WrongHistoryOwner)
+        ));
     }
 
     #[cfg(feature = "std")]
     #[test]
-    fn synchronized_interning_shares_one_identity() {
+    fn stores_and_handles_are_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<HistoryStore>();
-        let store = Arc::new(HistoryStore::new());
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let store = Arc::clone(&store);
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    event(&store)
-                })
-            })
-            .collect();
-        let events: Vec<_> = threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect();
-        assert!(events.iter().all(|event| *event == events[0]));
+        assert_send_sync::<HistoryHandle>();
     }
 }

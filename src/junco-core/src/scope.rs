@@ -16,7 +16,7 @@ pub struct VariableScope<'a> {
 
 #[verus_verify]
 impl<'a> VariableScope<'a> {
-    /// Creates an empty rule scope of the event type's arity.
+    /// Creates an empty rule scope spanning the field registry's capacity.
     #[verus_spec(result => requires 1 <= arity <= MAX_ARITY,
         ensures result.wf(), result.arity_spec() == arity,
             forall|field: Component| result.name_spec(field) is None)]
@@ -55,14 +55,14 @@ impl<'a> VariableScope<'a> {
         result is Ok ==> final(self).name_spec(component) == Some(name),
         forall|field: Component| field != component ==>
             final(self).name_spec(field) == old(self).name_spec(field),
-        result matches Err(CompileError::VariableComponentConflict { name: bad }) ==> bad@ == name@,
-        result is Err ==> result matches Err(CompileError::VariableComponentConflict { .. }),
+        result matches Err(CompileError::VariableFieldConflict { name: bad }) ==> bad@ == name@,
+        result is Err ==> result matches Err(CompileError::VariableFieldConflict { .. }),
         no_invariant_compile_failure(result),
     )]
     pub fn bind(&mut self, component: Component, name: &'a str) -> Result<(), CompileError> {
         proof! { reveal(VariableScope::name_spec); reveal(VariableScope::arity_spec); reveal(VariableScope::wf); }
         if self.has_conflict(component, name) {
-            return Err(CompileError::VariableComponentConflict {
+            return Err(CompileError::VariableFieldConflict {
                 name: name.to_owned(),
             });
         }
@@ -74,23 +74,14 @@ impl<'a> VariableScope<'a> {
     #[verus_spec(result => requires self.wf(), component.0 < self.arity_spec(),
         ensures result == Ok(component) <==> self.has_name(component, name@),
         result is Ok ==> result == Ok(component),
-        result matches Err(CompileError::VariableComponentConflict { name: bad }) ==> bad@ == name@,
         result matches Err(CompileError::UnboundVariable { name: bad }) ==> bad@ == name@,
-        result matches Err(CompileError::VariableComponentConflict { .. }) <==>
-            !self.has_name(component, name@) && self.conflicts(component, name@),
-        result matches Err(CompileError::UnboundVariable { .. }) <==>
-            !self.has_name(component, name@) && !self.conflicts(component, name@),
+        result is Err <==> !self.has_name(component, name@),
         no_invariant_compile_failure(result),
-        result is Err ==> result matches Err(CompileError::VariableComponentConflict { .. })
-            || result matches Err(CompileError::UnboundVariable { .. }),
+        result is Err ==> result matches Err(CompileError::UnboundVariable { .. }),
     )]
     pub fn resolve(&self, component: Component, name: &str) -> Result<Component, CompileError> {
         if Self::same_name(self.name(component), name) {
             Ok(component)
-        } else if self.has_conflict(component, name) {
-            Err(CompileError::VariableComponentConflict {
-                name: name.to_owned(),
-            })
         } else {
             Err(CompileError::UnboundVariable {
                 name: name.to_owned(),

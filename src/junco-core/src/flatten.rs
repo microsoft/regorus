@@ -1,25 +1,29 @@
 //! Fallible, iterative lowering of the owned DSL into the canonical portable tables.
 
+use crate::compile::FieldResolver;
 use crate::errors::{CompileError, HistoryError};
 use crate::flat::{FlatBuilder, FlatHead, FlatPair, FlatRegex, FlatRule, FlatTerm, FlatTest};
 use crate::limits::{Limits, NodeBudget};
 use crate::observation::ObservationWorld;
 use crate::scope::VariableScope;
 use alloc::vec::Vec;
-use history_syntax::syntax::{
-    AtomPattern, Comparison, Component, ComponentPattern, Head, RegexExpr, Rule, RuleMode, TestExpr,
+use history_syntax::{
+    Comparison, Component, Head, Pattern, RegexExpr, Rule, RuleMode, TestExpr, Value,
 };
-use history_syntax::{Arity, Event};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::verify::flatten::*;
+use crate::{
+    compile::*,
+    spec::semantics as dsl,
+    verify::{
+        dsl::*,
+        flatten::*,
+        history_specs::{no_invariant_compile_failure, no_invariant_failure},
+    },
+};
 #[cfg(verus_keep_ghost)]
-use crate::verify::history_specs::{no_invariant_compile_failure, no_invariant_failure};
-#[cfg(verus_keep_ghost)]
-use history_syntax::event::specs::EventSpec;
-#[cfg(verus_keep_ghost)]
-use history_syntax::spec::events::arity;
+use history_syntax::spec::records::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -28,11 +32,11 @@ verus! {
 
 // Only borrowed source nodes enter the work stack: every failure leaves caller-owned trees intact.
 #[verus_verify]
-pub(crate) enum Work<'a, E: Event> {
-    Regex(&'a RegexExpr<E>),
-    Test(&'a TestExpr<E>),
-    FinishRegex(&'a RegexExpr<E>, usize),
-    FinishTest(&'a TestExpr<E>, usize),
+pub(crate) enum Work<'a> {
+    Regex(&'a RegexExpr),
+    Test(&'a TestExpr),
+    FinishRegex(&'a RegexExpr, usize),
+    FinishTest(&'a TestExpr, usize),
 }
 
 #[verus_verify]
@@ -101,182 +105,275 @@ fn take_children<L: Limits>(
     Ok(children)
 }
 
-#[verus_verify]
-#[verus_spec(result => requires
-    old(scope).wf(), old(scope).arity_spec() == arity::<E>(),
-    forall|i: int| 0 <= i < arity::<E>() ==> #[trigger] old(scope).name_spec(Component(i as u8)) is None,
-    ensures result matches Ok(flat) ==>
-        head_represents::<E>(flat@, head@) && crate::spec::semantics::head_scoped(head@)
-        && scope_matches::<E>(*final(scope), head@)
-        && (E::obeys_projection_spec() ==> head_coordinates_wf::<E>(head@)),
-    crate::spec::semantics::head_scoped(head@) ==>
-        !(result matches Err(CompileError::VariableComponentConflict { .. })),
-    !(result matches Err(CompileError::UnboundVariable { .. })),
-    E::obeys_projection_spec() && head_coordinates_wf::<E>(head@)
-        && crate::spec::semantics::head_scoped(head@) ==> result is Ok || result matches Err(CompileError::Runtime(_)),
-    no_invariant_compile_failure(result),
-    !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-    result matches Err(CompileError::Runtime(error)) ==> crate::spec::semantics::resource_error(error),
-)]
-fn flatten_head<'a, E: Event, L: Limits>(
-    head: &'a Head<E>,
-    scope: &mut VariableScope<'a>,
-    limits: &mut L,
-    world: &mut ObservationWorld,
-) -> Result<Vec<FlatHead<E::Component>>, CompileError> {
-    let arity = E::Arity::value();
-    let slots = head.slots();
-    if slots.len() != arity {
-        return Err(CompileError::HeadArity {
-            expected: arity,
-            found: slots.len(),
-        });
+verus! {
+fn resolve_pattern_field<R: FieldResolver>(
+    resolver: &mut R, field: &str, pattern: &Pattern,
+    #[cfg(verus_keep_ghost)] Ghost(ctx): Ghost<(RegistryView, RuleView)>,
+) -> (result: Result<Component, CompileError>)
+    requires registry_wf(old(resolver).fields(), old(resolver).capacity_spec()),
+        registry_wf(ctx.0, old(resolver).capacity_spec()), registry_from(ctx.0, old(resolver).fields(), ctx.1),
+        dsl::rule_occurrences(ctx.1).contains((field@, pattern@)),
+    ensures final(resolver).capacity_spec() == old(resolver).capacity_spec(),
+        registry_wf(final(resolver).fields(), old(resolver).capacity_spec()), registry_from(ctx.0, final(resolver).fields(), ctx.1),
+        registry_extends(old(resolver).fields(), final(resolver).fields()),
+        result matches Ok(c) ==> field_at_coord(final(resolver).fields(), c, field@)
+            && (pattern@ matches PatternView::Constant(v) ==> final(resolver).fields()[c.0 as int].1 == Some(value_ty(v))),
+        result matches Err(e) ==> compile_error(e, ctx.1, ctx.0, old(resolver).capacity_spec()),
+{
+    let ty = match pattern { Pattern::Constant(v) => Some(v.ty()), Pattern::Variable(_) => None };
+    let ghost a = resolver.fields();
+    let ghost cap = resolver.capacity_spec();
+    let res = resolver.resolve(field, ty);
+    proof {
+        let rows = dsl::rule_occurrences(ctx.1);
+        let k = rows.index_of((field@, pattern@));
+        assert(dsl::occurrence_names(rows)[k] == field@);
+        dsl::occurrence_names(rows).to_set_ensures();
+        assert(dsl::rule_fields(ctx.1).contains(field@));
+        lemma_registry_transitive(ctx.0, a, resolver.fields());
+        match res {
+            Ok(_) => {
+                assert forall|f: FieldView| #[trigger] registry_ty(resolver.fields()).contains_key(f) && !registry_ty(ctx.0).contains_key(f) implies
+                    exists|v: ValueView| rows.contains((f, PatternView::Constant(v))) && value_ty(v) == registry_ty(resolver.fields())[f] by {
+                    if f == field@ {
+                        if let PatternView::Constant(v) = pattern@ { assert(rows.contains((f, PatternView::Constant(v)))); }
+                    }
+                }
+            },
+            Err(HistoryError::FieldType { .. }) => if let PatternView::Constant(v) = pattern@ { lemma_type_failure(ctx.1, ctx.0, a, cap, field@, v); },
+            Err(HistoryError::FieldCapacity { .. }) => {
+                lemma_capacity_failure(ctx.1, ctx.0, a, cap, field@);
+                lemma_registry_monotone(ctx.0, a, cap);
+            },
+            _ => {},
+        }
     }
+    Ok(res?)
+}
+
+#[verifier::rlimit(30)]
+fn flatten_head<'a, R: FieldResolver, L: Limits>(
+    head: &'a Head, scope: &mut VariableScope<'a>, resolver: &mut R,
+    limits: &mut L, world: &mut ObservationWorld,
+    #[cfg(verus_keep_ghost)] Ghost(rule): Ghost<RuleView>,
+) -> (result: Result<Vec<FlatHead<Value>>, CompileError>)
+    requires registry_wf(old(resolver).fields(), old(resolver).capacity_spec()),
+        rule.head == head@, old(scope).wf(), old(scope).arity_spec() == old(resolver).capacity_spec(),
+        forall|c: Component| #[trigger] old(scope).name_spec(c) is None,
+    ensures final(resolver).capacity_spec() == old(resolver).capacity_spec(),
+        registry_wf(final(resolver).fields(), old(resolver).capacity_spec()), registry_from(old(resolver).fields(), final(resolver).fields(), rule),
+        result matches Ok(flat) ==> flat@.len() == old(resolver).capacity_spec() && head_represents(flat@, head@, final(resolver).fields())
+            && scope_matches(*final(scope), head@, final(resolver).fields()) && dsl::head_scoped(head@)
+            && final(scope).arity_spec() == old(resolver).capacity_spec(),
+        result matches Err(e) ==> compile_error(e, rule, old(resolver).fields(), old(resolver).capacity_spec()),
+{
+    let cap = resolver.capacity();
     let mut flat = Vec::new();
-    match world.try_reserve_vec_exact(&mut flat, arity) {
-        Ok(()) => {}
-        Err(_) => return Err(HistoryError::AllocationFailed.into()),
+    if world.try_reserve_vec_exact(&mut flat, cap).is_err() {
+        return Err(HistoryError::AllocationFailed.into());
     }
     limits.enforce_memory().map_err(HistoryError::from)?;
-    let mut index = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant index <= arity, arity == history_syntax::spec::events::arity::<E>(),
-            1 <= arity <= history_syntax::MAX_ARITY,
-            head@.len() == arity, slots@.len() == arity,
-            forall|i: int| 0 <= i < arity ==> slots@[i]@ == head@[i],
-            flat@.len() == index, scope.wf(), scope.arity_spec() == arity,
-            forall|i: int| 0 <= i < index ==> head_slot_represents(flat@[i], head@[i]),
-            crate::spec::semantics::head_scoped(head@.take(index as int)),
-            forall|i: int| 0 <= i < arity ==> match #[trigger] scope.name_spec(Component(i as u8)) {
-                Some(name) => i < index && crate::spec::semantics::pattern_name(head@[i]) == Some(name@),
-                None => i >= index || crate::spec::semantics::pattern_name(head@[i]) is None,
-            },
-            E::obeys_projection_spec() ==> forall|i: int| 0 <= i < index ==> match #[trigger] head@[i] {
-                history_syntax::spec::events::PatternView::Constant(value) => E::coordinate_spec(value) == i,
-                _ => true,
-            },
-        decreases arity - index,
-    ))]
-    while index < arity {
+    while flat.len() < cap
+        invariant flat.len() <= cap, forall|i: int| 0 <= i < flat.len() ==> #[trigger] flat@[i] is Any,
+        decreases cap - flat.len(),
+    {
+        flat.push(FlatHead::Any);
+    }
+    let rows = head.fields();
+    let mut j = 0;
+    let ghost initial = resolver.fields(); let ghost ctx = (initial, rule);
+    assert(head@.take(0) =~= Seq::empty());
+    while j < rows.len()
+        invariant j <= rows.len(), rows@ == head.0@, rule.head == head@, initial == old(resolver).fields(), ctx == (initial, rule),
+            registry_wf(initial, cap as nat), cap == resolver.capacity_spec() == old(resolver).capacity_spec(), scope.arity_spec() == cap,
+            registry_from(initial, resolver.fields(), rule), flat.len() == cap,
+            head_represents(flat@, head@.take(j as int), resolver.fields()), dsl::head_scoped(head@.take(j as int)),
+            scope_matches(*scope, head@.take(j as int), resolver.fields()),
+        decreases rows.len() - j,
+    {
         limits.checkpoint().map_err(HistoryError::from)?;
-        let component = Component::new(index);
-        proof_decl! { let ghost previous_scope = *scope; }
-        let slot = match &slots[index] {
-            ComponentPattern::Constant(value) => {
-                let coordinate = E::coordinate(*value);
-                if coordinate != index {
-                    return Err(CompileError::ComponentCoordinate {
-                        component: index,
-                        coordinate,
-                    });
-                }
-                FlatHead::Constant(*value)
-            }
-            ComponentPattern::Variable(name) => {
-                proof! {
-                    if crate::spec::semantics::head_scoped(head@) {
-                        assert forall|i: int| 0 <= i < scope.arity_spec() && i != component.0 implies
-                            !(#[trigger] scope.has_name(Component(i as u8), name@)) by {
-                            if i < index {
-                                assert(crate::spec::semantics::distinct_names(head@[i], head@[index as int]));
-                            }
-                        }
-                    }
-                }
-                scope.bind(component, name.as_str())?;
-                proof! {
-                    assert forall|i: int| 0 <= i < index implies
-                        crate::spec::semantics::distinct_names(head@[i], head@[index as int]) by {
-                        assert(!previous_scope.has_name(Component(i as u8), name@));
-                    }
-                }
-                FlatHead::Bind
-            }
-        };
-        proof! {
-            assert forall|i: int, j: int| 0 <= i < j < index + 1 implies
-                crate::spec::semantics::distinct_names(head@[i], head@[j]) by {
-                if j < index {
-                    assert(head@.take(index as int)[i] == head@[i]);
-                    assert(head@.take(index as int)[j] == head@[j]);
-                } else {
-                    assert(j == index);
-                }
+        let (f, pat) = &rows[j];
+        let ghost prior = resolver.fields(); let ghost prefix = head@.take(j as int); let ghost prevflat = flat@;
+        assert(head@[j as int] == (f@, pat@));
+        assert(dsl::rule_occurrences(rule)[j as int] == (f@, pat@));
+        #[cfg(verus_keep_ghost)]
+        let c = resolve_pattern_field(resolver, f.as_str(), pat, Ghost(ctx))?;
+        #[cfg(not(verus_keep_ghost))]
+        let c = resolve_pattern_field(resolver, f.as_str(), pat)?;
+        proof {
+            lemma_head_extension(flat@, prefix, prior, resolver.fields());
+            lemma_scope_extension(*scope, flat@, prefix, prior, resolver.fields());
+        }
+        let idx = c.index();
+        if !matches!(flat[idx], FlatHead::Any) {
+            proof { let k = choose|k: int| 0 <= k < prefix.len() && slot_for(flat@, resolver.fields(), idx as int, prefix[k]); assert(head@[k].0 == f@); }
+            return Err(CompileError::DuplicateHeadField{ field: f.clone() });
+        }
+        let ghost previous = *scope;
+        proof {
+            assert forall|k: int| 0 <= k < prefix.len() implies (#[trigger] prefix[k]).0 != f@ by {
+                let m = choose|m: int| slot_for(flat@, resolver.fields(), m, prefix[k]);
+                if prefix[k].0 == f@ { assert(m == idx); }
             }
         }
-        flat.push(slot);
-        index += 1;
+        let slot = match pat {
+            Pattern::Constant(v) => FlatHead::Constant(v.clone()),
+            Pattern::Variable(x) => {
+                proof {
+                    if scope.conflicts(c, x@) {
+                        let i = choose|i: int| 0 <= i < scope.arity_spec() && i != c.0 && #[trigger] scope.has_name(Component(i as u8), x@);
+                        let k = prefix.index_of((resolver.fields()[i].0, PatternView::Variable(x@)));
+                        assert(head@[k] == prefix[k]); assert(head@[k].1 == PatternView::Variable(x@)); assert(head@[j as int].1 == PatternView::Variable(x@));
+                    }
+                }
+                scope.bind(c, x.as_str())?;
+                FlatHead::Bind
+            },
+        };
+        flat[idx] = slot;
+        proof {
+            let next = head@.take(j + 1); let fields = resolver.fields();
+            assert(next =~= prefix.push((f@, pat@)));
+            lemma_registry_at(fields, cap as nat, idx as int); lemma_registry_named(fields, f@);
+            assert(row_installed((f@, pat@), fields));
+            lemma_install_head_slot(prevflat, flat@, prefix, (f@, pat@), idx as int, fields);
+            lemma_install_head_scope(previous, *scope, prevflat, prefix, (f@, pat@), c, fields);
+        }
+        j += 1;
     }
-    proof! { assert(head@.take(index as int) =~= head@); }
+    assert(head@.take(j as int) =~= head@);
     Ok(flat)
 }
 
-#[verus_verify]
-#[verus_spec(result => requires scope.wf(), scope.arity_spec() == arity::<E>(),
-    ensures result matches Ok((field, term)) ==>
-        (forall|head| scope_matches::<E>(*scope, head) ==> atom_term_represents::<E>(field, term, atom@, head))
-        && (E::obeys_projection_spec() ==> atom_coordinates_wf::<E>(atom@)),
-    no_invariant_compile_failure(result),
-    atom@.component < scope.arity_spec() ==>
-        !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-    forall|head| scope_matches::<E>(*scope, head) && crate::spec::semantics::atom_scoped(atom@, head) ==>
-        !(result matches Err(CompileError::VariableComponentConflict { .. }))
-        && !(result matches Err(CompileError::UnboundVariable { .. })),
-    E::obeys_projection_spec() && atom_coordinates_wf::<E>(atom@) ==>
-        (forall|head| scope_matches::<E>(*scope, head) && crate::spec::semantics::atom_scoped(atom@, head)
-            ==> result is Ok),
-)]
-fn flatten_atom<E: Event>(
-    atom: &AtomPattern<E>,
-    scope: &VariableScope<'_>,
-) -> Result<(Component, FlatTerm<E::Component>), CompileError> {
-    let component = atom.component;
-    let index = component.index();
-    if index >= scope.arity() {
-        return Err(HistoryError::invalid_policy(
-            "atom.component",
-            "component index is outside the event arity",
-        )
-        .into());
-    }
-    let term = match &atom.pattern {
-        ComponentPattern::Constant(value) => {
-            let coordinate = E::coordinate(*value);
-            if coordinate != index {
-                return Err(CompileError::ComponentCoordinate {
-                    component: index,
-                    coordinate,
-                });
+#[verifier::rlimit(30)]
+fn flatten_leaf<R: FieldResolver, L: Limits>(
+    test: &TestExpr, scope: &VariableScope<'_>, builder: &mut FlatBuilder<Value>,
+    resolver: &mut R, limits: &mut L, world: &mut ObservationWorld,
+    #[cfg(verus_keep_ghost)] Ghost(ctx): Ghost<(RegistryView, RuleView)>,
+) -> (result: Result < u32, CompileError>)
+    requires test is True || test is False || test is Atom, old(builder).wf(),
+        registry_wf(ctx.0, old(resolver).capacity_spec()), registry_from(ctx.0, old(resolver).fields(), ctx.1),
+        registry_wf(old(resolver).fields(), old(resolver).capacity_spec()), old(builder).head_view().len() == old(resolver).capacity_spec(),
+        head_represents(old(builder).head_view(), ctx.1.head, old(resolver).fields()), dsl::head_scoped(ctx.1.head),
+        scope_matches(*scope, ctx.1.head, old(resolver).fields()), scope.arity_spec() == old(resolver).capacity_spec(),
+        test_constants_within(test@, ctx.1.tail), dsl::regex_scoped(ctx.1.tail, ctx.1.head) ==> dsl::test_scoped(test@, ctx.1.head),
+    ensures final(resolver).capacity_spec() == old(resolver).capacity_spec(), registry_wf(final(resolver).fields(), old(resolver).capacity_spec()),
+        registry_from(ctx.0, final(resolver).fields(), ctx.1), registry_extends(old(resolver).fields(), final(resolver).fields()),
+        result matches Err(e) ==> compile_error(e, ctx.1, ctx.0, old(resolver).capacity_spec()),
+        result matches Ok(id) ==> final(builder).wf() && final(builder).head_view() == old(builder).head_view()
+            && final(builder).regexes_view() == old(builder).regexes_view()
+            && old(builder).tests_view().len() <= final(builder).tests_view().len() <= old(builder).tests_view().len() + test_cost(test@)
+            && final(builder).tests_view().take(old(builder).tests_view().len() as int) == old(builder).tests_view()
+            && test_represents(final(builder).tests_view(), id as nat, test@, ctx.1.head, final(resolver).fields())
+            && forall|i: int| old(builder).tests_view().len() <= i < final(builder).tests_view().len() ==>
+                flat_test_within(#[trigger] final(builder).tests_view()[i], ctx.1.tail, final(resolver).fields()),
+{
+    let ghost a = resolver.fields();
+    let ghost cap = resolver.capacity_spec();
+    let ghost h = ctx.1.head;
+    let ghost prior = builder.tests_view();
+    let node = match test {
+        TestExpr::True => FlatTest::Bool(true), TestExpr::False => FlatTest::Bool(false),
+        TestExpr::Atom { comparison, pattern: atom } => {
+            let ghost row = (atom.field@, atom.pattern@);
+            proof {
+                reveal_with_fuel(test_view, 2); reveal_with_fuel(dsl::test_occurrences, 2);
+                assert(test@ == (TestView::Atom { comparison:*comparison, pattern: atom@ }));
+                lemma_test_occurrences(test@);
+                assert(dsl::test_occurrences(test@) == seq![(atom@.field, atom@.pattern)]);
+                assert(dsl::test_occurrences(test@)[0] == row);
+                assert(dsl::test_occurrences(test@).contains(row));
+                let j = dsl::regex_occurrences(ctx.1.tail).index_of(row);
+                assert(dsl::rule_occurrences(ctx.1)[ctx.1.head.len() + j] == row);
             }
-            FlatTerm::Constant(*value)
-        }
-        ComponentPattern::Variable(name) => {
-            FlatTerm::Variable(scope.resolve(component, name.as_str())?)
-        }
+            #[cfg(verus_keep_ghost)]
+            let field = resolve_pattern_field(resolver, atom.field.as_str(), &atom.pattern, Ghost(ctx))?;
+            #[cfg(not(verus_keep_ghost))]
+            let field = resolve_pattern_field(resolver, atom.field.as_str(), &atom.pattern)?;
+            proof {
+                lemma_scope_extension(*scope, builder.head_view(), h, a, resolver.fields());
+                lemma_head_extension(builder.head_view(), h, a, resolver.fields());
+            }
+            let term = match &atom.pattern {
+                Pattern::Constant(v) => FlatTerm::Constant(v.clone()),
+                Pattern::Variable(x) => {
+                    proof {
+                        lemma_head_pattern_lookup(h, atom.field@);
+                        assert(scope.has_name(field, x@) <==> h.contains((atom.field@, PatternView::Variable(x@)))) by {
+                            assert(Component(field.0 as u8) == field);
+                        }
+                        if dsl::regex_scoped(ctx.1.tail, h) {
+                            reveal_with_fuel(dsl::test_scoped, 2); reveal_with_fuel(test_view, 2);
+                            assert(dsl::atom_scoped(atom@, h));
+                            assert(scope.has_name(field, x@));
+                        }
+                    }
+                    let c = scope.resolve(field, x.as_str())?;
+                    proof {
+                        assert(scope.has_name(field, x@)); assert(h.contains((atom.field@, PatternView::Variable(x@))));
+                        let j = h.index_of((atom.field@, PatternView::Variable(x@)));
+                        lemma_head_pattern_at(h, j);
+                        let k = choose|k: int| slot_for(builder.head_view(), resolver.fields(), k, h[j]);
+                        assert(k == c.0);
+                    }
+                    FlatTerm::Variable(c)
+                },
+            };
+            let positive = matches!(comparison, Comparison::Eq);
+            let compare = FlatTest::Atom { field, term, positive };
+            proof { assert(atom_term_represents(field, term, atom@, h, resolver.fields())); }
+            if positive {
+                compare
+            } else {
+                let different = builder.test(compare, limits, world)?;
+                let present = builder.test(
+                    FlatTest::Atom { field, term: FlatTerm::Absent, positive: false }, limits, world,
+                )?;
+                let mut ids = Vec::new();
+                if world.try_reserve_vec_exact(&mut ids, 2).is_err() {
+                    return Err(HistoryError::AllocationFailed.into());
+                }
+                limits.enforce_memory().map_err(HistoryError::from)?;
+                ids.push(different);
+                ids.push(present);
+                assert(ids@ =~= seq![different, present]);
+                FlatTest::And(ids)
+            }
+        },
+        _ => return Err(HistoryError::invariant("invalid source test leaf").into()),
     };
-    Ok((component, term))
+    let id = builder.test(node, limits, world)?;
+    proof {
+        assert(builder.tests_view().take(prior.len() as int) =~= prior);
+        assert forall|i: int| prior.len() <= i < builder.tests_view().len() implies flat_test_within(#[trigger] builder.tests_view()[i], ctx.1.tail, resolver.fields()) by {
+            if i == prior.len() { } else if i == prior.len() + 1 {} else { assert(i == id); }
+        }
+        reveal_with_fuel(test_represents, 2);
+    }
+    Ok(id)
 }
+} // verus!
 
 #[verus_verify]
 #[verus_spec(result => ensures result is Ok ==> forall|ts, rs|
-    run_work::<E>(final(work)@, ts, rs) == run_work::<E>(old(work)@, ts,
-        rs + regex_views::<E>(children@)),
-    result is Ok ==> work_cost::<E>(final(work)@) == work_cost::<E>(old(work)@)
-        + regex_forest_cost::<E>(regex_views::<E>(children@)),
+    run_work(final(work)@, ts, rs) == run_work(old(work)@, ts,
+        rs + regex_views(children@)),
+    result is Ok ==> work_cost(final(work)@) == work_cost(old(work)@)
+        + regex_forest_cost(regex_views(children@)),
     no_invariant_failure(result),
     !(result matches Err(HistoryError::InvalidPolicy { .. })),
     result matches Err(error) ==> crate::spec::semantics::resource_error(error),
-    result is Ok ==> forall|head| work_scoped::<E>(old(work)@, head)
+    result is Ok ==> forall|head| work_scoped(old(work)@, head)
         && (forall|i: int| 0 <= i < children@.len()
             ==> crate::spec::semantics::regex_scoped(children@[i]@, head))
-        ==> work_scoped::<E>(final(work)@, head),
-    result is Ok ==> forall|tail| work_within::<E>(old(work)@, tail)
+        ==> work_scoped(final(work)@, head),
+    result is Ok ==> forall|tail| work_within(old(work)@, tail)
         && (forall|i: int| 0 <= i < children@.len() ==> regex_constants_within(children@[i]@, tail))
-        ==> work_within::<E>(final(work)@, tail),
+        ==> work_within(final(work)@, tail),
 )]
-fn schedule_regexes<'a, E: Event, L: Limits>(
-    work: &mut Vec<Work<'a, E>>,
-    children: &'a [RegexExpr<E>],
+fn schedule_regexes<'a, L: Limits>(
+    work: &mut Vec<Work<'a>>,
+    children: &'a [RegexExpr],
     limits: &mut L,
     world: &mut ObservationWorld,
 ) -> Result<(), HistoryError> {
@@ -284,17 +381,17 @@ fn schedule_regexes<'a, E: Event, L: Limits>(
     let mut index = children.len();
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant index <= children@.len(),
-            forall|ts, rs| run_work::<E>(work@, ts, rs)
-                == run_work::<E>(before, ts, rs + regex_views::<E>(children@.subrange(index as int, children@.len() as int))),
-            work_cost::<E>(work@) == work_cost::<E>(before)
-                + regex_forest_cost::<E>(regex_views::<E>(children@.subrange(index as int, children@.len() as int))),
-            forall|head| work_scoped::<E>(before, head)
+            forall|ts, rs| run_work(work@, ts, rs)
+                == run_work(before, ts, rs + regex_views(children@.subrange(index as int, children@.len() as int))),
+            work_cost(work@) == work_cost(before)
+                + regex_forest_cost(regex_views(children@.subrange(index as int, children@.len() as int))),
+            forall|head| work_scoped(before, head)
                 && (forall|i: int| 0 <= i < children@.len()
                     ==> crate::spec::semantics::regex_scoped(children@[i]@, head))
-                ==> work_scoped::<E>(work@, head),
-            forall|tail| work_within::<E>(before, tail)
+                ==> work_scoped(work@, head),
+            forall|tail| work_within(before, tail)
                 && (forall|i: int| 0 <= i < children@.len() ==> regex_constants_within(children@[i]@, tail))
-                ==> work_within::<E>(work@, tail),
+                ==> work_within(work@, tail),
         decreases index,
     ))]
     while index > 0 {
@@ -304,33 +401,33 @@ fn schedule_regexes<'a, E: Event, L: Limits>(
         push(work, Work::Regex(&children[index]), limits, world)?;
         proof! {
             assert(work@.drop_last() =~= previous);
-            assert forall|head| work_scoped::<E>(before, head)
+            assert forall|head| work_scoped(before, head)
                 && (forall|i: int| 0 <= i < children@.len()
                     ==> crate::spec::semantics::regex_scoped(children@[i]@, head))
-                implies work_scoped::<E>(work@, head) by {
-                lemma_work_scoped_push::<E>(previous, Work::Regex(&children[index as int]), head);
+                implies work_scoped(work@, head) by {
+                lemma_work_scoped_push(previous, Work::Regex(&children[index as int]), head);
             }
-            assert forall|tail| work_within::<E>(before, tail)
+            assert forall|tail| work_within(before, tail)
                 && (forall|i: int| 0 <= i < children@.len() ==> regex_constants_within(children@[i]@, tail))
-                implies work_within::<E>(work@, tail) by {
-                lemma_work_within_push::<E>(previous, Work::Regex(&children[index as int]), tail);
+                implies work_within(work@, tail) by {
+                lemma_work_within_push(previous, Work::Regex(&children[index as int]), tail);
             }
             assert(match work@.last() { Work::Regex(source) => source@ == children@[index as int]@, _ => false });
             reveal_with_fuel(regex_forest_cost, 2);
-            let suffix = regex_views::<E>(children@.subrange(index as int + 1, children@.len() as int));
-            assert(regex_views::<E>(children@.subrange(index as int, children@.len() as int))
+            let suffix = regex_views(children@.subrange(index as int + 1, children@.len() as int));
+            assert(regex_views(children@.subrange(index as int, children@.len() as int))
                 =~= seq![children@[index as int]@] + suffix);
-            lemma_regex_forest_cost_append::<E>(seq![children@[index as int]@], suffix);
+            lemma_regex_forest_cost_append(seq![children@[index as int]@], suffix);
             reveal_with_fuel(run_work, 2);
             reveal_with_fuel(work_cost, 2);
-            assert forall|ts, rs| run_work::<E>(work@, ts, rs)
-                == run_work::<E>(before, ts, rs + regex_views::<E>(children@.subrange(index as int, children@.len() as int))) by {
-                assert(run_work::<E>(work@, ts, rs)
-                    == run_work::<E>(previous, ts, rs.push(children@[index as int]@)));
+            assert forall|ts, rs| run_work(work@, ts, rs)
+                == run_work(before, ts, rs + regex_views(children@.subrange(index as int, children@.len() as int))) by {
+                assert(run_work(work@, ts, rs)
+                    == run_work(previous, ts, rs.push(children@[index as int]@)));
                 assert(rs.push(children@[index as int]@) + suffix
-                    =~= rs + regex_views::<E>(children@.subrange(index as int, children@.len() as int)));
+                    =~= rs + regex_views(children@.subrange(index as int, children@.len() as int)));
             }
-            assert(work_cost::<E>(work@) == work_cost::<E>(previous) + regex_cost::<E>(children@[index as int]@));
+            assert(work_cost(work@) == work_cost(previous) + regex_cost(children@[index as int]@));
         }
     }
     proof! { assert(children@.subrange(0, children@.len() as int) =~= children@); }
@@ -339,24 +436,24 @@ fn schedule_regexes<'a, E: Event, L: Limits>(
 
 #[verus_verify]
 #[verus_spec(result => ensures result is Ok ==> forall|ts, rs|
-    run_work::<E>(final(work)@, ts, rs) == run_work::<E>(old(work)@,
-        ts + test_views::<E>(children@), rs),
-    result is Ok ==> work_cost::<E>(final(work)@) == work_cost::<E>(old(work)@)
-        + test_forest_cost::<E>(test_views::<E>(children@)),
+    run_work(final(work)@, ts, rs) == run_work(old(work)@,
+        ts + test_views(children@), rs),
+    result is Ok ==> work_cost(final(work)@) == work_cost(old(work)@)
+        + test_forest_cost(test_views(children@)),
     no_invariant_failure(result),
     !(result matches Err(HistoryError::InvalidPolicy { .. })),
     result matches Err(error) ==> crate::spec::semantics::resource_error(error),
-    result is Ok ==> forall|head| work_scoped::<E>(old(work)@, head)
+    result is Ok ==> forall|head| work_scoped(old(work)@, head)
         && (forall|i: int| 0 <= i < children@.len()
             ==> crate::spec::semantics::test_scoped(children@[i]@, head))
-        ==> work_scoped::<E>(final(work)@, head),
-    result is Ok ==> forall|tail| work_within::<E>(old(work)@, tail)
+        ==> work_scoped(final(work)@, head),
+    result is Ok ==> forall|tail| work_within(old(work)@, tail)
         && (forall|i: int| 0 <= i < children@.len() ==> test_constants_within(children@[i]@, tail))
-        ==> work_within::<E>(final(work)@, tail),
+        ==> work_within(final(work)@, tail),
 )]
-fn schedule_tests<'a, E: Event, L: Limits>(
-    work: &mut Vec<Work<'a, E>>,
-    children: &'a [TestExpr<E>],
+fn schedule_tests<'a, L: Limits>(
+    work: &mut Vec<Work<'a>>,
+    children: &'a [TestExpr],
     limits: &mut L,
     world: &mut ObservationWorld,
 ) -> Result<(), HistoryError> {
@@ -364,17 +461,17 @@ fn schedule_tests<'a, E: Event, L: Limits>(
     let mut index = children.len();
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant index <= children@.len(),
-            forall|ts, rs| run_work::<E>(work@, ts, rs)
-                == run_work::<E>(before, ts + test_views::<E>(children@.subrange(index as int, children@.len() as int)), rs),
-            work_cost::<E>(work@) == work_cost::<E>(before)
-                + test_forest_cost::<E>(test_views::<E>(children@.subrange(index as int, children@.len() as int))),
-            forall|head| work_scoped::<E>(before, head)
+            forall|ts, rs| run_work(work@, ts, rs)
+                == run_work(before, ts + test_views(children@.subrange(index as int, children@.len() as int)), rs),
+            work_cost(work@) == work_cost(before)
+                + test_forest_cost(test_views(children@.subrange(index as int, children@.len() as int))),
+            forall|head| work_scoped(before, head)
                 && (forall|i: int| 0 <= i < children@.len()
                     ==> crate::spec::semantics::test_scoped(children@[i]@, head))
-                ==> work_scoped::<E>(work@, head),
-            forall|tail| work_within::<E>(before, tail)
+                ==> work_scoped(work@, head),
+            forall|tail| work_within(before, tail)
                 && (forall|i: int| 0 <= i < children@.len() ==> test_constants_within(children@[i]@, tail))
-                ==> work_within::<E>(work@, tail),
+                ==> work_within(work@, tail),
         decreases index,
     ))]
     while index > 0 {
@@ -384,33 +481,33 @@ fn schedule_tests<'a, E: Event, L: Limits>(
         push(work, Work::Test(&children[index]), limits, world)?;
         proof! {
             assert(work@.drop_last() =~= previous);
-            assert forall|head| work_scoped::<E>(before, head)
+            assert forall|head| work_scoped(before, head)
                 && (forall|i: int| 0 <= i < children@.len()
                     ==> crate::spec::semantics::test_scoped(children@[i]@, head))
-                implies work_scoped::<E>(work@, head) by {
-                lemma_work_scoped_push::<E>(previous, Work::Test(&children[index as int]), head);
+                implies work_scoped(work@, head) by {
+                lemma_work_scoped_push(previous, Work::Test(&children[index as int]), head);
             }
-            assert forall|tail| work_within::<E>(before, tail)
+            assert forall|tail| work_within(before, tail)
                 && (forall|i: int| 0 <= i < children@.len() ==> test_constants_within(children@[i]@, tail))
-                implies work_within::<E>(work@, tail) by {
-                lemma_work_within_push::<E>(previous, Work::Test(&children[index as int]), tail);
+                implies work_within(work@, tail) by {
+                lemma_work_within_push(previous, Work::Test(&children[index as int]), tail);
             }
             assert(match work@.last() { Work::Test(source) => source@ == children@[index as int]@, _ => false });
             reveal_with_fuel(test_forest_cost, 2);
-            let suffix = test_views::<E>(children@.subrange(index as int + 1, children@.len() as int));
-            assert(test_views::<E>(children@.subrange(index as int, children@.len() as int))
+            let suffix = test_views(children@.subrange(index as int + 1, children@.len() as int));
+            assert(test_views(children@.subrange(index as int, children@.len() as int))
                 =~= seq![children@[index as int]@] + suffix);
-            lemma_test_forest_cost_append::<E>(seq![children@[index as int]@], suffix);
+            lemma_test_forest_cost_append(seq![children@[index as int]@], suffix);
             reveal_with_fuel(run_work, 2);
             reveal_with_fuel(work_cost, 2);
-            assert forall|ts, rs| run_work::<E>(work@, ts, rs)
-                == run_work::<E>(before, ts + test_views::<E>(children@.subrange(index as int, children@.len() as int)), rs) by {
-                assert(run_work::<E>(work@, ts, rs)
-                    == run_work::<E>(previous, ts.push(children@[index as int]@), rs));
+            assert forall|ts, rs| run_work(work@, ts, rs)
+                == run_work(before, ts + test_views(children@.subrange(index as int, children@.len() as int)), rs) by {
+                assert(run_work(work@, ts, rs)
+                    == run_work(previous, ts.push(children@[index as int]@), rs));
                 assert(ts.push(children@[index as int]@) + suffix
-                    =~= ts + test_views::<E>(children@.subrange(index as int, children@.len() as int)));
+                    =~= ts + test_views(children@.subrange(index as int, children@.len() as int)));
             }
-            assert(work_cost::<E>(work@) == work_cost::<E>(previous) + test_cost::<E>(children@[index as int]@));
+            assert(work_cost(work@) == work_cost(previous) + test_cost(children@[index as int]@));
         }
     }
     proof! { assert(children@.subrange(0, children@.len() as int) =~= children@); }
@@ -419,28 +516,24 @@ fn schedule_tests<'a, E: Event, L: Limits>(
 
 /// Lowers a rule through the borrowed-source flattener.
 #[verus_verify]
-#[verus_spec(result => ensures
+#[verus_spec(result => requires registry_wf(old(resolver).fields(),old(resolver).capacity_spec()),
+    ensures final(resolver).capacity_spec()==old(resolver).capacity_spec(),
+    registry_wf(final(resolver).fields(),old(resolver).capacity_spec()),
+    registry_from(old(resolver).fields(),final(resolver).fields(),rule@),
     no_invariant_compile_failure(result),
-    crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) ==>
-        !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-    crate::spec::semantics::head_scoped(rule.head@)
-        && crate::spec::semantics::regex_scoped(rule.tail@, rule.head@)
-        ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-            && !(result matches Err(CompileError::UnboundVariable { .. })),
-    result matches Ok(flat) ==> flattened::<E>(*rule, flat)
-        && (E::obeys_projection_spec() ==> crate::verify::encoding::constants_in_domain(flat.source, component_domain::<E>())),
-    result matches Ok(flat) ==> flat.source.tests@.len() + flat.source.regexes@.len()
-        <= regex_cost::<E>(rule.tail@),
-    crate::spec::hypotheses::event_obligations::<E>() && crate::spec::semantics::rule_wf(rule@)
-        && rule@.head.len() == arity::<E>() && crate::spec::semantics::rule_constants_tagged::<E>(rule@)
-        ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && crate::spec::semantics::resource_error(error))),
+    result matches Err(e) ==> compile_error(e,rule@,old(resolver).fields(),old(resolver).capacity_spec()),
+    result matches Ok(flat) ==> flattened(*rule,flat,final(resolver).fields()) && dsl::rule_wf(rule@)
+        && ty_le(dsl::rule_ty(rule@),registry_ty(final(resolver).fields()))
+        && flat.source.head@.len()==old(resolver).capacity_spec()
+        && flat.source.tests@.len()+flat.source.regexes@.len()<=regex_cost(rule@.tail),
 )]
-pub fn flatten_rule<E: Event, L: Limits>(
-    rule: &Rule<E>,
+pub fn flatten_rule<R: FieldResolver, L: Limits>(
+    rule: &Rule,
+    resolver: &mut R,
     limits: &mut L,
     world: &mut ObservationWorld,
-) -> Result<FlatRule<E::Component>, CompileError> {
-    flatten_rule_parts(rule.mode, &rule.head, &rule.tail, limits, world)
+) -> Result<FlatRule<Value>, CompileError> {
+    flatten_rule_parts(rule.mode, &rule.head, &rule.tail, resolver, limits, world)
 }
 
 /// Lowers borrowed syntax in source order without constructing an executable graph.
@@ -449,42 +542,40 @@ pub fn flatten_rule<E: Event, L: Limits>(
 #[verus_verify]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(90))]
-#[verus_spec(result => ensures
+#[verus_spec(result => requires registry_wf(old(resolver).fields(),old(resolver).capacity_spec()),
+    ensures final(resolver).capacity_spec()==old(resolver).capacity_spec(),
+    registry_wf(final(resolver).fields(),old(resolver).capacity_spec()),
+    registry_from(old(resolver).fields(),final(resolver).fields(),(Rule { mode,head:*source_head,tail:*source_tail })@),
     no_invariant_compile_failure(result),
-    crate::spec::semantics::regex_scoped(source_tail@, source_head@) ==>
-        !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-    crate::spec::semantics::head_scoped(source_head@)
-        && crate::spec::semantics::regex_scoped(source_tail@, source_head@)
-        ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-            && !(result matches Err(CompileError::UnboundVariable { .. })),
-    result matches Ok(flat) ==> flattened::<E>(Rule { mode, head: *source_head, tail: *source_tail }, flat)
-        && (E::obeys_projection_spec() ==> crate::verify::encoding::constants_in_domain(flat.source, component_domain::<E>())),
-    result matches Ok(flat) ==> flat.source.tests@.len() + flat.source.regexes@.len()
-        <= regex_cost::<E>(source_tail@),
-    crate::spec::hypotheses::event_obligations::<E>()
-        && crate::spec::semantics::rule_wf(Rule { mode, head: *source_head, tail: *source_tail }@)
-        && source_head@.len() == arity::<E>()
-        && crate::spec::semantics::rule_constants_tagged::<E>(Rule { mode, head: *source_head, tail: *source_tail }@)
-        ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && crate::spec::semantics::resource_error(error))),
+    result matches Err(e) ==> compile_error(e,(Rule { mode,head:*source_head,tail:*source_tail })@,old(resolver).fields(),old(resolver).capacity_spec()),
+    result matches Ok(flat) ==> flattened((Rule { mode,head:*source_head,tail:*source_tail }),flat,final(resolver).fields()) && dsl::rule_wf((Rule { mode,head:*source_head,tail:*source_tail })@)
+        && ty_le(dsl::rule_ty((Rule { mode,head:*source_head,tail:*source_tail })@),registry_ty(final(resolver).fields()))
+        && flat.source.head@.len()==old(resolver).capacity_spec()
+        && flat.source.tests@.len()+flat.source.regexes@.len()<=regex_cost((Rule { mode,head:*source_head,tail:*source_tail })@.tail),
 )]
-pub fn flatten_rule_parts<E: Event, L: Limits>(
+pub fn flatten_rule_parts<R: FieldResolver, L: Limits>(
     mode: RuleMode,
-    source_head: &Head<E>,
-    source_tail: &RegexExpr<E>,
+    source_head: &Head,
+    source_tail: &RegexExpr,
+    resolver: &mut R,
     limits: &mut L,
     world: &mut ObservationWorld,
-) -> Result<FlatRule<E::Component>, CompileError> {
+) -> Result<FlatRule<Value>, CompileError> {
     proof_decl! { let ghost rule = Rule { mode, head: *source_head, tail: *source_tail }; }
     limits.checkpoint().map_err(HistoryError::from)?;
     let mut nodes = NodeBudget::new(limits.rlimit());
-    let mut scope = VariableScope::new(E::Arity::value());
-    proof! {
-        if crate::spec::hypotheses::event_obligations::<E>() && crate::spec::semantics::rule_wf(rule@)
-            && rule@.head.len() == arity::<E>() && crate::spec::semantics::rule_constants_tagged::<E>(rule@) {
-            lemma_rule_head_coordinates::<E>(rule@);
-        }
-    }
-    let head = flatten_head(source_head, &mut scope, limits, world)?;
+    let capacity = resolver.capacity();
+    let mut scope = VariableScope::new(capacity);
+    proof_decl! { let ghost initial=resolver.fields(); let ghost rv=rule@; let ghost ctx=(initial,rv); }
+    let head = flatten_head(
+        source_head,
+        &mut scope,
+        resolver,
+        limits,
+        world,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr! { Ghost(rv) },
+    )?;
     let mut builder = FlatBuilder::new(head);
     let mut work = Vec::new();
     let mut tests: Vec<u32> = Vec::new();
@@ -496,42 +587,41 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
     push(&mut work, Work::Regex(source_tail), limits, world)?;
     proof! {
         reveal_with_fuel(work_cost, 2);
-        assert(work_cost::<E>(work@) == regex_cost::<E>(rule.tail@));
-        assert(run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@]))) by {
+        assert(work_cost(work@) == regex_cost(rule.tail@));
+        assert(run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@]))) by {
             reveal_with_fuel(run_work, 2);
         }
         if crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) {
-            assert(work_scoped::<E>(work@, rule.head@)) by { reveal(work_scoped); }
+            assert(work_scoped(work@, rule.head@)) by { reveal(work_scoped); }
         }
-        assert(work_within::<E>(work@, rule.tail@)) by { reveal(work_within); }
+        assert(work_within(work@, rule.tail@)) by { reveal(work_within); }
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant builder.wf(),
+        invariant builder.wf(), initial==old(resolver).fields(),ctx==(initial,rule@),
+            capacity==old(resolver).capacity_spec(),resolver.capacity_spec()==capacity,scope.arity_spec()==capacity,
+            registry_wf(initial,capacity as nat), registry_wf(resolver.fields(),capacity as nat),
+            builder.head_view().len()==capacity,registry_from(initial,resolver.fields(),rule@),
             rule.head@ == source_head@, rule.tail@ == source_tail@,
             rule == (Rule { mode, head: *source_head, tail: *source_tail }),
-            head_represents::<E>(builder.head_view(), rule.head@),
+            head_represents(builder.head_view(), rule.head@, resolver.fields()),
             crate::spec::semantics::head_scoped(rule.head@),
-            scope_matches::<E>(scope, rule.head@),
+            scope_matches(scope, rule.head@, resolver.fields()),
             crate::spec::semantics::regex_scoped(rule.tail@, rule.head@)
-                ==> work_scoped::<E>(work@, rule.head@),
-            E::obeys_projection_spec() ==> forall|i: int| 0 <= i < builder.head_view().len()
-                ==> crate::verify::encoding::head_in_domain(
-                    builder.head_view()[i], crate::verify::encoding::field_at(i), component_domain::<E>()),
-            E::obeys_projection_spec() ==> forall|i: int| 0 <= i < builder.tests_view().len()
-                ==> crate::verify::encoding::test_in_domain(builder.tests_view()[i], component_domain::<E>()),
-            work_within::<E>(work@, rule.tail@),
+                ==> work_scoped(work@, rule.head@),
+            work_within(work@, rule.tail@),
             forall|i: int| 0 <= i < builder.tests_view().len()
-                ==> flat_test_within(#[trigger] builder.tests_view()[i], rule.tail@),
-            result_stacks::<E>(builder.tests_view(), builder.regexes_view(), tests@, regexes@,
-                test_sources, regex_sources, rule.head@),
-            run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])),
-            builder.tests_view().len() + builder.regexes_view().len() + work_cost::<E>(work@)
-                <= regex_cost::<E>(rule.tail@),
-        decreases work_cost::<E>(work@),
+                ==> flat_test_within(#[trigger] builder.tests_view()[i], rule.tail@, resolver.fields()),
+            result_stacks(builder.tests_view(), builder.regexes_view(), tests@, regexes@,
+                test_sources, regex_sources, rule.head@, resolver.fields()),
+            run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])),
+            builder.tests_view().len() + builder.regexes_view().len() + work_cost(work@)
+                <= regex_cost(rule.tail@),
+        decreases work_cost(work@),
     ))]
     while !work.is_empty() {
         limits.checkpoint().map_err(HistoryError::from)?;
         proof_decl! {
+            let ghost old_fields = resolver.fields();
             let ghost old_tests = builder.tests_view();
             let ghost old_regexes = builder.regexes_view();
             let ghost old_work = work@;
@@ -547,15 +637,15 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
         proof! {
             assert(old_work =~= work@.push(task));
             assert(old_work.drop_last() =~= work@);
-            lemma_run_work_step::<E>(old_work, test_sources, regex_sources);
+            lemma_run_work_step(old_work, test_sources, regex_sources);
             if crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) {
-                lemma_work_scoped_pop::<E>(old_work, rule.head@);
-                assert(work_scoped::<E>(work@, rule.head@));
+                lemma_work_scoped_pop(old_work, rule.head@);
+                assert(work_scoped(work@, rule.head@));
             }
-            lemma_work_within_pop::<E>(old_work, rule.tail@);
+            lemma_work_within_pop(old_work, rule.tail@);
             reveal_with_fuel(work_cost, 2);
-            reveal_with_fuel(history_syntax::spec::events::regex_view, 2);
-            reveal_with_fuel(history_syntax::spec::events::test_view, 2);
+            reveal_with_fuel(history_syntax::spec::records::regex_view, 2);
+            reveal_with_fuel(history_syntax::spec::records::test_view, 2);
             reveal(regex_cost);
             reveal(test_cost);
         }
@@ -574,18 +664,18 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     proof! {
                         assert(builder.tests_view().take(old_tests.len() as int) =~= old_tests);
                         assert(builder.regexes_view().take(old_regexes.len() as int) =~= old_regexes);
-                        lemma_stack_extension::<E>(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
-                            old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@);
-                        assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), id as nat, regex@, rule.head@));
+                        lemma_stack_extension(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
+                            old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@, old_fields, resolver.fields());
+                        assert(regex_represents(builder.tests_view(), builder.regexes_view(), id as nat, regex@, rule.head@, resolver.fields()));
                     }
                     push(&mut regexes, id, limits, world)?;
                     proof! { regex_sources = regex_sources.push(regex@); }
                 }
                 RegexExpr::Test(test) => {
                     proof! {
-                        lemma_visit_test_regex::<E>(work@, regex, test, tests.len(), test_sources, regex_sources, rule.head@, rule.tail@);
-                        lemma_work_cost_push::<E>(work@, Work::FinishRegex(regex, tests.len()));
-                        lemma_work_cost_push::<E>(work@.push(Work::FinishRegex(regex, tests.len())), Work::Test(test));
+                        lemma_visit_test_regex(work@, regex, test, tests.len(), test_sources, regex_sources, rule.head@, rule.tail@);
+                        lemma_work_cost_push(work@, Work::FinishRegex(regex, tests.len()));
+                        lemma_work_cost_push(work@.push(Work::FinishRegex(regex, tests.len())), Work::Test(test));
                     }
                     push(
                         &mut work,
@@ -595,15 +685,15 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     )?;
                     push(&mut work, Work::Test(test), limits, world)?;
                     proof! {
-                        assert(run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
-                        assert(work_cost::<E>(work@) < work_cost::<E>(old_work));
+                        assert(run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
+                        assert(work_cost(work@) < work_cost(old_work));
                     }
                 }
                 RegexExpr::Star(child) | RegexExpr::Not(child) => {
                     proof! {
-                        lemma_visit_unary_regex::<E>(work@, regex, child, regexes.len(), test_sources, regex_sources, rule.head@, rule.tail@);
-                        lemma_work_cost_push::<E>(work@, Work::FinishRegex(regex, regexes.len()));
-                        lemma_work_cost_push::<E>(work@.push(Work::FinishRegex(regex, regexes.len())), Work::Regex(child));
+                        lemma_visit_unary_regex(work@, regex, child, regexes.len(), test_sources, regex_sources, rule.head@, rule.tail@);
+                        lemma_work_cost_push(work@, Work::FinishRegex(regex, regexes.len()));
+                        lemma_work_cost_push(work@.push(Work::FinishRegex(regex, regexes.len())), Work::Regex(child));
                     }
                     push(
                         &mut work,
@@ -613,32 +703,32 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     )?;
                     push(&mut work, Work::Regex(child), limits, world)?;
                     proof! {
-                        assert(run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
-                        assert(work_cost::<E>(work@) < work_cost::<E>(old_work));
+                        assert(run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
+                        assert(work_cost(work@) < work_cost(old_work));
                     }
                 }
                 RegexExpr::Concat(children)
                 | RegexExpr::Union(children)
                 | RegexExpr::Intersect(children) => {
                     proof! { match regex@ {
-                        history_syntax::spec::events::RegexView::Concat(items) | history_syntax::spec::events::RegexView::Union(items)
-                            | history_syntax::spec::events::RegexView::Intersect(items) => assert(items =~= regex_views::<E>(children@)),
+                        history_syntax::spec::records::RegexView::Concat(items) | history_syntax::spec::records::RegexView::Union(items)
+                            | history_syntax::spec::records::RegexView::Intersect(items) => assert(items =~= regex_views(children@)),
                         _ => {},
                     } }
                     proof! {
-                        lemma_finish_many_regex::<E>(work@, regex, regexes.len(), test_sources, regex_sources, regex_views::<E>(children@), rule.head@, rule.tail@);
+                        lemma_finish_many_regex(work@, regex, regexes.len(), test_sources, regex_sources, regex_views(children@), rule.head@, rule.tail@);
                         if crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) {
                             assert forall|i: int| 0 <= i < children@.len() implies
                                 crate::spec::semantics::regex_scoped(children@[i]@, rule.head@) by {
-                                assert(regex_views::<E>(children@)[i] == children@[i]@);
+                                assert(regex_views(children@)[i] == children@[i]@);
                             }
                         }
                         assert forall|i: int| 0 <= i < children@.len() implies
                             regex_constants_within(children@[i]@, rule.tail@) by {
-                            assert(regex_views::<E>(children@)[i] == children@[i]@);
+                            assert(regex_views(children@)[i] == children@[i]@);
                         }
-                        lemma_work_cost_push::<E>(work@, Work::FinishRegex(regex, regexes.len()));
-                        assert(regex_cost::<E>(regex@) == 2 + regex_forest_cost::<E>(regex_views::<E>(children@)));
+                        lemma_work_cost_push(work@, Work::FinishRegex(regex, regexes.len()));
+                        assert(regex_cost(regex@) == 2 + regex_forest_cost(regex_views(children@)));
                     }
                     push(
                         &mut work,
@@ -648,108 +738,58 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     )?;
                     schedule_regexes(&mut work, children, limits, world)?;
                     proof! {
-                        assert(run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
-                        assert(work_cost::<E>(work@) < work_cost::<E>(old_work));
+                        assert(run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
+                        assert(work_cost(work@) < work_cost(old_work));
                     }
                 }
             },
             Work::Test(test) => match test {
                 TestExpr::True | TestExpr::False | TestExpr::Atom { .. } => {
-                    let node = match test {
-                        TestExpr::True => FlatTest::Bool(true),
-                        TestExpr::False => FlatTest::Bool(false),
-                        TestExpr::Atom {
-                            comparison,
-                            pattern,
-                        } => {
-                            proof! {
-                                if crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) {
-                                    assert(crate::spec::semantics::atom_scoped(pattern@, rule.head@)) by {
-                                        reveal_with_fuel(crate::spec::semantics::test_scoped, 1);
-                                    }
-                                }
-                            }
-                            proof! {
-                                if crate::spec::hypotheses::event_obligations::<E>() && crate::spec::semantics::rule_wf(rule@)
-                                    && rule@.head.len() == arity::<E>() && crate::spec::semantics::rule_constants_tagged::<E>(rule@) {
-                                    assert(test_constants_within(test@, rule.tail@));
-                                    assert(atom_coordinates_wf::<E>(pattern@)) by {
-                                        if let history_syntax::spec::events::PatternView::Constant(value) = pattern@.pattern {
-                                            let i = pattern@.component as int;
-                                            assert(crate::spec::questions::test_constant_at(test@, i).contains(value));
-                                            assert(crate::spec::questions::regex_constant_at(rule.tail@, i).contains(value));
-                                            assert(crate::spec::questions::rule_constants(rule@)[i].contains(value));
-                                        }
-                                    }
-                                }
-                            }
-                            let atom_result = flatten_atom(pattern, &scope);
-                            proof! {
-                                if crate::spec::hypotheses::event_obligations::<E>()
-                                    && crate::spec::semantics::rule_wf(Rule { mode, head: *source_head, tail: *source_tail }@)
-                                    && source_head@.len() == arity::<E>()
-                                    && crate::spec::semantics::rule_constants_tagged::<E>(Rule { mode, head: *source_head, tail: *source_tail }@) {
-                                    assert(scope_matches::<E>(scope, rule.head@));
-                                    assert(crate::spec::semantics::atom_scoped(pattern@, rule.head@));
-                                    assert(atom_result is Ok);
-                                }
-                            }
-                            let (field, term) = atom_result?;
-                            FlatTest::Atom {
-                                field,
-                                term,
-                                positive: matches!(comparison, Comparison::Eq),
-                            }
-                        }
-                        _ => return Err(HistoryError::invariant("invalid source test leaf").into()),
-                    };
+                    let id = flatten_leaf(
+                        test,
+                        &scope,
+                        &mut builder,
+                        resolver,
+                        limits,
+                        world,
+                        #[cfg(verus_keep_ghost)]
+                        verus_exec_expr! { Ghost(ctx) },
+                    )?;
                     proof! {
-                        assert(crate::flat::verify::test_wf(builder.head_view(), node, builder.tests_view().len()));
-                        assert(E::obeys_projection_spec() ==> crate::verify::encoding::test_in_domain(node, component_domain::<E>()));
-                        if let TestExpr::Atom { pattern, .. } = test {
-                            if let FlatTest::Atom { field, term: FlatTerm::Constant(value), .. } = &node {
-                                assert(atom_term_represents::<E>(*field, FlatTerm::Constant(*value), pattern@, rule.head@));
-                                assert(crate::spec::questions::test_constant_at(test@, field.0 as int).contains(*value));
-                            }
-                        }
-                        assert(flat_test_within(node, rule.tail@));
-                    }
-                    let id = builder.test(node, limits, world)?;
-                    proof! {
-                        assert(builder.tests_view().take(old_tests.len() as int) =~= old_tests);
                         assert(builder.regexes_view().take(old_regexes.len() as int) =~= old_regexes);
-                        lemma_stack_extension::<E>(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
-                            old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@);
-                        assert(test_represents::<E>(builder.tests_view(), id as nat, test@, rule.head@));
+                        lemma_scope_extension(scope,builder.head_view(),rule.head@,old_fields,resolver.fields());
+                        lemma_head_extension(builder.head_view(),rule.head@,old_fields,resolver.fields());
+                        lemma_stack_extension(old_tests,builder.tests_view(),old_regexes,builder.regexes_view(),
+                            old_test_ids,old_regex_ids,old_test_sources,old_regex_sources,rule.head@, old_fields, resolver.fields());
                     }
                     push(&mut tests, id, limits, world)?;
                     proof! { test_sources = test_sources.push(test@); }
                 }
                 TestExpr::And(children) | TestExpr::Or(children) => {
                     proof! { match test@ {
-                        history_syntax::spec::events::TestView::And(items) | history_syntax::spec::events::TestView::Or(items) =>
-                            assert(items =~= test_views::<E>(children@)),
+                        history_syntax::spec::records::TestView::And(items) | history_syntax::spec::records::TestView::Or(items) =>
+                            assert(items =~= test_views(children@)),
                         _ => {},
                     } }
                     proof! {
-                        assert(test@ == history_syntax::spec::events::TestView::And(test_views::<E>(children@))
-                            || test@ == history_syntax::spec::events::TestView::Or(test_views::<E>(children@)));
-                        lemma_finish_test::<E>(work@, test, tests.len(), test_sources, regex_sources, test_views::<E>(children@), rule.head@, rule.tail@);
+                        assert(test@ == history_syntax::spec::records::TestView::And(test_views(children@))
+                            || test@ == history_syntax::spec::records::TestView::Or(test_views(children@)));
+                        lemma_finish_test(work@, test, tests.len(), test_sources, regex_sources, test_views(children@), rule.head@, rule.tail@);
                         if crate::spec::semantics::regex_scoped(rule.tail@, rule.head@) {
                             assert forall|i: int| 0 <= i < children@.len() implies
                                 crate::spec::semantics::test_scoped(children@[i]@, rule.head@) by {
-                                assert(test_views::<E>(children@)[i] == children@[i]@);
+                                assert(test_views(children@)[i] == children@[i]@);
                             }
                         }
                         assert forall|i: int| 0 <= i < children@.len() implies
                             test_constants_within(children@[i]@, rule.tail@) by {
-                            assert(test_views::<E>(children@)[i] == children@[i]@);
+                            assert(test_views(children@)[i] == children@[i]@);
                         }
-                        assert(test_cost::<E>(test@) == 2 + test_forest_cost::<E>(test_views::<E>(children@)));
+                        assert(test_cost(test@) == 2 + test_forest_cost(test_views(children@)));
                     }
                     proof_decl! { let ghost prefix = work@; }
-                    proof! { lemma_work_cost_push::<E>(prefix, Work::FinishTest(test, tests.len())); }
-                    proof! { assert(work_cost::<E>(old_work) == work_cost::<E>(prefix) + test_cost::<E>(test@)); }
+                    proof! { lemma_work_cost_push(prefix, Work::FinishTest(test, tests.len())); }
+                    proof! { assert(work_cost(old_work) == work_cost(prefix) + test_cost(test@)); }
                     push(
                         &mut work,
                         Work::FinishTest(test, tests.len()),
@@ -760,14 +800,14 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     proof! {
                         assert(finish.drop_last() =~= prefix);
                         assert(finish.last() is FinishTest);
-                        assert(work_cost::<E>(finish) == work_cost::<E>(prefix) + 1);
+                        assert(work_cost(finish) == work_cost(prefix) + 1);
                     }
                     schedule_tests(&mut work, children, limits, world)?;
                     proof! {
-                        assert(run_work::<E>(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
-                        assert(work_cost::<E>(work@) == work_cost::<E>(finish)
-                            + test_forest_cost::<E>(test_views::<E>(children@)));
-                        assert(work_cost::<E>(work@) < work_cost::<E>(old_work));
+                        assert(run_work(work@, test_sources, regex_sources) == Some((Seq::empty(), seq![rule.tail@])));
+                        assert(work_cost(work@) == work_cost(finish)
+                            + test_forest_cost(test_views(children@)));
+                        assert(work_cost(work@) < work_cost(old_work));
                     }
                 }
             },
@@ -788,8 +828,8 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     assert forall|i: int| 0 <= i < child_ids.len() implies
                         child_ids[i] < builder.tests_view().len() by {
                         assert(child_ids[i] == old_test_ids[start as int + i]);
-                        assert(test_represents::<E>(builder.tests_view(), child_ids[i] as nat,
-                            old_test_sources[start as int + i], rule.head@));
+                        assert(test_represents(builder.tests_view(), child_ids[i] as nat,
+                            old_test_sources[start as int + i], rule.head@, resolver.fields()));
                     }
                     assert(crate::flat::verify::references_before(child_ids, builder.tests_view().len()));
                     assert(crate::flat::verify::test_wf(builder.head_view(), node, builder.tests_view().len()));
@@ -799,27 +839,27 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     lemma_test_operands(builder.tests_view()[id as int]);
                     assert(builder.tests_view().take(old_tests.len() as int) =~= old_tests);
                     assert(builder.regexes_view().take(old_regexes.len() as int) =~= old_regexes);
-                    lemma_stack_extension::<E>(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
-                        old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@);
+                    lemma_stack_extension(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
+                        old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@, old_fields, resolver.fields());
                     let sources = match test@ {
-                        history_syntax::spec::events::TestView::And(items) | history_syntax::spec::events::TestView::Or(items) => items,
+                        history_syntax::spec::records::TestView::And(items) | history_syntax::spec::records::TestView::Or(items) => items,
                         _ => arbitrary(),
                     };
                     assert(old_test_sources.subrange(start as int, old_test_sources.len() as int) == sources);
                     assert forall|i: int| 0 <= i < sources.len() implies
-                        test_represents::<E>(builder.tests_view(), child_ids[i] as nat, sources[i], rule.head@) by {
+                        test_represents(builder.tests_view(), child_ids[i] as nat, sources[i], rule.head@, resolver.fields()) by {
                         assert(child_ids[i] == old_test_ids[start as int + i]);
                         assert(sources[i] == old_test_sources[start as int + i]);
                     }
                     assert forall|i: int| 0 <= i < sources.len() implies
                         crate::spec::semantics::test_scoped(sources[i], rule.head@) by {
-                        assert(test_represents::<E>(builder.tests_view(), child_ids[i] as nat, sources[i], rule.head@));
+                        assert(test_represents(builder.tests_view(), child_ids[i] as nat, sources[i], rule.head@, resolver.fields()));
                     }
                     reveal_with_fuel(crate::spec::semantics::test_scoped, 2);
                     assert(crate::spec::semantics::test_scoped(test@, rule.head@));
                     assert(child_ids.len() == sources.len());
                     assert(crate::flat::verify::references_before(child_ids, id as nat));
-                    assert(test_represents::<E>(builder.tests_view(), id as nat, test@, rule.head@));
+                    assert(test_represents(builder.tests_view(), id as nat, test@, rule.head@, resolver.fields()));
                 }
                 push(&mut tests, id, limits, world)?;
                 proof! { test_sources = test_sources.subrange(0, start as int).push(test@); }
@@ -827,11 +867,11 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
             Work::FinishRegex(regex, start) => {
                 proof! {
                     assert(match regex@ {
-                        history_syntax::spec::events::RegexView::Test(_) => test_sources.len() == start + 1,
-                        history_syntax::spec::events::RegexView::Star(_) | history_syntax::spec::events::RegexView::Not(_)
+                        history_syntax::spec::records::RegexView::Test(_) => test_sources.len() == start + 1,
+                        history_syntax::spec::records::RegexView::Star(_) | history_syntax::spec::records::RegexView::Not(_)
                             => regex_sources.len() == start + 1,
-                        history_syntax::spec::events::RegexView::Concat(_) | history_syntax::spec::events::RegexView::Union(_)
-                            | history_syntax::spec::events::RegexView::Intersect(_) => start <= regex_sources.len(),
+                        history_syntax::spec::records::RegexView::Concat(_) | history_syntax::spec::records::RegexView::Union(_)
+                            | history_syntax::spec::records::RegexView::Intersect(_) => start <= regex_sources.len(),
                         _ => false,
                     });
                 }
@@ -884,20 +924,20 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     match node {
                         FlatRegex::Test(child) => {
                             assert(child == old_test_ids.last());
-                            assert(test_represents::<E>(builder.tests_view(), child as nat,
-                                old_test_sources.last(), rule.head@));
+                            assert(test_represents(builder.tests_view(), child as nat,
+                                old_test_sources.last(), rule.head@, resolver.fields()));
                         },
                         FlatRegex::Star(child) | FlatRegex::Complement(child) => {
                             assert(child == old_regex_ids.last());
-                            assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), child as nat,
-                                old_regex_sources.last(), rule.head@));
+                            assert(regex_represents(builder.tests_view(), builder.regexes_view(), child as nat,
+                                old_regex_sources.last(), rule.head@, resolver.fields()));
                         },
                         FlatRegex::Concat(ref ids) | FlatRegex::Union(ref ids) | FlatRegex::Intersect(ref ids) => {
                             assert forall|i: int| 0 <= i < ids@.len() implies
                                 ids@[i] < builder.regexes_view().len() by {
                                 assert(ids@[i] == old_regex_ids[start as int + i]);
-                                assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), ids@[i] as nat,
-                                    old_regex_sources[start as int + i], rule.head@));
+                                assert(regex_represents(builder.tests_view(), builder.regexes_view(), ids@[i] as nat,
+                                    old_regex_sources[start as int + i], rule.head@, resolver.fields()));
                             }
                         },
                         _ => {},
@@ -909,39 +949,39 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
                     lemma_regex_operands(builder.regexes_view()[id as int]);
                     assert(builder.tests_view().take(old_tests.len() as int) =~= old_tests);
                     assert(builder.regexes_view().take(old_regexes.len() as int) =~= old_regexes);
-                    lemma_stack_extension::<E>(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
-                        old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@);
+                    lemma_stack_extension(old_tests, builder.tests_view(), old_regexes, builder.regexes_view(),
+                        old_test_ids, old_regex_ids, old_test_sources, old_regex_sources, rule.head@, old_fields, resolver.fields());
                     match regex@ {
-                        history_syntax::spec::events::RegexView::Test(source) => {
+                        history_syntax::spec::records::RegexView::Test(source) => {
                             let child = match finished { FlatRegex::Test(id) => id, _ => arbitrary() };
-                            assert(test_represents::<E>(builder.tests_view(), child as nat, source, rule.head@));
+                            assert(test_represents(builder.tests_view(), child as nat, source, rule.head@, resolver.fields()));
                         },
-                        history_syntax::spec::events::RegexView::Star(source) | history_syntax::spec::events::RegexView::Not(source) => {
+                        history_syntax::spec::records::RegexView::Star(source) | history_syntax::spec::records::RegexView::Not(source) => {
                             let child = match finished { FlatRegex::Star(id) | FlatRegex::Complement(id) => id, _ => arbitrary() };
-                            assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), child as nat, *source, rule.head@));
+                            assert(regex_represents(builder.tests_view(), builder.regexes_view(), child as nat, *source, rule.head@, resolver.fields()));
                         },
-                        history_syntax::spec::events::RegexView::Concat(sources) | history_syntax::spec::events::RegexView::Union(sources)
-                            | history_syntax::spec::events::RegexView::Intersect(sources) => {
+                        history_syntax::spec::records::RegexView::Concat(sources) | history_syntax::spec::records::RegexView::Union(sources)
+                            | history_syntax::spec::records::RegexView::Intersect(sources) => {
                             let ids = match finished {
                                 FlatRegex::Concat(ids) | FlatRegex::Union(ids) | FlatRegex::Intersect(ids) => ids@,
                                 _ => arbitrary(),
                             };
                             assert(old_regex_sources.subrange(start as int, old_regex_sources.len() as int) == sources);
                             assert forall|i: int| 0 <= i < sources.len() implies
-                                regex_represents::<E>(builder.tests_view(), builder.regexes_view(), ids[i] as nat, sources[i], rule.head@) by {
+                                regex_represents(builder.tests_view(), builder.regexes_view(), ids[i] as nat, sources[i], rule.head@, resolver.fields()) by {
                                 assert(ids[i] == old_regex_ids[start as int + i]);
                                 assert(sources[i] == old_regex_sources[start as int + i]);
                             }
                             assert forall|i: int| 0 <= i < sources.len() implies
                                 crate::spec::semantics::regex_scoped(sources[i], rule.head@) by {
-                                assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), ids[i] as nat, sources[i], rule.head@));
+                                assert(regex_represents(builder.tests_view(), builder.regexes_view(), ids[i] as nat, sources[i], rule.head@, resolver.fields()));
                             }
                         },
                         _ => {},
                     }
                     reveal_with_fuel(crate::spec::semantics::regex_scoped, 2);
                     assert(crate::spec::semantics::regex_scoped(regex@, rule.head@));
-                    assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), id as nat, regex@, rule.head@));
+                    assert(regex_represents(builder.tests_view(), builder.regexes_view(), id as nat, regex@, rule.head@, resolver.fields()));
                 }
                 push(&mut regexes, id, limits, world)?;
                 proof! { regex_sources = regex_sources.push(regex@); }
@@ -950,20 +990,12 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
         proof! {
             reveal(result_stacks);
             reveal_with_fuel(work_cost, 2);
-            assert(work_cost::<E>(work@) < work_cost::<E>(old_work));
+            assert(work_cost(work@) < work_cost(old_work));
             assert(builder.tests_view().len() + builder.regexes_view().len()
-                <= old_tests.len() + old_regexes.len() + 1);
-            assert(builder.tests_view().len() + builder.regexes_view().len()
-                + work_cost::<E>(work@) <= regex_cost::<E>(rule.tail@));
-            if E::obeys_projection_spec() {
-                assert forall|i: int| 0 <= i < builder.tests_view().len() implies
-                    crate::verify::encoding::test_in_domain(builder.tests_view()[i], component_domain::<E>()) by {
-                    if i < old_tests.len() { assert(builder.tests_view()[i] == old_tests[i]); }
-                }
-            }
+                + work_cost(work@) <= regex_cost(rule.tail@));
             assert forall|i: int| 0 <= i < builder.tests_view().len() implies
-                flat_test_within(#[trigger] builder.tests_view()[i], rule.tail@) by {
-                if i < old_tests.len() { assert(builder.tests_view()[i] == old_tests[i]); }
+                flat_test_within(#[trigger] builder.tests_view()[i], rule.tail@, resolver.fields()) by {
+                if i < old_tests.len() { assert(builder.tests_view()[i] == old_tests[i]); assert(flat_test_within(old_tests[i],rule.tail@,old_fields)); }
             }
         }
     }
@@ -985,16 +1017,16 @@ pub fn flatten_rule_parts<E: Event, L: Limits>(
     };
     proof! {
         assert(result_ids =~= seq![root]);
-        assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), result_ids[0] as nat, regex_sources[0], rule.head@));
-        assert(regex_represents::<E>(builder.tests_view(), builder.regexes_view(), root as nat, rule.tail@, rule.head@));
+        assert(regex_represents(builder.tests_view(), builder.regexes_view(), result_ids[0] as nat, regex_sources[0], rule.head@, resolver.fields()));
+        assert(regex_represents(builder.tests_view(), builder.regexes_view(), root as nat, rule.tail@, rule.head@, resolver.fields()));
     }
     limits.checkpoint().map_err(HistoryError::from)?;
-    let source: FlatPair<E::Component> = builder.finish(root)?;
+    let source: FlatPair<Value> = builder.finish(root)?;
     proof! {
-        assert(head_represents::<E>(source.head@, rule.head@));
-        assert(regex_represents::<E>(source.tests@, source.regexes@, source.root as nat, rule.tail@, rule.head@));
-        assert(E::obeys_projection_spec() ==> crate::verify::encoding::constants_in_domain(source, component_domain::<E>()));
-        assert(forall|i: int| 0 <= i < source.tests@.len() ==> flat_test_within(#[trigger] source.tests@[i], rule.tail@));
+        assert(head_represents(source.head@, rule.head@, resolver.fields()));
+        assert(regex_represents(source.tests@, source.regexes@, source.root as nat, rule.tail@, rule.head@, resolver.fields()));
+        assert(forall|i: int| 0 <= i < source.tests@.len() ==> flat_test_within(#[trigger] source.tests@[i], rule.tail@, resolver.fields()));
     }
+    proof! { lemma_flattened_rule_types(rule,FlatRule { mode,source },resolver.fields()); }
     Ok(FlatRule { mode, source })
 }

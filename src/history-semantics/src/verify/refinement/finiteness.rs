@@ -107,7 +107,7 @@ pub open spec fn bounds_reachable(m: Model<Regex<model::Test>>, q0: Regex<model:
 
 /// The codes compared by an atom set at component `c`.
 pub open spec fn atom_codes(atoms: Set<model::Primitive>) -> ISet<nat> {
-    ISet::new(|v: nat| exists|c: history_syntax::syntax::Component| #[trigger] atoms.contains(model::Primitive::Eq(c, model::GTerm::Constant(v))))
+    ISet::new(|v: nat| exists|c: history_syntax::syntax::Component| #[trigger] super::encoding::atom_has_code(atoms, c, v))
 }
 
 /// Each successor case only adds literals about codes compared by the atoms of the parent's
@@ -299,8 +299,9 @@ pub proof fn lemma_atom_codes_finite(atoms: Set<model::Primitive>)
     let img = atoms.to_iset().map(|p: model::Primitive| primitive_code(p));
     atoms.to_iset().lemma_map_finite(|p: model::Primitive| primitive_code(p));
     assert forall|v: nat| atom_codes(atoms).contains(v) implies img.contains(v) by {
-        let c = choose|c: Component| #[trigger] atoms.contains(model::Primitive::Eq(c, model::GTerm::Constant(v)));
-        let p = model::Primitive::Eq(c, model::GTerm::Constant(v));
+        let c = choose|c: Component| #[trigger] super::encoding::atom_has_code(atoms, c, v);
+        let k = model::Primitive::Eq(c, model::GTerm::Constant(v));
+        let p = if atoms.contains(k) { k } else { model::Primitive::Eq(c, model::GTerm::Absent) };
         assert(atoms.to_iset().contains(p));
         assert(primitive_code(p) == v);
     }

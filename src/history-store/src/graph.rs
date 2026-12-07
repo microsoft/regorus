@@ -62,7 +62,7 @@ pub fn allocation<T>(result: Result<T, impl core::fmt::Debug>) -> KernelResult<T
     Err(AllocErr::Exhausted) => Err(HistoryError::ArenaExhausted),
     Err(_) => Err(HistoryError::AllocationFailed),
 }, outcome matches Err(error) ==> junco_core::spec::semantics::resource_error(error))]
-fn arena<T>(result: Result<T, AllocErr>) -> KernelResult<T> {
+pub(crate) fn arena<T>(result: Result<T, AllocErr>) -> KernelResult<T> {
     match result {
         Ok(value) => Ok(value),
         Err(AllocErr::Exhausted) => Err(HistoryError::ArenaExhausted),
@@ -208,6 +208,7 @@ vstd::prelude::verus! {
         match p {
             Primitive::Eq { field, term: Term::Constant(c) } => hashconsius::spec_mix(hashconsius::spec_mix(field_key(field), 0), c),
             Primitive::Eq { field, term: Term::Variable(v) } => hashconsius::spec_mix(hashconsius::spec_mix(field_key(field), 1), field_key(v)),
+            Primitive::Eq { field, term: Term::Absent } => hashconsius::spec_mix(field_key(field), 2),
         }
     }
     impl hashconsius::HashKey for TestNode {
@@ -228,6 +229,7 @@ vstd::prelude::verus! {
                 TestNode::Atom { primitive, positive } => hashconsius::mix(hashconsius::mix(2, match primitive {
                     Primitive::Eq { field, term: Term::Constant(c) } => hashconsius::mix(hashconsius::mix(field.index() as u64, 0), c),
                     Primitive::Eq { field, term: Term::Variable(variable) } => hashconsius::mix(hashconsius::mix(field.index() as u64, 1), variable.index() as u64),
+                    Primitive::Eq { field, term: Term::Absent } => hashconsius::mix(field.index() as u64, 2),
                 }), positive as u64),
                 TestNode::And(s) => hashconsius::mix(3, s as u64),
                 TestNode::Or(s) => hashconsius::mix(4, s as u64),
@@ -253,6 +255,7 @@ vstd::prelude::verus! {
                         && match (x, y) {
                             (Term::Constant(c), Term::Constant(d)) => c == d,
                             (Term::Variable(c), Term::Variable(d)) => c == d,
+                            (Term::Absent, Term::Absent) => true,
                             _ => false,
                         }
                 },
@@ -1916,6 +1919,9 @@ mod storage_tests {
             (Component(0), Term::Variable(Component(1)), true),
             (Component(0), Term::Variable(Component(2)), true),
             (Component(0), Term::Constant(0), false),
+            (Component(0), Term::Absent, true),
+            (Component(1), Term::Absent, true),
+            (Component(0), Term::Absent, false),
         ]
         .map(|(field, term, positive)| TestNode::Atom {
             primitive: Primitive::Eq { field, term },
@@ -2243,6 +2249,7 @@ pub mod verify {
                 match (x, y) {
                     (junco_core::kernel::Term::Constant(_), junco_core::kernel::Term::Constant(_)) => {},
                     (junco_core::kernel::Term::Variable(_), junco_core::kernel::Term::Variable(_)) => {},
+                    (junco_core::kernel::Term::Absent, junco_core::kernel::Term::Absent) => {},
                     _ => {},
                 }
             },

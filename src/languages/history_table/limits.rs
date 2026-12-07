@@ -8,10 +8,11 @@ use history_store::Metered;
 use junco_core::limits::Limits;
 use vstd::prelude::*;
 
+/// The VM deadline and process memory limit, plus the owning store's budgets when attached.
 #[verus_verify]
 pub struct RegorusLimits<'a> {
     pub(crate) timer: &'a mut ExecutionTimer,
-    pub(crate) store: Option<&'a Metered>,
+    pub(crate) meter: Option<Metered>,
 }
 
 #[verus_verify]
@@ -29,12 +30,19 @@ impl RegorusLimits<'_> {
 #[verus_verify]
 impl Limits for RegorusLimits<'_> {
     fn rlimit(&self) -> Option<u64> {
-        self.store?.rlimit()
+        self.meter.as_ref()?.rlimit()
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), LimitError> {
-        if let Some(store) = self.store {
-            store.charge_graph(bytes)?;
+        if let Some(meter) = self.meter.as_mut() {
+            meter.charge(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn spend_constructor(&mut self) -> Result<(), LimitError> {
+        if let Some(meter) = self.meter.as_mut() {
+            meter.spend_constructor()?;
         }
         Ok(())
     }
@@ -58,6 +66,10 @@ impl Limits for RegorusLimits<'_> {
     }
 
     fn enforce_memory(&mut self) -> Result<(), LimitError> {
-        enforce_memory_limit()
+        enforce_memory_limit()?;
+        if let Some(meter) = self.meter.as_mut() {
+            meter.enforce_memory()?;
+        }
+        Ok(())
     }
 }

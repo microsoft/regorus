@@ -5,8 +5,7 @@ use std::sync::Arc;
 use history_semantics::CompiledRule;
 use history_store::{History, Store};
 use history_syntax::{
-    AtomPattern, Comparison, Component, Component3, ComponentPattern, Event, Head, N3, RegexExpr,
-    Rule, RuleMode, TestExpr,
+    AtomPattern, Comparison, Head, Pattern, Record, RegexExpr, Rule, RuleMode, TestExpr, Value,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,98 +16,65 @@ enum Action {
     Remove,
 }
 
-// Unverified glue: `hash_respects_eq` is a hypothesis for this type (as `event_laws` already is).
-impl history_syntax::KeyHash for Action {
-    fn key_hash(&self) -> u64 {
-        history_syntax::key_hash::hash_via_std(self)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Record {
-    principal: u32,
-    action: Action,
-    resource: u32,
-}
-
-impl Event for Record {
-    type Component = Component3<u32, Action, u32>;
-    type Arity = N3;
-
-    fn component(self, index: usize) -> Self::Component {
-        match index {
-            0 => Component3::C0(self.principal),
-            1 => Component3::C1(self.action),
-            _ => Component3::C2(self.resource),
-        }
-    }
-
-    fn coordinate(component: Self::Component) -> usize {
-        match component {
-            Component3::C0(_) => 0,
-            Component3::C1(_) => 1,
-            Component3::C2(_) => 2,
-        }
+impl From<Action> for Value {
+    fn from(a: Action) -> Self {
+        Value::str(match a {
+            Action::Read => "read",
+            Action::Edit => "edit",
+            Action::Release => "release",
+            Action::Remove => "remove",
+        })
     }
 }
 
 fn event(principal: u32, action: Action, resource: u32) -> Record {
-    Record {
-        principal,
-        action,
-        resource,
-    }
+    Record::new([
+        ("principal", Value::int(principal.into())),
+        ("action", action.into()),
+        ("resource", Value::int(resource.into())),
+    ])
 }
 
-fn rule(tail: RegexExpr<Record>) -> Rule<Record> {
+fn rule(tail: RegexExpr) -> Rule {
     Rule::new(
         RuleMode::Require,
         Head::new([
-            ComponentPattern::variable("actor"),
-            ComponentPattern::variable("action"),
-            ComponentPattern::variable("resource"),
+            ("principal", Pattern::variable("actor")),
+            ("action", Pattern::variable("action")),
+            ("resource", Pattern::variable("resource")),
         ]),
         tail,
     )
 }
 
-fn action_test(comparison: Comparison, value: Action) -> TestExpr<Record> {
+fn action_test(comparison: Comparison, value: Action) -> TestExpr {
     TestExpr::atom(
         comparison,
-        AtomPattern::new(
-            Component(1),
-            ComponentPattern::constant(Component3::C1(value)),
-        ),
+        AtomPattern::new("action", Pattern::constant(value)),
     )
 }
 
-fn action(value: Action) -> RegexExpr<Record> {
+fn action(value: Action) -> RegexExpr {
     RegexExpr::test(action_test(Comparison::Eq, value))
 }
 
-fn principal(comparison: Comparison, value: u32) -> TestExpr<Record> {
+fn principal(comparison: Comparison, value: u32) -> TestExpr {
     TestExpr::atom(
         comparison,
-        AtomPattern::new(
-            Component(0),
-            ComponentPattern::constant(Component3::C0(value)),
-        ),
+        AtomPattern::new("principal", Pattern::constant(i64::from(value))),
     )
 }
 
-fn resource(value: u32) -> TestExpr<Record> {
+fn resource(value: u32) -> TestExpr {
     TestExpr::atom(
         Comparison::Eq,
-        AtomPattern::new(
-            Component(2),
-            ComponentPattern::constant(Component3::C2(value)),
-        ),
+        AtomPattern::new("resource", Pattern::constant(i64::from(value))),
     )
 }
 
 // Compare languages, not the removed arena's canonical handles or minterm layout.
-fn equivalent(left: RegexExpr<Record>, right: RegexExpr<Record>) {
-    let store = Arc::new(Store::new().unwrap());
+fn equivalent(left: RegexExpr, right: RegexExpr) {
+    let store = Arc::new(Store::new(3).unwrap());
     let mut left = CompiledRule::new(store.clone(), rule(left)).unwrap();
     let mut right = CompiledRule::new(store.clone(), rule(right)).unwrap();
     let alphabet = [
@@ -121,7 +87,7 @@ fn equivalent(left: RegexExpr<Record>, right: RegexExpr<Record>) {
     for length in 0..=3 {
         for mut word in 0..alphabet.len().pow(length) {
             let events = (0..length).map(|_| {
-                let event = alphabet[word % alphabet.len()];
+                let event = alphabet[word % alphabet.len()].clone();
                 word /= alphabet.len();
                 event
             });
@@ -202,17 +168,11 @@ fn boolean_absorption_and_distinct_component_equalities_keep_their_languages() {
         vec![
             TestExpr::atom(
                 Comparison::Neq,
-                AtomPattern::new(
-                    Component(2),
-                    ComponentPattern::constant(Component3::C2(0u32)),
-                ),
+                AtomPattern::new("resource", Pattern::constant(0)),
             ),
             TestExpr::atom(
                 Comparison::Neq,
-                AtomPattern::new(
-                    Component(2),
-                    ComponentPattern::constant(Component3::C2(1u32)),
-                ),
+                AtomPattern::new("resource", Pattern::constant(1)),
             ),
         ],
     ] {
@@ -333,7 +293,7 @@ fn mixed_regex_operands_and_absorption_keep_their_languages() {
 
 #[test]
 fn every_regex_form_has_the_expected_complete_word_language() {
-    let store = Arc::new(Store::new().unwrap());
+    let store = Arc::new(Store::new(3).unwrap());
     let read = action(Action::Read);
     let edit = action(Action::Edit);
     let sources = [
@@ -402,22 +362,23 @@ fn every_regex_form_has_the_expected_complete_word_language() {
 
 #[test]
 fn candidate_bindings_and_wide_constant_alphabets_remain_exact() {
-    let store = Arc::new(Store::new().unwrap());
+    let store = Arc::new(Store::new(3).unwrap());
     let mut bound_action = CompiledRule::new(
         store.clone(),
         rule(RegexExpr::test(TestExpr::atom(
             Comparison::Eq,
-            AtomPattern::new(Component(1), ComponentPattern::variable("action")),
+            AtomPattern::new("action", Pattern::variable("action")),
         ))),
     )
     .unwrap();
-    for probe in [event(100, Action::Read, 0), event(101, Action::Edit, 1)] {
-        let history = History::from_events(store.clone(), [probe]).unwrap();
+    for (actor, op, res) in [(100, Action::Read, 0), (101, Action::Edit, 1)] {
+        let probe = event(actor, op, res);
+        let history = History::from_events(store.clone(), [probe.clone()]).unwrap();
         assert_eq!(
             bound_action.accepts_history(&history, &probe).unwrap(),
             Some(true)
         );
-        let different = event(probe.principal, Action::Remove, probe.resource);
+        let different = event(actor, Action::Remove, res);
         assert_eq!(
             bound_action.accepts_history(&history, &different).unwrap(),
             Some(false)
@@ -437,7 +398,7 @@ fn candidate_bindings_and_wide_constant_alphabets_remain_exact() {
 
 #[test]
 fn appended_suffixes_replacements_and_forks_keep_exact_residual_answers() {
-    let store = Arc::new(Store::new().unwrap());
+    let store = Arc::new(Store::new(3).unwrap());
     let tail = RegexExpr::concat([action(Action::Read), RegexExpr::all(), action(Action::Edit)]);
     let mut compiled = CompiledRule::new(store.clone(), rule(tail)).unwrap();
     let candidate = event(100, Action::Release, 0);

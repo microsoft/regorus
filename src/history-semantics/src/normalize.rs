@@ -216,7 +216,17 @@ impl TestMode {
     #[verus_verify]
     #[verus_spec(result => ensures result == test_distinct_heads(left@, right@))]
     fn distinct(left: TestHead, right: TestHead) -> bool {
-        matches!((left,right),(TestHead::Atom(Primitive::Eq{field:p,term:Term::Constant(c)},_),TestHead::Atom(Primitive::Eq{field:q,term:Term::Constant(d)},_)) if p==q&&c!=d)
+        match (left, right) {
+            (
+                TestHead::Atom(Primitive::Eq { field: p, term: a }, _),
+                TestHead::Atom(Primitive::Eq { field: q, term: b }, _),
+            ) if p == q => match (a, b) {
+                (Term::Constant(c), Term::Constant(d)) => c != d,
+                (Term::Absent, Term::Constant(c)) | (Term::Constant(c), Term::Absent) => c != 0,
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     #[allow(
@@ -6291,6 +6301,10 @@ pub mod verify {
             (model::TestHeadNode::Atom(model::Primitive::Eq(p, model::GTerm::Constant(c)), _),
                 model::TestHeadNode::Atom(model::Primitive::Eq(q, model::GTerm::Constant(d)), _))
                 => p == q && c != d,
+            (model::TestHeadNode::Atom(model::Primitive::Eq(p, model::GTerm::Absent), _),
+             model::TestHeadNode::Atom(model::Primitive::Eq(q, model::GTerm::Constant(c)), _))
+            | (model::TestHeadNode::Atom(model::Primitive::Eq(p, model::GTerm::Constant(c)), _),
+               model::TestHeadNode::Atom(model::Primitive::Eq(q, model::GTerm::Absent), _)) => p == q && c != 0,
             _ => false,
         }
     }
@@ -7515,6 +7529,11 @@ pub mod verify {
         decreases tasks.len(),
     {
         if tasks.len() > 0 {
+            assert forall|i: int| 0 <= i < tasks.drop_last().len() implies
+                #[trigger] tasks.drop_last()[i].0@ < a.tests.len() by {
+                assert(tasks.drop_last()[i] == tasks[i]);
+                assert(tasks[i].0@ < a.tests.len());
+            }
             let task = tasks.last();
             assert(a.tests[task.0@ as int] == b.tests[task.0@ as int]);
             if !task.1 {
@@ -7544,11 +7563,27 @@ pub mod verify {
         assert(forall|i: int| 0 <= i < tasks.len() ==> #[trigger] tasks[i].0@ < b.tests.len());
     }
 
+    pub open spec fn test_reverse_schedule(scheduled: Seq<(TestId, bool)>, children: Seq<nat>) -> bool {
+        forall|i: int| 0 <= i < scheduled.len()
+            ==> #[trigger] scheduled[i].0@ == children[children.len() as int - 1 - i] && !scheduled[i].1
+    }
+
+    proof fn test_reverse_schedule_tail(scheduled: Seq<(TestId, bool)>, children: Seq<nat>)
+        requires scheduled.len() == children.len(), scheduled.len() > 0, test_reverse_schedule(scheduled, children),
+        ensures test_reverse_schedule(scheduled.drop_last(), children.skip(1)),
+    {
+        assert forall|i: int| 0 <= i < scheduled.drop_last().len() implies
+            #[trigger] scheduled.drop_last()[i].0@ == children.skip(1)[children.skip(1).len() as int - 1 - i]
+            && !scheduled.drop_last()[i].1 by {
+            assert(scheduled.drop_last()[i] == scheduled[i]);
+            assert(scheduled[i].0@ == children[children.len() as int - 1 - i]);
+        }
+    }
+
     pub proof fn test_lemma_not_plan_schedule(g: model::Graph, tasks: Seq<(TestId, bool)>,
         scheduled: Seq<(TestId, bool)>, origins: Seq<nat>, children: Seq<nat>)
         requires scheduled.len() == children.len(), model::bounded(children, g.tests.len()),
-            forall|i: int| 0 <= i < scheduled.len()
-                ==> #[trigger] scheduled[i].0@ == children[children.len() as int - 1 - i] && !scheduled[i].1,
+            test_reverse_schedule(scheduled, children),
         ensures test_not_plan(g, tasks + scheduled, origins) == test_not_plan(g, tasks, origins + children),
         decreases scheduled.len(),
     {
@@ -7558,6 +7593,7 @@ pub mod verify {
         } else {
             assert((tasks + scheduled).last() == scheduled.last());
             assert((tasks + scheduled).drop_last() =~= tasks + scheduled.drop_last());
+            test_reverse_schedule_tail(scheduled, children);
             test_lemma_not_plan_schedule(g, tasks, scheduled.drop_last(), origins.push(children[0]), children.skip(1));
             assert(origins.push(children[0]) + children.skip(1) =~= origins + children);
         }
@@ -7766,8 +7802,7 @@ pub mod verify {
     pub proof fn test_lemma_not_work_schedule(g: model::Graph, tasks: Seq<(TestId, bool)>,
         scheduled: Seq<(TestId, bool)>, children: Seq<nat>, bound: nat)
         requires scheduled.len() == children.len(), model::bounded(children, bound),
-            forall|i: int| 0 <= i < scheduled.len()
-                ==> #[trigger] scheduled[i].0@ == children[children.len() as int - 1 - i] && !scheduled[i].1,
+            test_reverse_schedule(scheduled, children),
         ensures test_not_work(g, tasks + scheduled) == test_not_work(g, tasks) + test_not_children_work(g, children, bound),
         decreases scheduled.len(),
     {
@@ -7776,6 +7811,7 @@ pub mod verify {
         } else {
             assert((tasks + scheduled).drop_last() =~= tasks + scheduled.drop_last());
             assert((tasks + scheduled).last() == scheduled.last());
+            test_reverse_schedule_tail(scheduled, children);
             test_lemma_not_work_schedule(g, tasks, scheduled.drop_last(), children.skip(1), bound);
         }
     }
@@ -7811,6 +7847,11 @@ pub mod verify {
         decreases tasks.len(),
     {
         if tasks.len() > 0 {
+            assert forall|i: int| 0 <= i < tasks.drop_last().len() implies
+                #[trigger] tasks.drop_last()[i].0@ < a.tests.len() by {
+                assert(tasks.drop_last()[i] == tasks[i]);
+                assert(tasks[i].0@ < a.tests.len());
+            }
             if !tasks.last().1 { test_lemma_not_node_work_extends(a, b, tasks.last().0@); }
             test_lemma_not_work_extends(a, b, tasks.drop_last());
         }
@@ -12526,6 +12567,7 @@ pub mod verify {
 
     // ----- Pair -----
 
+    #[verifier::spinoff_prover]
     pub proof fn machine_pair_union(
         g: model::Graph, pending: Seq<ActionShape>, a: TransitionId, b: TransitionId, left: bool, v0: Seq<TransitionId>,
     )

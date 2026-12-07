@@ -399,7 +399,7 @@ fn deep_shared_dag_stays_flat() {
 
 #[cfg(feature = "serde")]
 #[test]
-fn serde_keeps_version_nine_names_variant_order_and_field_order() {
+fn serde_keeps_version_ten_names_variant_order_and_field_order() {
     let source = FlatPair {
         head: vec![
             FlatHead::Any,
@@ -415,6 +415,11 @@ fn serde_keeps_version_nine_names_variant_order_and_field_order() {
             },
             FlatTest::And(vec![0, 1]),
             FlatTest::Or(vec![]),
+            FlatTest::Atom {
+                field: Component(2),
+                term: FlatTerm::Absent,
+                positive: true,
+            },
         ],
         regexes: vec![
             FlatRegex::Empty,
@@ -430,16 +435,16 @@ fn serde_keeps_version_nine_names_variant_order_and_field_order() {
         root: 3,
     };
     assert_eq!(source.validate(), Ok(()));
-    let json = r#"{"head":["Any",{"Constant":"x"},"Bind"],"tests":[{"Bool":true},{"Atom":{"field":1,"term":{"Constant":"a"},"positive":false}},{"And":[0,1]},{"Or":[]}],"regexes":["Empty","All","Epsilon",{"Test":1},{"Concat":[2,3]},{"Union":[]},{"Intersect":[]},{"Star":4},{"Complement":7}],"root":3}"#;
+    let json = r#"{"head":["Any",{"Constant":"x"},"Bind"],"tests":[{"Bool":true},{"Atom":{"field":1,"term":{"Constant":"a"},"positive":false}},{"And":[0,1]},{"Or":[]},{"Atom":{"field":2,"term":"Absent","positive":true}}],"regexes":["Empty","All","Epsilon",{"Test":1},{"Concat":[2,3]},{"Union":[]},{"Intersect":[]},{"Star":4},{"Complement":7}],"root":3}"#;
     assert_eq!(serde_json::to_string(&source).unwrap(), json);
     assert_eq!(
         serde_json::from_str::<FlatPair<String>>(json).unwrap(),
         source
     );
-    // Literal version-9 bytes, including the head length and numeric coordinate.
+    // Literal version-10 bytes, including the absent term's discriminant.
     let bytes = [
-        3, 0, 1, 1, b'x', 2, 4, 0, 1, 1, 1, 0, 1, b'a', 0, 2, 2, 0, 1, 3, 0, 9, 0, 1, 2, 3, 1, 4,
-        2, 2, 3, 5, 0, 6, 0, 7, 4, 8, 7, 3,
+        3, 0, 1, 1, b'x', 2, 5, 0, 1, 1, 1, 0, 1, b'a', 0, 2, 2, 0, 1, 3, 0, 1, 2, 2, 1, 9, 0, 1,
+        2, 3, 1, 4, 2, 2, 3, 5, 0, 6, 0, 7, 4, 8, 7, 3,
     ];
     assert_eq!(postcard::to_allocvec(&source).unwrap(), bytes);
     assert_eq!(

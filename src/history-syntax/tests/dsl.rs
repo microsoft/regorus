@@ -1,192 +1,127 @@
 use history_syntax::{
-    AtomPattern, CNil, Comparison, Component, Component3, ComponentPattern, Coproduct, Event, Head,
-    N3, RegexExpr, Rule, RuleMode, TestExpr,
+    AtomPattern, Comparison, Head, Pattern, Record, RegexExpr, Rule, RuleMode, TestExpr, Ty, Value,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DocumentEvent {
-    principal: u8,
-    action: u8,
-    resource: u8,
-    payload: u16,
-}
-
-impl Event for DocumentEvent {
-    type Component = Component3<u8, u8, u8>;
-    type Arity = N3;
-
-    fn component(self, index: usize) -> Self::Component {
-        match index {
-            0 => Component3::C0(self.principal),
-            1 => Component3::C1(self.action),
-            _ => Component3::C2(self.resource),
-        }
-    }
-
-    fn coordinate(component: Self::Component) -> usize {
-        match component {
-            Component3::C0(_) => 0,
-            Component3::C1(_) => 1,
-            Component3::C2(_) => 2,
-        }
-    }
-}
-
-fn head() -> Head<DocumentEvent> {
+fn head() -> Head {
     Head::new([
-        ComponentPattern::variable("actor"),
-        ComponentPattern::constant(Component3::C1(2)),
-        ComponentPattern::variable("document"),
+        ("principal", Pattern::variable("actor")),
+        ("resource", Pattern::variable("document")),
+        ("action", Pattern::constant("edit")),
     ])
 }
 
-fn action(value: u8) -> RegexExpr<DocumentEvent> {
+fn action(value: &str) -> RegexExpr {
     RegexExpr::test(TestExpr::atom(
         Comparison::Eq,
-        AtomPattern::new(
-            Component(1),
-            ComponentPattern::constant(Component3::C1(value)),
-        ),
+        AtomPattern::new("action", Pattern::constant(value)),
     ))
 }
 
 #[test]
-fn typed_constructors_keep_values_names_and_field_order() {
-    assert_eq!(
-        ComponentPattern::<u32>::constant(7_u8),
-        ComponentPattern::Constant(7_u32)
-    );
-    assert_eq!(
-        ComponentPattern::<u32>::variable("actor"),
-        ComponentPattern::Variable("actor".into())
-    );
-    let rule = Rule::new(RuleMode::Require, head(), action(1));
+fn named_heads_sort_without_losing_bindings() {
+    let rule = Rule::new(RuleMode::Require, head(), action("read"));
     assert_eq!(rule.mode, RuleMode::Require);
     assert_eq!(
-        rule.head.slots()[0],
-        ComponentPattern::Variable("actor".into())
+        rule.head.fields(),
+        &[
+            ("action".into(), Pattern::Constant(Value::str("edit"))),
+            ("principal".into(), Pattern::Variable("actor".into())),
+            ("resource".into(), Pattern::Variable("document".into())),
+        ]
     );
-    assert_eq!(
-        rule.head.slots()[1],
-        ComponentPattern::Constant(Component3::C1(2))
-    );
-    assert_eq!(
-        rule.head.slots()[2],
-        ComponentPattern::Variable("document".into())
-    );
-    assert_eq!(rule.tail, action(1));
+    assert_eq!(rule.tail, action("read"));
 }
 
 #[test]
-fn comparisons_and_atoms_preserve_the_selected_domain() {
+fn records_keep_duplicate_order_and_distinguish_absence() {
+    let record = Record::new([
+        ("size", Value::int(0)),
+        ("action", Value::str("edit")),
+        ("size", Value::int(3)),
+    ]);
+    assert_eq!(record.get("size"), Some(&Value::int(0)));
+    assert_eq!(record.get("owner"), None);
+    assert_eq!(record.fields()[2], ("size".into(), Value::int(3)));
+    assert_eq!(record.to_string(), r#"{action: "edit", size: 0, size: 3}"#);
+}
+
+#[test]
+fn byte_keys_keep_the_tag_and_entire_payload() {
+    let text = Value::str("\0é");
+    assert_eq!(text.ty(), Ty::Str);
+    assert_eq!(text.to_bytes(), [0, 0, 0xc3, 0xa9]);
+    for i in [i64::MIN, -257, 0, i64::MAX] {
+        let n = Value::int(i);
+        assert_eq!(n.ty(), Ty::Int);
+        let bytes = n.to_bytes();
+        assert_eq!(bytes.first(), Some(&1));
+        assert_eq!(&bytes[1..], &i.to_be_bytes());
+    }
+}
+
+#[test]
+fn comparisons_and_atoms_preserve_field_identity() {
     assert_eq!(!Comparison::Eq, Comparison::Neq);
     assert_eq!(!Comparison::Neq, Comparison::Eq);
-    let principal: AtomPattern<DocumentEvent> =
-        AtomPattern::new(Component(0), ComponentPattern::constant(Component3::C0(1)));
-    let action: AtomPattern<DocumentEvent> =
-        AtomPattern::new(Component(1), ComponentPattern::constant(Component3::C1(1)));
-    let resource: AtomPattern<DocumentEvent> =
-        AtomPattern::new(Component(2), ComponentPattern::constant(Component3::C2(1)));
-    assert_eq!(principal.component(), Component(0));
-    assert_eq!(action.component(), Component(1));
-    assert_eq!(resource.component(), Component(2));
-    assert_ne!(principal, action);
-    assert_ne!(action, resource);
+    let actor = AtomPattern::new("principal", Pattern::constant(1));
+    let file = AtomPattern::new("resource", Pattern::constant(1));
+    assert_ne!(actor, file);
 }
 
 #[test]
 fn boolean_constructors_retain_empty_operators_and_iterator_order() {
-    type Test = TestExpr<DocumentEvent>;
-    assert_eq!(Test::true_test(), Test::True);
-    assert_eq!(Test::false_test(), Test::False);
-    assert_eq!(Test::and([]), Test::And(vec![]));
-    assert_eq!(Test::or([]), Test::Or(vec![]));
-    assert_eq!(
-        Test::and([Test::True, Test::False]),
-        Test::And(vec![Test::True, Test::False])
-    );
-    assert_eq!(
-        Test::or([Test::False, Test::True]),
-        Test::Or(vec![Test::False, Test::True])
-    );
+    use TestExpr as T;
+    assert_eq!(T::true_test(), T::True);
+    assert_eq!(T::false_test(), T::False);
+    assert_eq!(T::and([]), T::And(vec![]));
+    assert_eq!(T::or([]), T::Or(vec![]));
+    assert_eq!(T::and([T::True, T::False]), T::And(vec![T::True, T::False]));
+    assert_eq!(T::or([T::False, T::True]), T::Or(vec![T::False, T::True]));
 }
 
 #[test]
 fn regex_constructors_keep_whole_word_complement_and_concat_order() {
-    type Regex = RegexExpr<DocumentEvent>;
-    assert_eq!(Regex::empty(), Regex::Empty);
-    assert_eq!(Regex::all(), Regex::All);
-    assert_eq!(Regex::epsilon(), Regex::Epsilon);
-    assert_eq!(Regex::concat([]), Regex::Concat(vec![]));
-    assert_eq!(Regex::union([]), Regex::Union(vec![]));
-    assert_eq!(Regex::intersect([]), Regex::Intersect(vec![]));
+    use RegexExpr as R;
+    assert_eq!(R::empty(), R::Empty);
+    assert_eq!(R::all(), R::All);
+    assert_eq!(R::epsilon(), R::Epsilon);
+    assert_eq!(R::concat([]), R::Concat(vec![]));
+    assert_eq!(R::union([]), R::Union(vec![]));
+    assert_eq!(R::intersect([]), R::Intersect(vec![]));
+    let pair = || [action("read"), action("edit")];
+    assert_eq!(R::concat(pair()), R::Concat(pair().into()));
+    assert_ne!(R::concat(pair()), R::concat(pair().into_iter().rev()));
+    assert_eq!(R::star(action("read")), R::Star(Box::new(action("read"))));
     assert_eq!(
-        Regex::concat([action(1), action(2)]),
-        Regex::Concat(vec![action(1), action(2)])
+        R::complement(action("read")),
+        R::Not(Box::new(action("read")))
     );
-    assert_ne!(
-        Regex::concat([action(1), action(2)]),
-        Regex::concat([action(2), action(1)])
-    );
-    assert_eq!(Regex::star(action(1)), Regex::Star(Box::new(action(1))));
-    assert_eq!(
-        Regex::complement(action(1)),
-        Regex::Not(Box::new(action(1)))
-    );
-    assert_eq!(
-        Regex::union([action(1), action(2)]),
-        Regex::Union(vec![action(1), action(2)])
-    );
-    assert_eq!(
-        Regex::intersect([action(1), action(2)]),
-        Regex::Intersect(vec![action(1), action(2)])
-    );
+    assert_eq!(R::union(pair()), R::Union(pair().into()));
+    assert_eq!(R::intersect(pair()), R::Intersect(pair().into()));
 }
 
 #[test]
 fn conversions_use_the_callers_actual_conversion() {
-    struct Offset(u8);
-    impl From<Offset> for u16 {
-        fn from(value: Offset) -> u16 {
-            u16::from(value.0) + 10
+    struct Offset(i64);
+    impl From<Offset> for Value {
+        fn from(value: Offset) -> Value {
+            Value::int(value.0 + 10)
         }
     }
     assert_eq!(
-        ComponentPattern::<u16>::constant(Offset(3)),
-        ComponentPattern::Constant(13)
+        Pattern::constant(Offset(3)),
+        Pattern::Constant(Value::int(13))
     );
 }
 
 #[test]
-fn coproducts_forward_projections_without_changing_event_identity() {
-    type Events = Coproduct<DocumentEvent, Coproduct<DocumentEvent, CNil>>;
-    let event = DocumentEvent {
-        principal: 1,
-        action: 2,
-        resource: 3,
-        payload: 99,
-    };
-    let left: Events = Coproduct::Inl(event);
-    let right: Events = Coproduct::Inr(Coproduct::Inl(event));
-    for (index, expected) in [Component3::C0(1), Component3::C1(2), Component3::C2(3)]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(left.component(index), expected);
-        assert_eq!(right.component(index), expected);
-        assert_eq!(Events::coordinate(expected), index);
-    }
-    assert_ne!(left, right);
-}
-
-#[test]
 fn iterative_disposal_handles_deep_owned_trees() {
-    let mut tail: RegexExpr<DocumentEvent> = RegexExpr::epsilon();
+    let mut tail = RegexExpr::epsilon();
     for _ in 0..4096 {
         tail = RegexExpr::complement(tail);
     }
     Rule::new(RuleMode::Require, head(), tail).dispose();
-    let mut test: TestExpr<DocumentEvent> = TestExpr::true_test();
+    let mut test = TestExpr::true_test();
     for _ in 0..4096 {
         test = TestExpr::and([test]);
     }

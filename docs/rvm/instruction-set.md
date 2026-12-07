@@ -166,10 +166,12 @@ The RVM compiler lowers each Rego `history.require`/`history.forbid` call to one
 `HistoryStep` (batch size 256) inside the calling rule's body and appends the
 rule to `Program::history_tables[0]`; the listing shows
 `HistoryStep table[T].rule[R] batch_size=N dest=rD`. Rules are stored as
-portable sources (`RuleMode` plus `FlatPair<String>` from `junco-core`), not
-store identifiers. `Program::validate_limits` rejects invalid sources, zero
-batch sizes and out-of-range table/rule/parameter references, with or without
-the `history` feature. See
+portable sources (`RuleMode`, the record field names, and a `FlatPair<Value>` from
+`junco-core` whose coordinate `i` names field `i`, with string/integer constants),
+not store identifiers. `Program::validate_limits` rejects invalid sources, field
+lists that repeat a name or leave a constrained coordinate unnamed, zero batch
+sizes and out-of-range table/rule/parameter references, with or without the
+`history` feature. See
 [history rules](../builtins.md#history-rules-historyrequire--historyforbid-rvm-only)
 for the native API and decision semantics.
 

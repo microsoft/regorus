@@ -289,7 +289,7 @@ native `Value`s or using their iterative comparison and output methods.
 
 ## History rules (`history.require` / `history.forbid`, RVM only)
 
-The opt-in `history` feature lets Rego policies constrain a typed event history.
+The opt-in `history` feature lets Rego policies constrain a history of named records.
 It implies `rvm` and is not included in the default features or `full-opa`.
 Only the RVM compiler lowers these calls; the tree-walking interpreter, and the
 RVM compiler without `history`, report an unknown function. Language bindings do
@@ -321,17 +321,17 @@ allow if {
 it is inside. Otherwise, including a nonmatching request, the call is `true`; it
 is never undefined. Compose the Boolean with ordinary Rego.
 
-The request pattern is an object literal keyed by `"principal"`, `"action"`,
-and `"resource"`. A string value matches those exact bytes; a variable binds the
-request's coordinate for use in the language; `_` or an omitted key matches
-anything. Variables may not be named `principal`, `action`, `resource`, or `any`,
-and each belongs to one coordinate.
+The request pattern is an object literal with arbitrary string keys, each naming
+a record field. A string or 64-bit integer constant matches that exact value; a
+variable binds the request's field for use in the language; `_` matches any
+present value. Omitted fields are unconstrained, and the request record may carry
+extra fields. The variable name `any` is reserved.
 
 | Language | Complete histories |
 |---|---|
 | `any` | All finite histories |
 | `[]` | Empty history only |
-| `{c == t, ...}` | One event satisfying every comparison |
+| `{f == t, ...}` | One event satisfying every comparison |
 | `true`, `set()` | One arbitrary event |
 | `false` | No histories |
 | `[a, b, ...]` | Chronological concatenation |
@@ -340,47 +340,93 @@ and each belongs to one coordinate.
 | `a - b` | Difference (`a` and not `b`) |
 | `star(a)` | Kleene star |
 
-A comparison is `principal`, `action`, or `resource` with `==` or `!=` against a
-string constant or a request variable of the same coordinate. `{}` is an empty
-object, not a test; use `set()`. Malformed shapes, unknown names, unbound or
-cross-coordinate variables fail RVM compilation with a spanned error.
+A comparison is a field name (a Rego identifier) with `==` or `!=` against a
+string or integer constant or a request variable. A variable compares only at the
+field that bound it in the request: `{principal == p}` needs `"principal": p`.
+An event lacking the field satisfies neither `==` nor `!=`. `{}` is an empty
+object, not a test; use `set()`. Malformed shapes,
+unknown names, unbound variables and variables used at another field fail RVM
+compilation with a spanned error.
 
-Paths are exact raw UTF-8: case, slashes, embedded NULs, and distinct Unicode
-encodings remain distinct; there is no normalization or ancestry match.
+Strings compare as exact raw UTF-8: case, slashes, embedded NULs, and distinct
+Unicode encodings remain distinct; there is no normalization or ancestry match.
+
+[`examples/history/refund.rego`](../examples/history/refund.rego) joins three
+record shapes on string and integer ids:
+
+```rego
+approved_after_authorization := history.require(
+	{"action": "refund", "refund_id": r, "account_id": acc,
+	 "customer_id": c, "approved_amount": a},
+	[any,
+	 {action == "authorize", customer_id == c, account_id == acc},
+	 any,
+	 {action == "approve", refund_id == r, customer_id == c, approved_amount == a},
+	 any],
+)
+```
 
 Each call compiles to one `HistoryStep` instruction and one row of
-`Program::history_tables[0]`. Programs store portable sources (string constants,
-not store identifiers) and serialize as format version 7; see the
+`Program::history_tables[0]`. Programs store portable sources (field names plus
+string and integer constants, not store identifiers) and serialize as format
+version 7; see the
 [instruction reference](rvm/instruction-set.md#history-table-instructions).
 
 ### Native boundary
 
-Create an `Arc<HistoryStore>` from `regorus::languages::history_table`. Every
-wrapper fronts one process-wide arity-3 store: identities and histories are
-shared, so wrappers accept each other's handles and IDs and are not a tenant
-isolation boundary. Intern paths per coordinate with `intern(PRINCIPAL, path)`,
-`intern(ACTION, path)` and `intern(RESOURCE, path)`, then build an `Event` with
-`store.event(&[principal, action, resource])`, which validates arity and domain
-membership. Interned paths live for the process; IDs are not recycled.
+Create an `Arc<HistoryStore>` from `regorus::languages::history_table`. Each
+store has its own field registry and histories; passing a history to another
+store reports `HistoryError::WrongHistoryOwner`. Events and requests are
+`Record`s built from `(name, Value)` pairs:
 
-Use `store.new_history()`, then `store.append(&history, &events)`,
-`store.truncate(&history, len)` and `store.len(&history)`. Compile the policy
-with `Compiler::compile_from_policy`. After `vm.load_program(program)`, call
-`vm.attach_history(store.clone())`, which interns the program's rule constants,
-and `vm.set_history_input(history, request)`, then execute any entry point.
-Decisions never append the request. Repeated executions retain the staged input.
-Loading another program cancels any suspended execution and clears attachment
-and input, not the application's histories. Executing a history rule without
-attachment or staged input reports `HistoryContextMissing`; changing either
-while an execution is suspended reports `HistoryExecutionActive`.
-[`examples/history`](../examples/history/main.rs) walks through this sequence
-(`cargo run --example history --features history`).
+```rust
+use regorus::languages::history_table::{HistoryStore, Record, Value};
+
+let store = Arc::new(HistoryStore::new());
+let history = store.new_history()?;
+store.append(&history, &[
+    Record::new([
+        ("action", Value::str("authorize")),
+        ("customer_id", Value::str("cus")),
+        ("account_id", Value::str("acc")),
+    ]),
+    Record::new([
+        ("action", Value::str("approve")),
+        ("refund_id", Value::str("r1")),
+        ("customer_id", Value::str("cus")),
+        ("approved_amount", Value::int(100)),
+    ]),
+])?;
+```
+
+Field names are arbitrary; a store holds at most `history_syntax::MAX_ARITY` (8)
+distinct names (`HistoryError::FieldCapacity`), and a record may not repeat one
+(`HistoryError::DuplicateField`). A field's first value, from a record, request
+or rule constant, fixes its type (`Ty::Str` or `Ty::Int`) for the whole store; a
+later conflicting value reports a `FieldType` error (`HistoryError::FieldType`,
+or its VM error from `attach_history`/`set_history_input`). `append` encodes
+every record before committing, so a conflict appends nothing.
+
+Use `store.truncate(&history, len)`, `store.len(&history)` and
+`store.records(&history)` to manage histories. Compile the policy with
+`Compiler::compile_from_policy`. After `vm.load_program(program)`, call
+`vm.attach_history(store.clone())`, which registers the program's field names and
+constants, and `vm.set_history_input(history, request)` with the request
+`Record`, then execute any entry point. Ordinary `input` is separate; set it with
+`vm.set_input` when the policy also reads it. Decisions never append the request.
+Repeated executions retain the staged input. Loading another program cancels any
+suspended execution and clears attachment and input, not the application's
+histories. Executing a history rule without attachment or staged input reports
+`HistoryContextMissing`; changing either while an execution is suspended reports
+`HistoryExecutionActive`. [`examples/history`](../examples/history/main.rs) walks
+through this sequence (`cargo run --example history --features history`).
 
 ### Store limits
 
 `HistoryStore::new()` is unlimited. Use `HistoryStore::with_limits(StoreLimits {
-mlimit, rlimit })` for the native wrapper or `history_store::Store::<E>::with_limits`
-for typed events. Both take the same `StoreLimits`; `None` disables that limit.
+mlimit, rlimit })` for the native wrapper or
+`history_store::Store::with_limits(capacity, limits)` directly. Both take the same
+`StoreLimits`; `None` disables that limit.
 Limits belong to the store, not to the VM or the serialized program.
 
 `rlimit` applies separately to each stage of rule admission. Flattening and
@@ -404,18 +450,17 @@ Skipping replay at a retained cursor costs no match credits. VM instruction,
 time, memory and graph limits still apply independently.
 
 `mlimit` divides accounted bytes, not process RSS. `floor(mlimit / 2)` is a
-hard ceiling for new interned keys and each live graph generation (614,400
-bytes). A byte-domain key is charged to its first inserting wrapper; subsequent
-lookups are free. The remainder is a soft budget for rows created by this
-store, including rows appended through a peer. Under pressure an append sheds
-oldest rows from the receiving history, never from a sibling, and always keeps
-the newest row. A typed history copy accounts for its own rows. Inspect usage
-with `graph_bytes()` and `history_bytes()`, including on unlimited stores.
+hard ceiling for newly interned values and each live graph generation (614,400
+bytes); an already interned value costs nothing again. The remainder is a soft
+budget for rows retained by this store's histories. Under pressure an append
+sheds oldest rows from the receiving history, never from a sibling, and always
+keeps the newest row. Inspect usage with `graph_bytes()` and `history_bytes()`,
+including on unlimited stores.
 
 **Evicting evidence can change authorization in either direction.** A suspended
 decision reports `HistoryChanged` if its pinned history loses a prefix. A new
-decision evaluates only the retained rows. Typed rollback to a position before
-the retained window reports `CheckpointEvicted`.
+decision evaluates only the retained rows. Rolling a `history_store::History`
+back to a checkpoint before the retained window reports `CheckpointEvicted`.
 
 ### Evaluation
 
@@ -451,12 +496,11 @@ Verus checks the history crates and Regorus's host adapter
 `junco-core/src/verify/history_specs.rs` and the semantic algebra in
 `history-semantics/src/verify/history_algebra.rs`. Body proofs cover lowering of
 owned rules, constant encoding, the numeric compiler and evaluator, the
-typed/numeric history correspondence and the cached decision lifecycle: a
+record/numeric history correspondence and the cached decision lifecycle: a
 successful answer equals the source language's acceptance of the pinned
 history prefix. Locking, allocation, clocks, arena destruction, Regorus's
-Rego-to-rule lowering and byte-interning adapter, the native facade and
-diagnostics, and Eq/Hash coherence of native event types are trusted, not
-proved.
+Rego-to-rule lowering and record adapter, the native facade and diagnostics,
+and Eq/Hash coherence of native record types are trusted, not proved.
 
 The CI proof configuration (`.github/workflows/verus.yml`) is Rust 1.98.1,
 Verus `0.2026.10.04.426d8b0`, Z3 4.16.0 and `vstd = 0.0.0-2026-10-04-0306`.
@@ -469,5 +513,5 @@ early-accepting `[any, {... action == "edit" ...}, any]` policy and a full-scan
 `star({action == "edit"})` policy. Cases cover an unchanged prefix, one event
 appended after the prefix was retained, and a replay from the root after
 truncation invalidated the revision, with graph and successor caches warm.
-Compilation, interning, attachment, staging, truncation, appends and the priming
+Compilation, record encoding, attachment, staging, truncation, appends and the priming
 decision run outside timing. These measure decisions, not ingestion.

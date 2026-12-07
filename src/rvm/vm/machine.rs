@@ -181,7 +181,7 @@ pub struct RegoVM {
     #[cfg(feature = "history")]
     pub(super) history_input: Option<(
         crate::languages::history_table::HistoryHandle,
-        crate::languages::history_table::Event,
+        history_store::store::Event,
     )>,
     #[cfg(feature = "history")]
     pub(super) history_decision: Option<super::history_tables::HistoryDecision>,

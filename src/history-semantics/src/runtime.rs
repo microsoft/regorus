@@ -14,7 +14,7 @@ use crate::progress::verify as progress;
 #[cfg(verus_keep_ghost)]
 use crate::verify::history_algebra;
 #[cfg(verus_keep_ghost)]
-use crate::verify::typed_decision as decision;
+use crate::verify::record_decision as decision;
 use alloc::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
 use alloc::vec::Vec;
@@ -26,8 +26,9 @@ use history_store::cache::{CursorCache, HistoryCursor};
 use history_store::history::StoredHistory;
 #[cfg(verus_keep_ghost)]
 use history_store::history::verify as raw;
+use history_store::limits::GraphReservation;
+use history_store::record::Store;
 use history_store::store::{Event, HistoryStore};
-use history_store::{GraphReservation, Metered};
 use junco_core::errors::HistoryError;
 use junco_core::flat::FlatPair;
 use junco_core::kernel::Bindings;
@@ -501,7 +502,7 @@ pub mod verify {
 }
 }
 
-/// Store caps are immutable; numeric cursor callers supply a fresh cap per batch.
+/// Store limits are fixed; the public numeric cursor accepts a limiter per batch.
 #[verus_verify]
 #[derive(Clone, Copy)]
 pub(crate) enum MatchBudget {
@@ -510,27 +511,12 @@ pub(crate) enum MatchBudget {
 }
 
 #[verus_verify]
-#[verus_spec(result => ensures result == if rlimit matches Some(limit) && (limit < cost || cost == u64::MAX) { rlimit } else { None })]
-fn match_rlimit(cost: u64, rlimit: Option<u64>) -> Option<u64> {
-    // The true cost is even, so MAX denotes saturation, not an exact bound.
+#[verus_spec(result => ensures result == if rlimit matches Some(limit) && limit < cost { rlimit } else { None })]
+pub(crate) fn match_rlimit(cost: u64, rlimit: Option<u64>) -> Option<u64> {
     match rlimit {
-        Some(limit) if limit < cost || cost == u64::MAX => Some(limit),
+        Some(limit) if limit < cost => Some(limit),
         _ => None,
     }
-}
-
-#[cfg(feature = "std")]
-#[verus_verify(external_body)]
-fn print_match_cost_warning<C: core::fmt::Debug>(source: &FlatPair<C>) {
-    // The flat source keeps original constants and is safe to format at any nesting depth.
-    use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "warning: Given rlimit is less than the potential cost of checking regex root {} in {:?} with tests {:?}, this could fail at runtime",
-        source.root,
-        source.regexes,
-        source.tests
-    );
 }
 
 #[verus_verify]
@@ -538,8 +524,10 @@ pub struct RuleRuntime {
     pub(crate) pair: crate::progress::CompiledPair,
     pub(crate) cursors: CursorCache,
     pub(crate) match_budget: MatchBudget,
+    #[cfg(feature = "bench-cursor-cache")]
+    pub(crate) skip_cursor_cache: bool,
     pub(crate) store: Arc<HistoryStore>,
-    // Fields drop in order: release the charge after the graph arenas.
+    // Drop the arena chunks before returning their bytes to the owning store.
     pub(crate) _graph_reservation: Option<GraphReservation>,
     #[cfg(verus_keep_ghost)]
     pub(crate) snapshots: Ghost<verify::HistorySnapshots>,
@@ -582,6 +570,29 @@ impl RuleRuntime {
         }
     }
 
+    #[verus_spec(result => ensures constructor_result(result, history_store::record::verify::numeric_owner(*owner), *template))]
+    pub(crate) fn new_for_rule<L: Limits>(
+        owner: &Store,
+        template: &FlatPair<u64>,
+        precompile: bool,
+        match_budget: MatchBudget,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<Self, HistoryError> {
+        let reservation = owner.reserve_graph_arena()?;
+        let mut runtime = Self::build(
+            owner.numeric_store(),
+            template,
+            precompile,
+            match_budget,
+            limits,
+            world,
+        )?;
+        runtime._graph_reservation = Some(reservation);
+        Ok(runtime)
+    }
+
+    /// Admit a numeric template by its number of stored regex constructors.
     #[verus_spec(result => ensures constructor_result(result, *store, *template),
         result != Err(HistoryError::WrongHistoryOwner),
         junco_core::flat::verify::structural_wf(*template) ==> language::no_invariant_failure(result)
@@ -595,59 +606,30 @@ impl RuleRuntime {
         world: &mut ObservationWorld,
     ) -> Result<Self, HistoryError> {
         proof! { reveal(constructor_result); }
-        Self::build(store, template, precompile, None, limits, world)
+        NodeBudget::new(limits.rlimit()).spend(template.regexes.len() as u64)?;
+        let budget = MatchBudget::PerCall {
+            cost: crate::compile::match_cost(template),
+        };
+        Self::build(store, template, precompile, budget, limits, world)
     }
 
-    /// Builds a store-bound generation, reserving its arenas until the generation drops.
-    #[verus_spec(result => ensures constructor_result(result, *store, *template))]
-    pub fn new_accounted<L: Limits>(
-        store: &Arc<HistoryStore>,
-        template: &FlatPair<u64>,
-        precompile: bool,
-        meter: &Metered,
-        limits: &mut L,
-        world: &mut ObservationWorld,
-    ) -> Result<Self, HistoryError> {
-        Self::build(store, template, precompile, Some(meter), limits, world)
-    }
-
-    /// Report a too-small store cap at admission, never during a graph rebuild.
-    pub fn warn_match_cost<C: core::fmt::Debug>(&self, source: &FlatPair<C>) {
-        #[cfg(feature = "std")]
-        if matches!(self.match_budget, MatchBudget::Fixed(Some(_))) {
-            print_match_cost_warning(source);
-        }
-        #[cfg(not(feature = "std"))]
-        let _ = source;
-    }
-
-    #[verus_spec(result => ensures constructor_result(result, *store, *template))]
+    #[verus_spec(result => ensures constructor_result(result, *store, *template),
+        result != Err(HistoryError::WrongHistoryOwner),
+        junco_core::flat::verify::structural_wf(*template) ==> language::no_invariant_failure(result)
+            && !(result matches Err(HistoryError::InvalidPolicy { .. }))
+            && (result matches Err(error) ==> resource_error(error))) ]
     fn build<L: Limits>(
         store: &Arc<HistoryStore>,
         template: &FlatPair<u64>,
         precompile: bool,
-        meter: Option<&Metered>,
+        match_budget: MatchBudget,
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> Result<Self, HistoryError> {
         proof! { reveal(constructor_result); reveal(runtime_wf); }
-        let cap = match meter {
-            Some(owner) => owner.limits().rlimit,
-            None => limits.rlimit(),
-        };
-        NodeBudget::new(cap).spend(template.regexes.len() as u64)?;
-        let reservation = match meter {
-            Some(owner) => Some(owner.reserve_graph_arena()?),
-            None => None,
-        };
         #[cfg_attr(not(feature = "cache"), allow(unused_mut))]
-        let mut pair = CompiledPair::compile(
-            template,
-            junco_core::limits::MAX_GRAPH_BYTES,
-            cap,
-            limits,
-            world,
-        )?;
+        let mut pair =
+            CompiledPair::compile(template, junco_core::limits::MAX_GRAPH_BYTES, limits, world)?;
         #[cfg(feature = "cache")]
         if precompile {
             proof_decl! { let ghost compiled = pair; }
@@ -662,7 +644,6 @@ impl RuleRuntime {
                 pair = CompiledPair::compile(
                     template,
                     junco_core::limits::MAX_GRAPH_BYTES,
-                    cap,
                     limits,
                     world,
                 )?;
@@ -681,22 +662,15 @@ impl RuleRuntime {
             vstd::set_lib::lemma_len_subset(progress::root_primitives(pair), crate::compile::verify::source_primitives(*template));
         }
         let cursors = CursorCache::new(limits, world)?;
-        let match_budget = match meter {
-            Some(_) => MatchBudget::Fixed(match cap {
-                Some(limit) => match_rlimit(crate::compile::match_cost(template), Some(limit)),
-                None => None,
-            }),
-            None => MatchBudget::PerCall {
-                cost: crate::compile::match_cost(template),
-            },
-        };
         // The expression macro also supplies the ghost field during Verus's erased Rust check.
         let runtime = Self {
             pair,
             cursors,
             match_budget,
+            #[cfg(feature = "bench-cursor-cache")]
+            skip_cursor_cache: false,
             store: Arc::clone(store),
-            _graph_reservation: reservation,
+            _graph_reservation: None,
             #[cfg(verus_keep_ghost)]
             snapshots: verus_exec_expr! { Ghost(Map::empty()) },
         };
@@ -1001,6 +975,12 @@ impl RuleRuntime {
         match result {
             Err(error) => Err(error),
             Ok(answer) => {
+                // Benchmark builders disable retention before the first decision.
+                #[cfg(feature = "bench-cursor-cache")]
+                if self.skip_cursor_cache {
+                    *cursor = staged;
+                    return Ok(answer);
+                }
                 let published = HistoryCursor {
                     history,
                     bindings: *bindings,
@@ -1272,7 +1252,7 @@ mod tests {
     use alloc::vec;
     use history_syntax::syntax::Component;
     use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
-    use junco_core::limits::Unmetered;
+    use junco_core::limits::{LimitError, Unmetered};
 
     fn runtime(regex: FlatRegex) -> RuleRuntime {
         let store = HistoryStore::new(3);
@@ -1293,153 +1273,6 @@ mod tests {
         runtime
     }
 
-    #[test]
-    fn match_meter_is_needed_only_below_the_true_cost() {
-        assert_eq!(match_rlimit(6, None), None);
-        assert_eq!(match_rlimit(6, Some(7)), None);
-        assert_eq!(match_rlimit(6, Some(6)), None);
-        assert_eq!(match_rlimit(6, Some(5)), Some(5));
-        assert_eq!(match_rlimit(0, Some(0)), None);
-        assert_eq!(match_rlimit(u64::MAX, Some(u64::MAX)), Some(u64::MAX));
-    }
-
-    #[test]
-    fn raw_admission_counts_regex_entries_not_shared_edges() {
-        let store = HistoryStore::new(1);
-        let template = FlatPair {
-            head: vec![FlatHead::Any],
-            tests: vec![],
-            regexes: vec![FlatRegex::Epsilon, FlatRegex::Concat(vec![0, 0])],
-            root: 1,
-        };
-        let arena = history_store::graph::GRAPH_ARENA_BYTES;
-        for cap in [1, 2] {
-            let mut limits = Metered::new(history_store::StoreLimits {
-                rlimit: Some(cap),
-                mlimit: Some(2 * arena),
-            });
-            let result =
-                RuleRuntime::new(&store, &template, false, &mut limits, &mut ObservationWorld);
-            let accounted = || {
-                RuleRuntime::new_accounted(
-                    &store,
-                    &template,
-                    false,
-                    &limits,
-                    &mut Unmetered,
-                    &mut ObservationWorld,
-                )
-            };
-            if cap == 1 {
-                let error =
-                    HistoryError::Limit(junco_core::limits::LimitError::ResourceLimitExceeded {
-                        used: 1,
-                        limit: 1,
-                    });
-                assert_eq!(result.unwrap_err(), error);
-                assert_eq!(accounted().unwrap_err(), error);
-            } else {
-                result.unwrap();
-                let generation = accounted().unwrap();
-                assert_eq!(limits.graph_bytes(), arena);
-                assert_eq!(
-                    accounted().unwrap_err(),
-                    HistoryError::Limit(junco_core::limits::LimitError::MemoryLimitExceeded {
-                        usage: (2 * arena) as u64,
-                        limit: arena as u64,
-                    })
-                );
-                drop(generation);
-            }
-            assert_eq!(limits.graph_bytes(), 0);
-        }
-    }
-
-    #[test]
-    fn accounted_runtime_uses_store_cap_despite_independent_host_limiter() {
-        use junco_core::limits::LimitError::ResourceLimitExceeded;
-
-        let store = HistoryStore::new(3);
-        let read = event(&store, b"read");
-        let mut tests: Vec<_> = (0..3)
-            .map(|field| FlatTest::Atom {
-                field: Component(field),
-                term: FlatTerm::Constant(read.component(usize::from(field))),
-                positive: true,
-            })
-            .collect();
-        tests.push(FlatTest::And(vec![0, 1, 2]));
-        let template = FlatPair {
-            head: vec![FlatHead::Any; 3],
-            tests,
-            regexes: vec![FlatRegex::Test(3)],
-            root: 0,
-        };
-        let meter = |cap| {
-            Metered::new(history_store::StoreLimits {
-                rlimit: Some(cap),
-                mlimit: None,
-            })
-        };
-        let owner = meter(1);
-        assert_eq!(
-            RuleRuntime::new_accounted(
-                &store,
-                &template,
-                false,
-                &owner,
-                &mut Unmetered,
-                &mut ObservationWorld
-            )
-            .unwrap_err(),
-            HistoryError::Limit(ResourceLimitExceeded { used: 1, limit: 1 })
-        );
-        assert_eq!(owner.graph_bytes(), 0);
-
-        let history = store
-            .new_history(&mut Unmetered, &mut ObservationWorld)
-            .unwrap();
-        store
-            .append(&history, &[read], &mut Unmetered, &mut ObservationWorld)
-            .unwrap();
-        let record = store.history_record(&history).unwrap();
-        let stored = record.read();
-        for (cap, evaluation_cap, expected) in [
-            (
-                2,
-                6,
-                Err(HistoryError::Limit(ResourceLimitExceeded {
-                    used: 2,
-                    limit: 2,
-                })),
-            ),
-            (6, 0, Ok(Some(true))),
-        ] {
-            let mut runtime = RuleRuntime::new_accounted(
-                &store,
-                &template,
-                false,
-                &meter(cap),
-                &mut meter(0),
-                &mut ObservationWorld,
-            )
-            .unwrap();
-            let mut cursor = runtime.root_cursor();
-            assert_eq!(
-                runtime.advance_cursor(
-                    &mut cursor,
-                    &Bindings::new(&[0; 3]),
-                    &stored,
-                    1,
-                    1,
-                    &mut meter(evaluation_cap),
-                    &mut ObservationWorld,
-                ),
-                expected
-            );
-        }
-    }
-
     fn event(store: &HistoryStore, action: &[u8]) -> Event {
         let principal = store
             .intern(
@@ -1456,6 +1289,50 @@ mod tests {
             .intern(Component(2), b"doc", &mut Unmetered, &mut ObservationWorld)
             .unwrap();
         store.event(&[principal, action, resource]).unwrap()
+    }
+
+    struct Cap(u64);
+    impl Limits for Cap {
+        fn rlimit(&self) -> Option<u64> {
+            Some(self.0)
+        }
+        fn checkpoint(&mut self) -> Result<(), LimitError> {
+            Ok(())
+        }
+        fn publication_checkpoint(&mut self) -> Result<(), LimitError> {
+            Ok(())
+        }
+        fn enforce_memory(&mut self) -> Result<(), LimitError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn raw_template_charges_stored_constructors_not_repeated_edges() {
+        let store = HistoryStore::new(3);
+        let template = FlatPair {
+            head: vec![FlatHead::Any; 3],
+            tests: Vec::new(),
+            regexes: vec![FlatRegex::Epsilon, FlatRegex::Concat(vec![0, 0])],
+            root: 1,
+        };
+        let build = |limit| {
+            RuleRuntime::new(
+                &store,
+                &template,
+                true,
+                &mut Cap(limit),
+                &mut ObservationWorld,
+            )
+        };
+        build(2).unwrap();
+        assert!(matches!(
+            build(1),
+            Err(HistoryError::Limit(LimitError::ResourceLimitExceeded {
+                used: 1,
+                limit: 1
+            }))
+        ));
     }
 
     #[test]
@@ -1828,11 +1705,7 @@ mod tests {
         let record = store.history_record(&history).unwrap();
         let stored = record.read();
         let mut cursor = runtime.root_cursor();
-        // A numeric runtime constructed without a cap must honor this batch's lower cap.
-        let mut capped = Metered::new(history_store::StoreLimits {
-            rlimit: Some(0),
-            mlimit: None,
-        });
+        // The numeric API must honor a lower evaluation limit than the construction limit.
         assert_eq!(
             runtime.advance_cursor(
                 &mut cursor,
@@ -1840,12 +1713,13 @@ mod tests {
                 &stored,
                 2,
                 1,
-                &mut capped,
-                &mut ObservationWorld,
+                &mut Cap(0),
+                &mut ObservationWorld
             ),
-            Err(HistoryError::Limit(
-                junco_core::limits::LimitError::ResourceLimitExceeded { used: 0, limit: 0 }
-            ))
+            Err(HistoryError::Limit(LimitError::ResourceLimitExceeded {
+                used: 0,
+                limit: 0
+            }))
         );
         assert_eq!(cursor.consumed(), 0);
         assert_eq!(batch(&mut runtime, &mut cursor, &stored, 2, 1), None);

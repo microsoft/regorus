@@ -9,10 +9,13 @@ use crate::verify::encoding::*;
 #[cfg(verus_keep_ghost)]
 use crate::verify::history_specs::no_invariant_failure;
 use alloc::vec::Vec;
-use history_syntax::Event;
-#[cfg(verus_keep_ghost)]
-use history_syntax::event::specs::EventSpec;
+use history_syntax::Ty;
 use history_syntax::syntax::Component;
+#[cfg(verus_keep_ghost)]
+use history_syntax::{
+    MAX_ARITY,
+    spec::records::{FieldView, TyMap},
+};
 use vstd::prelude::*;
 
 // Expand inside the trait contract: calling a FlatEncoder-bounded predicate there is cyclic.
@@ -51,18 +54,19 @@ pub trait FlatEncoder<C>: Sized {
     #[verifier::prophetic]
     spec fn restoration(&self) -> (Codebook<C>, bool);
 
-    fn encode(&mut self, field: Component, value: &C) -> (result: Result<u64, HistoryError>)
+    fn encode<L: Limits>(&mut self, field: Component, value: &C, limits: &mut L, world: &mut ObservationWorld)
+        -> (result: Result<u64, HistoryError>)
         requires old(self).state_wf(),
         ensures final(self).state_wf(),
             final(self).restoration() == old(self).restoration(),
             final(self).errors_are_non_invariant() == old(self).errors_are_non_invariant(),
             final(self).errors_are_resource() == old(self).errors_are_resource(),
             old(self).errors_are_resource() && encoder_wf_clause!(Self, old(self))
-                && Self::domain()(field, *value)
+                && field.0 < old(self).maps().len() && Self::domain()(field, *value)
                 ==> (result matches Err(error) ==> crate::spec::semantics::resource_error(error)),
             old(self).errors_are_non_invariant() && encoder_wf_clause!(Self, old(self))
                 ==> no_invariant_failure(result)
-                    && (Self::domain()(field, *value)
+                    && (field.0 < old(self).maps().len() && Self::domain()(field, *value)
                         ==> !(result matches Err(HistoryError::InvalidPolicy { .. }))),
             encoder_wf_clause!(Self, old(self)) ==> {
             encoder_wf_clause!(Self, final(self))
@@ -81,24 +85,131 @@ pub open spec fn encoder_wf<C, M: FlatEncoder<C>>(encoder: M) -> bool {
     encoder_wf_clause!(M, encoder)
 }
 
-/// Validate a typed constant's coordinate before touching a component codebook.
-pub fn validate_component<E: Event>(field: Component, value: &E::Component)
-    -> (result: Result<(), HistoryError>)
-    ensures E::obeys_projection_spec() ==>
-        result.is_ok() == (E::coordinate_spec(*value) == field.0 as nat),
-    E::obeys_projection_spec() && result.is_ok() ==>
-        field.0 < history_syntax::spec::events::arity::<E>(),
-    result matches Err(error) ==> match error {
-        HistoryError::InvalidPolicy { path, message } => path@ == "$"@
-            && message == "constant belongs to another component",
-        _ => false,
-    },
+#[cfg(verus_keep_ghost)]
+pub type RegistryView = Seq<(FieldView, Option<Ty>)>;
+
+pub open spec fn registry_names(fields: RegistryView) -> Set<FieldView> {
+    fields.map_values(|p: (FieldView, Option<Ty>)| p.0).to_set()
+}
+
+pub open spec fn field_at_coord(fields: RegistryView, c: Component, name: FieldView) -> bool {
+    c.0 < fields.len() && fields[c.0 as int].0 == name
+}
+
+pub open spec fn registry_wf(fields: RegistryView, capacity: nat) -> bool {
+    1 <= capacity <= MAX_ARITY && fields.len() <= capacity
+        && forall|i: int, j: int| 0 <= i < j < fields.len()
+            ==> (#[trigger] fields[i]).0 != (#[trigger] fields[j]).0
+}
+
+pub open spec fn registry_ty(fields: RegistryView) -> TyMap {
+    Map::new(registry_names(fields).filter(|f: FieldView|
+        exists|i: int| 0 <= i < fields.len() && (#[trigger] fields[i]).0 == f && fields[i].1 is Some),
+        |f: FieldView| { let i = choose|i: int| 0 <= i < fields.len() && (#[trigger] fields[i]).0 == f;
+            fields[i].1.unwrap() })
+}
+
+/// Coordinates and established types survive later registrations.
+pub open spec fn registry_extends(before: RegistryView, after: RegistryView) -> bool {
+    before.len() <= after.len() && forall|i: int| 0 <= i < before.len() ==>
+        ((#[trigger] after[i]).0 == before[i].0 && (before[i].1 is Some ==> after[i].1 == before[i].1))
+}
+
+pub proof fn lemma_registry_named(fields: RegistryView, name: FieldView)
+    ensures registry_names(fields).contains(name) <==>
+        exists|i: int| 0 <= i < fields.len() && (#[trigger] fields[i]).0 == name,
 {
-    if E::coordinate(*value) == field.index() {
-        Ok(())
-    } else {
-        Err(HistoryError::invalid_policy("$", "constant belongs to another component"))
+    let names = fields.map_values(|p: (FieldView, Option<Ty>)| p.0);
+    if registry_names(fields).contains(name) {
+        let i = choose|i: int| 0 <= i < names.len() && names[i] == name;
+        assert(fields[i].0 == name);
+    } else if exists|i: int| 0 <= i < fields.len() && (#[trigger] fields[i]).0 == name {
+        let i = choose|i: int| 0 <= i < fields.len() && fields[i].0 == name;
+        assert(names[i] == name);
     }
+}
+
+pub proof fn lemma_registry_at(fields: RegistryView, capacity: nat, i: int)
+    requires registry_wf(fields, capacity), 0 <= i < fields.len(),
+    ensures registry_names(fields).contains(fields[i].0),
+        registry_ty(fields).contains_key(fields[i].0) == (fields[i].1 is Some),
+        fields[i].1 is Some ==> registry_ty(fields)[fields[i].0] == fields[i].1.unwrap(),
+{
+    let f = fields[i].0;
+    lemma_registry_named(fields, f);
+    assert forall|j: int| 0 <= j < fields.len() && (#[trigger] fields[j]).0 == f implies j == i by {};
+    let j = choose|j: int| 0 <= j < fields.len() && (#[trigger] fields[j]).0 == f;
+    assert(j == i);
+}
+
+pub proof fn lemma_registry_transitive(a: RegistryView, b: RegistryView, c: RegistryView)
+    requires registry_extends(a, b), registry_extends(b, c),
+    ensures registry_extends(a, c),
+{
+    assert forall|i: int| 0 <= i < a.len() implies
+        (#[trigger] c[i]).0 == a[i].0 && (a[i].1 is Some ==> c[i].1 == a[i].1) by {
+        assert(b[i].0 == a[i].0);
+    }
+}
+
+pub proof fn lemma_registry_monotone(a: RegistryView, b: RegistryView, capacity: nat)
+    requires registry_wf(a, capacity), registry_wf(b, capacity), registry_extends(a, b),
+    ensures registry_names(a).subset_of(registry_names(b)),
+        history_syntax::spec::records::ty_le(registry_ty(a), registry_ty(b)),
+{
+    assert forall|name: FieldView| #[trigger] registry_names(a).contains(name) implies
+        registry_names(b).contains(name) && (registry_ty(a).contains_key(name) ==>
+            registry_ty(b).contains_key(name) && registry_ty(a)[name] == registry_ty(b)[name]) by {
+        lemma_registry_named(a, name);
+        let i = choose|i: int| 0 <= i < a.len() && (#[trigger] a[i]).0 == name;
+        lemma_registry_at(a, capacity, i);
+        lemma_registry_at(b, capacity, i);
+    }
+}
+
+/// Assigns stable coordinates and fixes each field's type at its first typed use.
+pub trait FieldResolver {
+    spec fn fields(&self) -> RegistryView;
+    spec fn capacity_spec(&self) -> nat;
+
+    fn capacity(&self) -> (n: usize)
+        ensures n == self.capacity_spec();
+
+    fn resolve(&mut self, field: &str, ty: Option<Ty>) -> (result: Result<Component, HistoryError>)
+        requires registry_wf(old(self).fields(), old(self).capacity_spec()),
+        ensures final(self).capacity_spec() == old(self).capacity_spec(),
+            registry_wf(final(self).fields(), old(self).capacity_spec()),
+            registry_extends(old(self).fields(), final(self).fields()),
+            result is Err ==> final(self).fields() == old(self).fields(),
+            match result {
+                Ok(c) => {
+                    let a = old(self).fields(); let b = final(self).fields();
+                    &&& field_at_coord(b, c, field@)
+                    &&& ty is Some ==> b[c.0 as int].1 == ty
+                    &&& if c.0 < a.len() {
+                        &&& a[c.0 as int].0 == field@
+                        &&& ty is Some && a[c.0 as int].1 is Some ==> ty == a[c.0 as int].1
+                        &&& b == a.update(c.0 as int, (field@, if ty is Some { ty } else { a[c.0 as int].1 }))
+                    } else { c.0 == a.len() && b == a.push((field@, ty)) }
+                    &&& registry_names(b) == registry_names(a).insert(field@)
+                    &&& match ty { Some(t) => registry_ty(b) == registry_ty(a).insert(field@, t),
+                        None => registry_ty(b) == registry_ty(a) }
+                },
+                Err(HistoryError::FieldType { field: name, expected, found }) =>
+                    name@ == field@ && ty == Some(found) && found != expected
+                        && registry_ty(old(self).fields()).contains_key(field@)
+                        && registry_ty(old(self).fields())[field@] == expected,
+                Err(HistoryError::FieldCapacity { field: name, capacity }) =>
+                    name@ == field@ && capacity == old(self).capacity_spec()
+                        && old(self).fields().len() == capacity && !registry_names(old(self).fields()).contains(field@),
+                Err(_) => false,
+            },
+            (result matches Err(HistoryError::FieldType { .. })) <==>
+                (ty matches Some(t) && registry_ty(old(self).fields()).contains_key(field@)
+                    && registry_ty(old(self).fields())[field@] != t),
+            (result matches Err(HistoryError::FieldCapacity { .. })) <==>
+                (!registry_names(old(self).fields()).contains(field@)
+                    && old(self).fields().len() == old(self).capacity_spec());
 }
 
 fn invalid_source() -> (error: HistoryError)
@@ -134,8 +245,8 @@ fn copy_ids<L: Limits>(source: &[u32], limits: &mut L, world: &mut ObservationWo
     Ok(ids)
 }
 
-fn encode_head<C, M: FlatEncoder<C>>(source: &FlatHead<C>, field: Component, encoder: &mut M)
-    -> (result: Result<FlatHead<u64>, HistoryError>)
+fn encode_head<C, M: FlatEncoder<C>, L: Limits>(source: &FlatHead<C>, field: Component,
+    encoder: &mut M, limits: &mut L, world: &mut ObservationWorld) -> (result: Result<FlatHead<u64>, HistoryError>)
     requires old(encoder).state_wf(),
     ensures final(encoder).state_wf(),
         result matches Ok(head) ==> head_shape(*source, head),
@@ -143,13 +254,13 @@ fn encode_head<C, M: FlatEncoder<C>>(source: &FlatHead<C>, field: Component, enc
         final(encoder).errors_are_non_invariant() == old(encoder).errors_are_non_invariant(),
         final(encoder).errors_are_resource() == old(encoder).errors_are_resource(),
         old(encoder).errors_are_resource() && encoder_wf::<C, M>(*old(encoder))
-            && head_in_domain(*source, field, M::domain())
+            && field.0 < old(encoder).maps().len() && head_in_domain(*source, field, M::domain())
             ==> (result matches Err(error) ==> crate::spec::semantics::resource_error(error)),
         encoder_wf::<C, M>(*old(encoder)) ==>
             final(encoder).encoding_calls() <= old(encoder).encoding_calls() + 1,
         old(encoder).errors_are_non_invariant() && encoder_wf::<C, M>(*old(encoder))
             ==> no_invariant_failure(result)
-                && (head_in_domain(*source, field, M::domain())
+                && (field.0 < old(encoder).maps().len() && head_in_domain(*source, field, M::domain())
                     ==> !(result matches Err(HistoryError::InvalidPolicy { .. }))),
         encoder_wf::<C, M>(*old(encoder)) ==> encoder_wf::<C, M>(*final(encoder))
             && extends(old(encoder).maps(), final(encoder).maps(), M::equality())
@@ -162,7 +273,7 @@ fn encode_head<C, M: FlatEncoder<C>>(source: &FlatHead<C>, field: Component, enc
         FlatHead::Any => { proof { lemma_grows_by_refl(encoder.maps(), added); } Ok(FlatHead::Any) },
         FlatHead::Bind => { proof { lemma_grows_by_refl(encoder.maps(), added); } Ok(FlatHead::Bind) },
         FlatHead::Constant(value) => {
-            let result = encoder.encode(field, value);
+            let result = encoder.encode(field, value, limits, world);
             proof { if encoder_wf::<C, M>(*old(encoder)) {
                 lemma_grows_by_weaken(old(encoder).maps(), encoder.maps(), only_value(field, *value), added);
             } }
@@ -181,12 +292,14 @@ fn encode_test<C, M: FlatEncoder<C>, L: Limits>(source: &FlatTest<C>, encoder: &
         final(encoder).errors_are_resource() == old(encoder).errors_are_resource(),
         old(encoder).errors_are_resource() && encoder_wf::<C, M>(*old(encoder))
             && test_in_domain(*source, M::domain())
+            && (source matches FlatTest::Atom { field, .. } ==> field.0 < old(encoder).maps().len())
             ==> (result matches Err(error) ==> crate::spec::semantics::resource_error(error)),
         encoder_wf::<C, M>(*old(encoder)) ==>
             final(encoder).encoding_calls() <= old(encoder).encoding_calls() + 1,
         old(encoder).errors_are_non_invariant() && encoder_wf::<C, M>(*old(encoder))
             ==> no_invariant_failure(result)
                 && (test_in_domain(*source, M::domain())
+                    && (source matches FlatTest::Atom { field, .. } ==> field.0 < old(encoder).maps().len())
                     ==> !(result matches Err(HistoryError::InvalidPolicy { .. }))),
         encoder_wf::<C, M>(*old(encoder)) ==> encoder_wf::<C, M>(*final(encoder))
             && extends(old(encoder).maps(), final(encoder).maps(), M::equality())
@@ -201,13 +314,14 @@ fn encode_test<C, M: FlatEncoder<C>, L: Limits>(source: &FlatTest<C>, encoder: &
         FlatTest::Atom { field, term, positive } => {
             let term = match term {
                 FlatTerm::Constant(value) => {
-                    let result = encoder.encode(*field, value);
+                    let result = encoder.encode(*field, value, limits, world);
                     proof { if encoder_wf::<C, M>(*old(encoder)) {
                         lemma_grows_by_weaken(old(encoder).maps(), encoder.maps(), only_value(*field, *value), added);
                     } }
                     FlatTerm::Constant(result?)
                 },
                 FlatTerm::Variable(variable) => FlatTerm::Variable(*variable),
+                FlatTerm::Absent => FlatTerm::Absent,
             };
             Ok(FlatTest::Atom { field: *field, term, positive: *positive })
         },
@@ -251,6 +365,7 @@ pub fn lower_flat<C, M: FlatEncoder<C>, L: Limits>(source: &FlatPair<C>, encoder
         final(encoder).errors_are_resource() == old(encoder).errors_are_resource(),
         old(encoder).errors_are_resource() && encoder_wf::<C, M>(*old(encoder))
             && crate::flat::verify::structural_wf(*source) && constants_in_domain(*source, M::domain())
+            && source.head@.len() <= old(encoder).maps().len()
             ==> (result matches Err(error) ==> crate::spec::semantics::resource_error(error)),
         encoder_wf::<C, M>(*old(encoder)) ==>
             final(encoder).encoding_calls() <= old(encoder).encoding_calls()
@@ -259,6 +374,7 @@ pub fn lower_flat<C, M: FlatEncoder<C>, L: Limits>(source: &FlatPair<C>, encoder
             ==> no_invariant_failure(result)
                 && (crate::flat::verify::structural_wf(*source)
                     && constants_in_domain(*source, M::domain())
+                    && source.head@.len() <= old(encoder).maps().len()
                     ==> !(result matches Err(HistoryError::InvalidPolicy { .. }))),
         encoder_wf::<C, M>(*old(encoder)) ==> encoder_wf::<C, M>(*final(encoder))
             && extends(old(encoder).maps(), final(encoder).maps(), M::equality())
@@ -307,7 +423,7 @@ pub fn lower_flat<C, M: FlatEncoder<C>, L: Limits>(source: &FlatPair<C>, encoder
             assert(constants_in_domain(*source, M::domain())
                 ==> head_in_domain(source.head@[index as int], field, M::domain()));
         }
-        let slot = encode_head(&source.head[index], field, encoder);
+        let slot = encode_head(&source.head[index], field, encoder, limits, world);
         proof {
             if verified {
                 lemma_extends_transitive(initial_maps, before, encoder.maps(), M::equality());

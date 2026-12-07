@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Typed policy examples connected to the production fold, answer, and cache transaction bodies.
+//! Record-level policy examples and the numeric fold, answer, and cache transactions.
 
 use super::history_algebra::{self as algebra, src_sem};
 use crate::compile::verify as source;
@@ -63,7 +63,8 @@ pub proof fn epsilon_versus_test_true_on_empty_history(request: EventView)
 }
 
 pub proof fn candidate_bindings_are_fixed_and_domain_scoped(principal: nat, resource: nat)
-    ensures language::head_match(release_head(), event(principal, 3, resource), event(principal, 0, resource)),
+    ensures language::head_match(release_head(), event(principal, 3, resource), event(principal, 0, resource))
+            == (principal != 0 && resource != 0),
         language::src_test_holds(event(principal, 0, resource), prior_edit_test(), event(principal, 2, resource)),
         forall|other: nat| other != principal ==> !language::src_test_holds(
             event(principal, 0, resource), prior_edit_test(), event(other, 2, resource)),
@@ -78,12 +79,21 @@ pub proof fn candidate_bindings_are_fixed_and_domain_scoped(principal: nat, reso
     }
 }
 
-pub proof fn prior_edit_grants_matching_release(principal: nat, resource: nat)
+pub proof fn numeric_prior_edit_grants_matching_release(principal: nat, resource: nat)
     ensures language::pair_lang(release_head(), prior_edit_tail(),
-        event(principal, 3, resource), seq![event(principal, 2, resource)]),
+        event(principal, 3, resource), seq![event(principal, 2, resource)]) == (principal != 0 && resource != 0),
 {
     candidate_bindings_are_fixed_and_domain_scoped(principal, resource);
     let theta = event(principal, 0, resource);
+    if principal == 0 || resource == 0 {
+        assert forall|s: Subst| !language::head_match(release_head(), event(principal, 3, resource), s) by {
+            if language::head_match(release_head(), event(principal, 3, resource), s) {
+                assert(language::head_field_match(HeadField::Bind, principal, s[0]));
+                assert(language::head_field_match(HeadField::Bind, resource, s[2]));
+            }
+        }
+        return;
+    }
     let history = seq![event(principal, 2, resource)];
     let empty = Seq::<EventView>::empty();
     let singleton = seq![empty];
@@ -327,11 +337,11 @@ pub(crate) fn flat_template_cached_decision<L: Limits>(
         forall|i: int| 0 <= i < word.len() ==> #[trigger] word[i].len() == candidate.len(),
     ensures result matches Ok(answer) ==> match answer {
         None => !junco_core::flat::verify::head_matches(template.head@, candidate,
-            junco_core::verify::encoding::numeric_equality()),
+            junco_core::verify::encoding::numeric_equality(), Some(0u64)),
         Some(accepted) => junco_core::flat::verify::head_matches(template.head@, candidate,
-            junco_core::verify::encoding::numeric_equality())
+            junco_core::verify::encoding::numeric_equality(), Some(0u64))
             && accepted == junco_core::flat::verify::flat_lang(template.tests@, template.regexes@,
-                template.root as nat, candidate, word, junco_core::verify::encoding::numeric_equality()),
+                template.root as nat, candidate, word, junco_core::verify::encoding::numeric_equality(), Some(0u64)),
     },
 {
     proof { source::lemma_flat_head(*template, candidate, request@); }
@@ -406,4 +416,121 @@ fn numeric_runtime_readiness<L: Limits>(bindings: &Bindings,
     Ok(())
 }
 
+}
+
+pub use records::{
+    absent_field_makes_atom_false, head_variable_on_absent_field_is_mismatch,
+    prior_edit_grants_matching_release,
+};
+
+pub mod records {
+    use history_syntax::spec::records::*;
+    use history_syntax::{Comparison, RuleMode};
+    use junco_core::spec::semantics as sem;
+    use junco_core::verify::dsl::{lemma_flatten_contains, lemma_head_pattern_at};
+    use vstd::prelude::*;
+
+    verus! {
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    pub open spec fn action_record(action: Seq<char>) -> RecordView {
+        map!["action"@ => ValueView::Str(action)]
+    }
+
+    pub open spec fn alice_doc(action: Seq<char>) -> RecordView {
+        action_record(action).insert("principal"@, ValueView::Str("alice"@))
+            .insert("resource"@, ValueView::Str("doc"@))
+    }
+
+    pub open spec fn eq(field: FieldView, pattern: PatternView) -> TestView {
+        TestView::Atom { comparison: Comparison::Eq, pattern: AtomView { field, pattern } }
+    }
+
+    pub open spec fn somewhere(test: TestView) -> RegexView {
+        RegexView::Concat(seq![RegexView::All, RegexView::Test(test), RegexView::All])
+    }
+
+    pub open spec fn require_prior_edit() -> RuleView {
+        let p = PatternView::Variable("p"@);
+        let r = PatternView::Variable("r"@);
+        RuleView { mode: RuleMode::Require,
+            head: seq![("action"@, PatternView::Constant(ValueView::Str("release"@))),
+                ("principal"@, p), ("resource"@, r)],
+            tail: somewhere(TestView::And(seq![eq("action"@, PatternView::Constant(ValueView::Str("edit"@))),
+                eq("principal"@, p), eq("resource"@, r)])),
+        }
+    }
+
+    pub proof fn prior_edit_grants_matching_release()
+        ensures sem::rule_evaluation_view(require_prior_edit(), alice_doc("release"@), seq![alice_doc("edit"@)]) == Some(true),
+            !sem::rule_violated_view(require_prior_edit(), alice_doc("release"@), seq![alice_doc("edit"@)]),
+    {
+        reveal_strlit("action"); reveal_strlit("principal"); reveal_strlit("resource");
+        reveal_strlit("p"); reveal_strlit("r");
+        let rule = require_prior_edit();
+        let h = rule.head;
+        let q = alice_doc("release"@);
+        let edit = alice_doc("edit"@);
+        assert forall|i: int, j: int| 0 <= i < j < h.len() implies
+            (#[trigger] h[i]).0 != (#[trigger] h[j]).0 && sem::distinct_names(h[i].1, h[j].1) by {
+            assert((i == 0 && (j == 1 || j == 2)) || (i == 1 && j == 2));
+        }
+        lemma_head_pattern_at(h, 1); lemma_head_pattern_at(h, 2);
+        assert forall|i: int| 0 <= i < h.len() implies q.contains_key((#[trigger] h[i]).0)
+            && sem::head_pattern_matches(h[i].1, q[h[i].0]) by { assert(i == 0 || i == 1 || i == 2); }
+        let children = rule.tail->Concat_0;
+        let test = children[1]->Test_0;
+        let atoms = test->And_0;
+        assert forall|i: int| 0 <= i < atoms.len() implies sem::test_sem(atoms[i], h, q, edit) by {
+            assert(i == 0 || i == 1 || i == 2);
+        }
+        let nil = Seq::<RecordView>::empty();
+        let word = seq![edit];
+        let singleton = seq![nil];
+        let parts = singleton.push(word).push(nil);
+        singleton.lemma_flatten_one_element();
+        singleton.lemma_flatten_push(word);
+        singleton.push(word).lemma_flatten_push(nil);
+        assert(parts.flatten() =~= word);
+        assert forall|i: int| 0 <= i < children.len() implies sem::lang(children[i], h, q, parts[i]) by {
+            assert(i == 0 || i == 1 || i == 2);
+        }
+        assert(sem::lang(rule.tail, h, q, word));
+    }
+
+    pub open spec fn nonpublic_label() -> TestView {
+        TestView::Atom { comparison: Comparison::Neq, pattern: AtomView { field: "label"@,
+            pattern: PatternView::Constant(ValueView::Str("public"@)) } }
+    }
+
+    pub proof fn absent_field_makes_atom_false(head: HeadView, candidate: RecordView)
+        ensures !sem::test_sem(nonpublic_label(), head, candidate, action_record("read"@)),
+            !sem::lang(somewhere(nonpublic_label()), head, candidate, seq![action_record("read"@)]),
+    {
+        reveal_strlit("action"); reveal_strlit("label");
+        let read = action_record("read"@);
+        let word = seq![read];
+        let children = somewhere(nonpublic_label())->Concat_0;
+        assert forall|parts: Seq<Seq<RecordView>>| parts.len() == children.len() && word == parts.flatten()
+            implies !(forall|i: int| 0 <= i < children.len() ==> sem::lang(children[i], head, candidate, parts[i])) by {
+            if sem::lang(children[1], head, candidate, parts[1]) {
+                let e = parts[1][0];
+                assert(parts[1].contains(e));
+                lemma_flatten_contains(parts, e);
+                assert(word.contains(e));
+                assert(e == read);
+            }
+        }
+    }
+
+    pub proof fn head_variable_on_absent_field_is_mismatch(rule: RuleView, i: int,
+        candidate: RecordView, history: Seq<RecordView>)
+        requires 0 <= i < rule.head.len(), rule.head[i].1 is Variable,
+            !candidate.contains_key(rule.head[i].0),
+        ensures sem::rule_evaluation_view(rule, candidate, history) is None,
+            !sem::rule_violated_view(rule, candidate, history),
+    {
+        assert(!sem::head_matches(rule.head, candidate));
+    }
+    }
 }

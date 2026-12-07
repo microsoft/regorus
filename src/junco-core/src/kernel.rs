@@ -140,6 +140,7 @@ id!(TransitionId);
 pub enum Term {
     Constant(u64),
     Variable(Component),
+    Absent,
 }
 #[allow(clippy::derived_hash_with_manual_eq)]
 #[verus_verify]
@@ -337,6 +338,7 @@ impl PartialEq for Term {
         match (*self, *other) {
             (Self::Constant(a), Self::Constant(b)) => a == b,
             (Self::Variable(a), Self::Variable(b)) => a == b,
+            (Self::Absent, Self::Absent) => true,
             _ => false,
         }
     }
@@ -1117,7 +1119,7 @@ pub mod verify {
 
     verus! {
 
-    pub enum GTerm { Constant(nat), Variable(Component) }
+    pub enum GTerm { Constant(nat), Variable(Component), Absent }
     pub enum Primitive { Eq(Component, GTerm) }
     pub enum TestNode { True, False, Atom(Primitive, bool), And(Seq<nat>), Or(Seq<nat>) }
     pub enum Test { True, False, Atom(Primitive, bool), And(Seq<Test>), Or(Seq<Test>) }
@@ -1173,7 +1175,11 @@ pub mod verify {
     impl View for super::Term {
         type V = GTerm;
         open spec fn view(&self) -> GTerm {
-            match self { super::Term::Constant(c) => GTerm::Constant(*c as nat), super::Term::Variable(v) => GTerm::Variable(*v) }
+            match self {
+                super::Term::Constant(c) => GTerm::Constant(*c as nat),
+                super::Term::Variable(v) => GTerm::Variable(*v),
+                super::Term::Absent => GTerm::Absent,
+            }
         }
     }
     impl View for super::Primitive {
@@ -1492,6 +1498,7 @@ pub mod verify {
         match p {
             Primitive::Eq(field, term) => field.0 < e.len() && match term {
                 GTerm::Constant(c) => language::field_value(e, field) == c,
+                GTerm::Absent => language::field_value(e, field) == 0,
                 GTerm::Variable(v) => v.0 < theta.len()
                     && language::field_value(e, field) == language::field_value(theta, v),
             },

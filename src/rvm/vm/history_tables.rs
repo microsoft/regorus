@@ -9,8 +9,8 @@ use super::errors::{Result, VmError};
 use super::execution_model::ExecutionState;
 use super::machine::RegoVM;
 use crate::languages::history_table::limits::RegorusLimits;
-use crate::languages::history_table::store::HistoryTableRuntime;
-use crate::languages::history_table::{Event, HistoryError, HistoryHandle, HistoryStore};
+use crate::languages::history_table::store::{HistoryTableRuntime, RuleGeneration};
+use crate::languages::history_table::{HistoryError, HistoryHandle, HistoryStore, Record};
 use crate::rvm::program::Program;
 use crate::utils::limits::LimitError;
 use crate::value::Value;
@@ -18,36 +18,38 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use history_semantics::runtime::{BatchCursor, RuleRuntime};
 use history_store::history::StoredHistory;
-use history_store::store::HistoryRecord;
+use history_store::store::Event as NumericEvent;
 use history_syntax::RuleMode;
 use junco_core::kernel::Bindings;
 use junco_core::limits::Limits as _;
 use junco_core::observation::ObservationWorld;
-#[cfg(feature = "std")]
-use parking_lot::Mutex;
-#[cfg(not(feature = "std"))]
-use spin::Mutex;
 
-// Core history stores, handles and records implement Debug only outside Verus builds.
-#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(super) struct HistoryAttachment {
     store: Arc<HistoryStore>,
     tables: Vec<Arc<HistoryTableRuntime>>,
 }
 
+impl core::fmt::Debug for HistoryAttachment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HistoryAttachment")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(super) struct HistoryDecision {
-    record: HistoryRecord,
+    history: HistoryHandle,
     revision: u64,
     target_len: usize,
-    request: Event,
+    request: NumericEvent,
 }
 
 #[derive(Debug)]
 pub(super) struct ActiveHistoryRule {
     pc: usize,
     bindings: Bindings,
-    instance: Arc<Mutex<RuleRuntime>>,
+    instance: Arc<RuleGeneration>,
     cursor: BatchCursor,
     retried: bool,
 }
@@ -117,20 +119,23 @@ impl RegoVM {
         Ok(())
     }
 
-    /// Stage a typed request without appending it to the supplied history.
-    pub fn set_history_input(&mut self, history: HistoryHandle, request: Event) -> Result<()> {
+    /// Stage a request without appending it to the supplied history. Encoding registers
+    /// the request's field names and first-use types with the attached store.
+    pub fn set_history_input(&mut self, history: HistoryHandle, request: Record) -> Result<()> {
         self.ensure_history_idle()?;
         let attachment = self
             .history_attachment
             .as_ref()
             .ok_or(VmError::HistoryContextMissing { pc: self.pc })?;
-        attachment
+        if !attachment.store.owns(&history.0.lock()) {
+            return Err(VmError::from_history(
+                HistoryError::WrongHistoryOwner,
+                self.pc,
+            ));
+        }
+        let request = attachment
             .store
-            .history_record(&history)
-            .map_err(|error| VmError::from_history(error, self.pc))?;
-        attachment
-            .store
-            .validate_event(&request)
+            .encode(&request, &mut self.execution_timer)
             .map_err(|error| VmError::from_history(error, self.pc))?;
         self.history_input = Some((history, request));
         self.clear_history_execution();
@@ -165,22 +170,18 @@ impl RegoVM {
             .history_input
             .as_ref()
             .ok_or(VmError::HistoryContextMissing { pc: self.pc })?;
-        let record = attachment
+        let history = staged.0.clone();
+        let locked = history.0.lock();
+        attachment
             .store
-            .history_record(&staged.0)
-            .map_err(|error| VmError::from_history(error, self.pc))?;
-        let stored = record.read();
-        RegorusLimits {
-            timer: &mut self.execution_timer,
-            store: Some(&attachment.store.meter),
-        }
-        .publication_checkpoint()
-        .map_err(|error| VmError::from_history(error.into(), self.pc))?;
-        let revision = stored.revision();
-        let target_len = stored.len();
-        drop(stored);
+            .limits_for(&mut self.execution_timer)
+            .publication_checkpoint()
+            .map_err(|error| VmError::from_history(error.into(), self.pc))?;
+        let revision = locked.numeric().revision();
+        let target_len = locked.numeric().len();
+        drop(locked);
         self.history_decision = Some(HistoryDecision {
-            record,
+            history,
             revision,
             target_len,
             request: staged.1,
@@ -190,14 +191,14 @@ impl RegoVM {
 
     pub(super) fn finish_history_execution(&mut self) -> Result<()> {
         let result = if let Some(decision) = self.history_decision.as_ref() {
-            let stored = decision.record.read();
+            let locked = decision.history.0.lock();
             // Revalidate even terminal decisions: truncation may invalidate a pinned prefix.
             decision
                 .check(
-                    &stored,
+                    locked.numeric(),
                     &mut RegorusLimits {
                         timer: &mut self.execution_timer,
-                        store: None,
+                        meter: None,
                     },
                 )
                 .map_err(|error| VmError::from_history(error, self.pc))
@@ -288,24 +289,22 @@ impl RegoVM {
             ));
         }
         let mut world = ObservationWorld;
-        let mut limits = RegorusLimits {
-            timer: &mut self.execution_timer,
-            store: Some(&attachment.store.meter),
-        };
+        let mut limits = attachment.store.limits_for(&mut self.execution_timer);
         let mut unmatched = false;
         if self.history_active_rule.is_none() {
             let instance = Arc::clone(&slot.current.lock());
             // Lock graph before history consistently; retain both guards through validation.
             let mut graph = instance.lock();
-            let stored = decision.record.read();
+            let locked = decision.history.0.lock();
+            let stored = locked.numeric();
             decision
-                .check(&stored, &mut limits)
+                .check(stored, &mut limits)
                 .map_err(|error| VmError::from_history(error, pc))?;
             if let Some(bindings) = RuleRuntime::bindings(&slot.template, &decision.request) {
                 // Native provenance: this locked record is the staged history, and
                 // same-revision observations extend its previously recorded word.
-                let cursor = graph.resume_cursor(&bindings, &stored, decision.target_len);
-                drop(stored);
+                let cursor = graph.resume_cursor(&bindings, stored, decision.target_len);
+                drop(locked);
                 drop(graph);
                 self.history_active_rule = Some(ActiveHistoryRule {
                     pc,
@@ -329,14 +328,15 @@ impl RegoVM {
             .ok_or(VmError::HistoryContextMissing { pc })?;
         // Keep graph-before-history order through the fold and successful publication.
         let mut graph = active.instance.lock();
-        let stored = decision.record.read();
+        let locked = decision.history.0.lock();
+        let stored = locked.numeric();
         decision
-            .check(&stored, &mut limits)
+            .check(stored, &mut limits)
             .map_err(|error| VmError::from_history(error, pc))?;
         let outcome = graph.advance_cursor(
             &mut active.cursor,
             &active.bindings,
-            &stored,
+            stored,
             decision.target_len,
             batch_size,
             &mut limits,
@@ -344,7 +344,7 @@ impl RegoVM {
         );
         match outcome {
             Ok(answer) => {
-                drop(stored);
+                drop(locked);
                 drop(graph);
                 match answer {
                     None => Ok(InstructionOutcome::Repeat),
@@ -361,19 +361,13 @@ impl RegoVM {
             }
             Err(HistoryError::GraphBudget { .. } | HistoryError::GraphIndex) if !active.retried => {
                 let exhausted = Arc::clone(&active.instance);
-                let numeric_store = Arc::clone(graph.store());
-                drop(stored);
+                drop(locked);
                 drop(graph);
-                let replacement = RuleRuntime::new_accounted(
-                    &numeric_store,
-                    &slot.template,
-                    false,
-                    &attachment.store.meter,
-                    &mut limits,
-                    &mut world,
-                )
-                .map_err(|error| VmError::from_history(error, pc))?;
-                let replacement = slot.replace(&exhausted, Arc::new(Mutex::new(replacement)));
+                let replacement = attachment
+                    .store
+                    .generation(&slot.template, false, &mut limits, &mut world)
+                    .map_err(|error| VmError::from_history(error, pc))?;
+                let replacement = slot.replace(&exhausted, replacement);
                 let cursor = replacement.lock().root_cursor();
                 active.instance = replacement;
                 active.cursor = cursor;
@@ -394,11 +388,12 @@ mod tests {
     )]
 
     use super::*;
-    use crate::languages::history_table::{ACTION, PRINCIPAL, RESOURCE};
+    use crate::languages::history_table::Value as Field;
     use crate::languages::rego::compiler::Compiler;
     use crate::rvm::program::Program;
     use crate::rvm::vm::ExecutionMode;
     use crate::utils::limits::ExecutionTimer;
+    use alloc::vec;
     use history_store::{graph::GRAPH_ARENA_BYTES, StoreLimits};
     use junco_core::limits::MAX_GRAPH_BYTES;
 
@@ -427,14 +422,12 @@ mod tests {
         Arc::new(program)
     }
 
-    fn event(store: &HistoryStore, principal: &str, action: &str) -> Event {
-        store
-            .event(&[
-                store.intern(PRINCIPAL, principal).unwrap(),
-                store.intern(ACTION, action).unwrap(),
-                store.intern(RESOURCE, "doc").unwrap(),
-            ])
-            .unwrap()
+    fn event(_store: &HistoryStore, principal: &str, action: &str) -> Record {
+        Record::new([
+            ("principal", Field::str(principal)),
+            ("action", Field::str(action)),
+            ("resource", Field::str("doc")),
+        ])
     }
 
     fn vm(store: &Arc<HistoryStore>, history: &HistoryHandle, program: &Arc<Program>) -> RegoVM {
@@ -446,24 +439,19 @@ mod tests {
         vm
     }
 
-    fn lazy_instance(vm: &RegoVM) -> Arc<Mutex<RuleRuntime>> {
+    fn lazy_instance(vm: &RegoVM) -> Arc<RuleGeneration> {
         let attachment = vm.history_attachment.as_ref().unwrap();
         let table = &attachment.tables[0];
         let slot = &table.rules[0];
-        let instance = Arc::new(Mutex::new(
-            RuleRuntime::new_accounted(
-                slot.current.lock().lock().store(),
+        let instance = attachment
+            .store
+            .generation(
                 &slot.template,
                 false,
-                &attachment.store.meter,
-                &mut RegorusLimits {
-                    timer: &mut ExecutionTimer::new(None),
-                    store: Some(&attachment.store.meter),
-                },
+                &mut attachment.store.limits_for(&mut ExecutionTimer::new(None)),
                 &mut ObservationWorld,
             )
-            .unwrap(),
-        ));
+            .unwrap();
         *slot.current.lock() = Arc::clone(&instance);
         instance
     }
@@ -488,12 +476,13 @@ mod tests {
         vm: &mut RegoVM,
         store: &HistoryStore,
         history: &HistoryHandle,
-        events: &[Event],
-        request: Event,
+        events: &[Record],
+        request: &Record,
     ) -> Value {
         store.truncate(history, 0).unwrap();
         store.append(history, events).unwrap();
-        vm.set_history_input(history.clone(), request).unwrap();
+        vm.set_history_input(history.clone(), request.clone())
+            .unwrap();
         vm.execute_entry_point_by_name("data.t.r0").unwrap()
     }
 
@@ -508,11 +497,17 @@ mod tests {
         let alice = event(&store, "alice", "read");
         let bob = event(&store, "bob", "read");
         assert_eq!(
-            decide(&mut vm, &store, &history, &[bob], alice),
+            decide(&mut vm, &store, &history, &[bob], &alice),
             Value::Bool(true)
         );
         assert_eq!(
-            decide(&mut vm, &store, &history, &[alice], alice),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                core::slice::from_ref(&alice),
+                &alice
+            ),
             Value::Bool(false)
         );
         assert_eq!(instance.lock().work_counters().successor_misses, 2);
@@ -533,7 +528,13 @@ mod tests {
             let instance = lazy_instance(&vm);
             let alice = event(&store, "alice", "read");
             assert_eq!(
-                decide(&mut vm, &store, &history, &[alice, alice][..count], alice),
+                decide(
+                    &mut vm,
+                    &store,
+                    &history,
+                    &[alice.clone(), alice.clone()][..count],
+                    &alice
+                ),
                 expected
             );
             let runtime = instance.lock();
@@ -558,7 +559,13 @@ mod tests {
         let alice = event(&store, "alice", "read");
         let bob = event(&store, "bob", "read");
         assert_eq!(
-            decide(&mut vm, &store, &history, &[alice, bob], alice),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                &[alice.clone(), bob.clone()],
+                &alice
+            ),
             Value::Bool(true)
         );
         let before = {
@@ -567,7 +574,13 @@ mod tests {
         };
         for _ in 0..64 {
             assert_eq!(
-                decide(&mut vm, &store, &history, &[alice, bob], alice),
+                decide(
+                    &mut vm,
+                    &store,
+                    &history,
+                    &[alice.clone(), bob.clone()],
+                    &alice
+                ),
                 Value::Bool(true)
             );
         }
@@ -576,15 +589,33 @@ mod tests {
             assert_eq!(runtime.work_counters().derivative_misses, before);
         }
         assert_eq!(
-            decide(&mut vm, &store, &history, &[alice], alice),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                core::slice::from_ref(&alice),
+                &alice
+            ),
             Value::Bool(false)
         );
         assert_eq!(
-            decide(&mut vm, &store, &history, &[alice, alice], alice),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                &[alice.clone(), alice.clone()],
+                &alice
+            ),
             Value::Bool(false)
         );
         assert_eq!(
-            decide(&mut vm, &store, &history, &[alice, bob, alice, bob], alice),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                &[alice.clone(), bob.clone(), alice.clone(), bob],
+                &alice
+            ),
             Value::Bool(true)
         );
     }
@@ -603,8 +634,11 @@ mod tests {
             vm.set_execution_mode(ExecutionMode::RunToCompletion);
             let alice = event(&store, "alice", "read");
             let bob = event(&store, "bob", "read");
-            for events in [[alice, alice, alice], [alice, bob, alice]] {
-                let whole = decide(&mut vm, &store, &history, &events, alice);
+            for events in [
+                [alice.clone(), alice.clone(), alice.clone()],
+                [alice.clone(), bob.clone(), alice.clone()],
+            ] {
+                let whole = decide(&mut vm, &store, &history, &events, &alice);
                 assert_eq!(
                     whole,
                     if events[1] == alice {
@@ -614,7 +648,7 @@ mod tests {
                     }
                 );
                 for split in 0..=events.len() {
-                    let prefix = decide(&mut vm, &store, &history, &events[..split], alice);
+                    let prefix = decide(&mut vm, &store, &history, &events[..split], &alice);
                     assert_eq!(
                         prefix,
                         if split == 3 {
@@ -624,7 +658,8 @@ mod tests {
                         }
                     );
                     store.append(&history, &events[split..]).unwrap();
-                    vm.set_history_input(history.clone(), alice).unwrap();
+                    vm.set_history_input(history.clone(), alice.clone())
+                        .unwrap();
                     assert_eq!(vm.execute_entry_point_by_name("data.t.r0").unwrap(), whole);
                 }
             }
@@ -633,11 +668,23 @@ mod tests {
             let mut star_vm = super::tests::vm(&store, &history, &star_program);
             star_vm.set_execution_mode(ExecutionMode::RunToCompletion);
             assert_eq!(
-                decide(&mut star_vm, &store, &history, &[alice], alice),
+                decide(
+                    &mut star_vm,
+                    &store,
+                    &history,
+                    core::slice::from_ref(&alice),
+                    &alice
+                ),
                 Value::Bool(true)
             );
             assert_eq!(
-                decide(&mut star_vm, &store, &history, &[alice, bob], alice),
+                decide(
+                    &mut star_vm,
+                    &store,
+                    &history,
+                    &[alice.clone(), bob],
+                    &alice
+                ),
                 Value::Bool(false)
             );
         }
@@ -651,10 +698,13 @@ mod tests {
         let edit = event(&store, "alice", "edit");
         let suffix = program(ANY, r#"[any, {action == "edit"}]"#, 1);
         let mut suffix_vm = vm(&store, &history, &suffix);
-        for (events, expected) in [([read, read, edit], true), ([edit, read, read], false)] {
+        for (events, expected) in [
+            ([read.clone(), read.clone(), edit.clone()], true),
+            ([edit.clone(), read.clone(), read.clone()], false),
+        ] {
             let instance = lazy_instance(&suffix_vm);
             assert_eq!(
-                decide(&mut suffix_vm, &store, &history, &events, edit),
+                decide(&mut suffix_vm, &store, &history, &events, &edit),
                 Value::Bool(expected)
             );
             assert_eq!(instance.lock().work_counters().events, 1);
@@ -662,9 +712,12 @@ mod tests {
 
         let ordered = program(ANY, r#"[{action == "read"}, {action == "edit"}]"#, 1);
         let mut ordered_vm = vm(&store, &history, &ordered);
-        for (events, expected) in [([read, edit], true), ([edit, read], false)] {
+        for (events, expected) in [
+            ([read.clone(), edit.clone()], true),
+            ([edit.clone(), read.clone()], false),
+        ] {
             assert_eq!(
-                decide(&mut ordered_vm, &store, &history, &events, edit),
+                decide(&mut ordered_vm, &store, &history, &events, &edit),
                 Value::Bool(expected)
             );
         }
@@ -677,7 +730,9 @@ mod tests {
             let history = store.new_history().unwrap();
             let matching = event(&store, "alice", "edit");
             let rejecting = event(&store, "alice", "read");
-            store.append(&history, &[matching; 256]).unwrap();
+            store
+                .append(&history, &vec![matching.clone(); 256])
+                .unwrap();
             let program = program(ANY, r#"star({action == "edit"})"#, 512);
             let mut vm = vm(&store, &history, &program);
             vm.set_execution_mode(mode);
@@ -740,15 +795,21 @@ mod tests {
         let bob = event(&store, "bob", "read");
         for (events, expected) in [
             (&[][..], Value::Bool(false)),
-            (&[alice][..], Value::Bool(true)),
-            (&[bob, alice, alice][..], Value::Bool(true)),
-            (&[alice, bob][..], Value::Bool(false)),
+            (&[alice.clone()][..], Value::Bool(true)),
+            (
+                &[bob.clone(), alice.clone(), alice.clone()][..],
+                Value::Bool(true),
+            ),
+            (&[alice.clone(), bob.clone()][..], Value::Bool(false)),
         ] {
             assert_eq!(
-                decide(&mut eager, &store, &history, events, alice),
+                decide(&mut eager, &store, &history, events, &alice),
                 expected
             );
-            assert_eq!(decide(&mut lazy, &store, &history, events, alice), expected);
+            assert_eq!(
+                decide(&mut lazy, &store, &history, events, &alice),
+                expected
+            );
         }
         let runtime = eager_instance.lock();
         assert_eq!(runtime.work_counters().derivative_misses, derivative_misses);
@@ -777,9 +838,15 @@ mod tests {
                     &alloc::format!("identity-{principal}"),
                     &alloc::format!("identity-{action}"),
                 );
-                first.get_or_insert(event);
+                first.get_or_insert(event.clone());
                 assert_eq!(
-                    decide(&mut vm, &store, &history, &[event], event),
+                    decide(
+                        &mut vm,
+                        &store,
+                        &history,
+                        core::slice::from_ref(&event),
+                        &event
+                    ),
                     Value::Bool(true)
                 );
             }
@@ -790,7 +857,13 @@ mod tests {
         }
         let first = first.unwrap();
         assert_eq!(
-            decide(&mut vm, &store, &history, &[first], first),
+            decide(
+                &mut vm,
+                &store,
+                &history,
+                core::slice::from_ref(&first),
+                &first
+            ),
             Value::Bool(true)
         );
         let runtime = instance.lock();
@@ -818,11 +891,23 @@ mod tests {
             let matching = event(&store, "identity-0", "read");
             let nonmatching = event(&store, "outside", "read");
             assert_eq!(
-                decide(&mut vm, &store, &history, &[matching], matching),
+                decide(
+                    &mut vm,
+                    &store,
+                    &history,
+                    core::slice::from_ref(&matching),
+                    &matching
+                ),
                 Value::Bool(true)
             );
             assert_eq!(
-                decide(&mut vm, &store, &history, &[nonmatching], nonmatching),
+                decide(
+                    &mut vm,
+                    &store,
+                    &history,
+                    core::slice::from_ref(&nonmatching),
+                    &nonmatching
+                ),
                 Value::Bool(false)
             );
             assert_eq!(
@@ -843,7 +928,7 @@ mod tests {
         let store = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
         let event = event(&store, "alice", "edit");
-        store.append(&history, &[event; 7]).unwrap();
+        store.append(&history, &vec![event; 7]).unwrap();
         let program = program(ANY, "any", 3);
         let mut first = vm(&store, &history, &program);
         let instance = lazy_instance(&first);
@@ -911,7 +996,7 @@ mod tests {
         }));
         let history = store.new_history().unwrap();
         let row = event(&store, "node-test", "node-read");
-        store.append(&history, &[row]).unwrap();
+        store.append(&history, core::slice::from_ref(&row)).unwrap();
         let program = program(
             ANY,
             r#"{principal == "node-test", action == "node-read", resource == "doc"}"#,
@@ -933,10 +1018,7 @@ mod tests {
         assert!(Arc::ptr_eq(&active.instance, &instance));
         assert_eq!(active.cursor.consumed(), 0);
         assert!(instance.lock().cursor_positions().is_empty());
-        assert_eq!(
-            store.history_record(&history).unwrap().read().as_slice(),
-            &[row]
-        );
+        assert_eq!(store.records(&history).unwrap(), vec![row]);
     }
 
     #[test]
@@ -957,7 +1039,13 @@ mod tests {
         for hits in [0, 1] {
             // Replacing the history invalidates its cursor but preserves the successor cache.
             assert_eq!(
-                decide(&mut vm, &store, &history, &[read], read),
+                decide(
+                    &mut vm,
+                    &store,
+                    &history,
+                    core::slice::from_ref(&read),
+                    &read
+                ),
                 Value::Bool(true)
             );
             let runtime = instance.lock();
@@ -995,7 +1083,7 @@ mod tests {
         assert_eq!(empty_instance.lock().cursor_positions()[0].3, 0);
 
         let event = event(&store, "alice", "edit");
-        store.append(&history, &[event; 2]).unwrap();
+        store.append(&history, &vec![event; 2]).unwrap();
         let mut final_vm = vm(&store, &history, &program(ANY, "any", 1));
         let final_instance = lazy_instance(&final_vm);
         assert!(matches!(
@@ -1155,19 +1243,14 @@ mod tests {
         let table = Arc::clone(&vm.history_attachment.as_ref().unwrap().tables[0]);
         let slot = &table.rules[0];
         let two_generations = store.graph_bytes();
-        let losing = RuleRuntime::new_accounted(
-            old.lock().store(),
-            &slot.template,
-            false,
-            &store.meter,
-            &mut RegorusLimits {
-                timer: &mut ExecutionTimer::new(None),
-                store: Some(&store.meter),
-            },
-            &mut ObservationWorld,
-        )
-        .unwrap();
-        let losing = Arc::new(Mutex::new(losing));
+        let losing = store
+            .generation(
+                &slot.template,
+                false,
+                &mut store.limits_for(&mut ExecutionTimer::new(None)),
+                &mut ObservationWorld,
+            )
+            .unwrap();
         let losing_weak = Arc::downgrade(&losing);
         assert_eq!(store.graph_bytes(), two_generations + GRAPH_ARENA_BYTES);
         let selected = slot.replace(&old, losing);
@@ -1198,6 +1281,7 @@ mod tests {
             mlimit: Some(2 * GRAPH_ARENA_BYTES),
             rlimit: None,
         });
+        let history = store.new_history().unwrap();
         let program_a = program(ANY, "any", 1);
         let first = store.table_runtime(&program_a, 0).unwrap();
         assert!(Arc::ptr_eq(
@@ -1212,7 +1296,8 @@ mod tests {
             Err(HistoryError::Limit(LimitError::MemoryLimitExceeded { usage, limit }))
                 if usage == 2 * arena && limit == arena
         ));
-        let meter = store.limiter();
+        // The history keeps the numeric store, and its meter, alive past the wrapper.
+        let meter = Arc::clone(history.0.lock().store());
         drop(store);
         assert_eq!(meter.graph_bytes(), GRAPH_ARENA_BYTES);
         drop(first);
@@ -1236,9 +1321,10 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert!(pinned_weak.upgrade().is_some());
         assert_eq!(store.graph_bytes(), keys + 17 * GRAPH_ARENA_BYTES);
-        store.append(&history, &[event]).unwrap();
-        assert_eq!(store.len(&history).unwrap(), 1);
-        assert_eq!(store.intern(ACTION, "edit").unwrap(), event.component(1));
+        store
+            .append(&history, core::slice::from_ref(&event))
+            .unwrap();
+        assert_eq!(store.records(&history).unwrap(), vec![event]);
         drop(pinned);
         assert!(pinned_weak.upgrade().is_none());
         assert_eq!(store.graph_bytes(), keys + 16 * GRAPH_ARENA_BYTES);
@@ -1249,7 +1335,7 @@ mod tests {
         let store = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
         let event = event(&store, "alice", "edit");
-        store.append(&history, &[event; 2]).unwrap();
+        store.append(&history, &vec![event; 2]).unwrap();
         let mut vm = vm(&store, &history, &program(ANY, "any", 1));
         let instance = lazy_instance(&vm);
         assert!(matches!(
@@ -1289,7 +1375,7 @@ mod tests {
         let mut keys = Vec::new();
         for _ in 0..17 {
             let history = store.new_history().unwrap();
-            keys.push(history.index());
+            keys.push(history.0.lock().id());
             let mut vm = vm(&store, &history, &program);
             assert!(matches!(
                 vm.execute_history_step(0).unwrap(),

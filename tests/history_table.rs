@@ -5,16 +5,13 @@
 use history_semantics::CompiledRule;
 use history_store::{History, Store};
 use history_syntax::{
-    AtomPattern, Comparison, Component, ComponentPattern, Event as _, Head, RegexExpr, Rule,
-    RuleMode, TestExpr,
+    AtomPattern, Comparison, Component, Head, Pattern, RegexExpr, Rule, RuleMode, TestExpr,
+    MAX_ARITY,
 };
 use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
-use junco_core::limits::Unmetered;
-use junco_core::observation::{fail_reservations_after, ObservationWorld};
-use junco_core::reference::{head_matches, Lang};
-use junco_core::{lower_flat, FlatEncoder};
+use junco_core::observation::fail_reservations_after;
 use regorus::languages::history_table::{
-    Event, HistoryError, HistoryHandle, HistoryStore, StoreLimits, ACTION, PRINCIPAL, RESOURCE,
+    HistoryError, HistoryHandle, HistoryStore, Record, StoreLimits, Value as RecordValue,
 };
 use regorus::languages::rego::compiler::{Compiler, CompilerError, HISTORY_BATCH_SIZE};
 use regorus::rvm::program::{
@@ -36,14 +33,12 @@ type Sample = (usize, &'static str, usize);
 /// History rule as Rego source: (`require` | `forbid`, request pattern, language).
 type RuleSource = (&'static str, String, String);
 
-fn event(store: &HistoryStore, principal: &str, action: &str, resource: &str) -> Event {
-    store
-        .event(&[
-            store.intern(PRINCIPAL, principal).unwrap(),
-            store.intern(ACTION, action).unwrap(),
-            store.intern(RESOURCE, resource).unwrap(),
-        ])
-        .unwrap()
+fn event(principal: &str, action: &str, resource: &str) -> Record {
+    Record::new([
+        ("principal", RecordValue::str(principal)),
+        ("action", RecordValue::str(action)),
+        ("resource", RecordValue::str(resource)),
+    ])
 }
 
 struct Fixture {
@@ -55,8 +50,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn sample(&self, e: Sample) -> Event {
-        event(&self.store, &format!("a{}", e.0), e.1, &format!("f{}", e.2))
+    fn sample(&self, e: Sample) -> Record {
+        event(&format!("a{}", e.0), e.1, &format!("f{}", e.2))
     }
 
     fn new(program: &Arc<Program>, mode: ExecutionMode) -> Self {
@@ -83,13 +78,14 @@ impl Fixture {
         self
     }
 
-    fn replace(&self, events: &[Event]) {
+    fn replace(&self, events: &[Record]) {
         self.store.truncate(&self.history, 0).unwrap();
         self.store.append(&self.history, events).unwrap();
     }
 
-    fn decide(&mut self, request: Event) -> Result<Value, VmError> {
-        self.vm.set_history_input(self.history.clone(), request)?;
+    fn decide(&mut self, request: &Record) -> Result<Value, VmError> {
+        self.vm
+            .set_history_input(self.history.clone(), request.clone())?;
         self.vm.execute_entry_point_by_name(self.entry)
     }
 
@@ -195,13 +191,8 @@ fn attachment_admits_each_rule_against_the_owning_store() {
             .all(|rule| rule.source.regexes.len() == 4));
         let mut f =
             Fixture::with_store(&program, MODES[0], limited_store(4)).with_entry("data.t.r0");
-        let read = event(
-            &f.store,
-            "admission-actor",
-            "admission-read",
-            "admission-doc",
-        );
-        assert_eq!(f.decide(read).unwrap(), Value::Bool(true));
+        let read = event("admission-actor", "admission-read", "admission-doc");
+        assert_eq!(f.decide(&read).unwrap(), Value::Bool(true));
 
         let pc = f.vm.get_pc();
         assert!(matches!(
@@ -228,14 +219,16 @@ fn rlimit_admission_charges_nested_normalizers_beyond_stored_regex_entries() {
         let source = &program.history_tables[0].rules[0].source;
         assert_eq!((source.tests.len(), source.regexes.len()), (tests, regexes));
         let mut f = Fixture::with_store(&program, MODES[0], limited_store(cost));
-        let alice = event(&f.store, "alice", "read", "doc");
-        f.store.append(&f.history, &[alice]).unwrap();
+        let alice = event("alice", "read", "doc");
+        f.store
+            .append(&f.history, std::slice::from_ref(&alice))
+            .unwrap();
         let cap = cost - 1;
         assert!(matches!(
             f.vm.attach_history(limited_store(cap)),
             Err(VmError::ResourceLimitExceeded { used, limit, .. }) if used == cap && limit == cap
         ));
-        assert_eq!(f.decide(alice).unwrap(), Value::Undefined);
+        assert_eq!(f.decide(&alice).unwrap(), Value::Undefined);
     }
 }
 
@@ -252,14 +245,9 @@ fn rlimit_zero_rejects_stored_epsilon_but_not_history_mutations() {
             ..
         })
     ));
-    let read = event(
-        &zero,
-        "zero-nodes-actor",
-        "zero-nodes-read",
-        "zero-nodes-doc",
-    );
+    let read = event("zero-nodes-actor", "zero-nodes-read", "zero-nodes-doc");
     let history = zero.new_history().unwrap();
-    zero.append(&history, &[read; 4]).unwrap();
+    zero.append(&history, &vec![read.clone(); 4]).unwrap();
     zero.truncate(&history, 2).unwrap();
     assert_eq!(zero.len(&history).unwrap(), 2);
 }
@@ -270,15 +258,17 @@ fn rlimit_replay_resets_per_event_and_the_six_credit_bound_is_tight() {
     for mode in MODES {
         for (cap, reads) in [(5, 4_097), (6, 1)] {
             let mut f = Fixture::with_store(&program, mode, limited_store(cap));
-            let read = event(&f.store, "replay-actor", "replay-read", "replay-doc");
-            let edit = event(&f.store, "replay-actor", "replay-edit", "replay-doc");
-            let release = event(&f.store, "replay-actor", "replay-release", "replay-doc");
+            let read = event("replay-actor", "replay-read", "replay-doc");
+            let edit = event("replay-actor", "replay-edit", "replay-doc");
+            let release = event("replay-actor", "replay-release", "replay-doc");
             f.store.append(&f.history, &vec![read; reads]).unwrap();
-            assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
+            assert_eq!(f.decide(&release).unwrap(), Value::from(0usize));
             // A read hits the self-loop guard. An edit tests all three atoms in the
             // guard, then all three again to select the successor.
-            f.store.append(&f.history, &[edit]).unwrap();
-            let decision = f.decide(release);
+            f.store
+                .append(&f.history, std::slice::from_ref(&edit))
+                .unwrap();
+            let decision = f.decide(&release);
             if cap == 5 {
                 assert!(matches!(
                     decision,
@@ -305,62 +295,77 @@ fn rlimit_charges_three_key_atoms_even_if_the_successor_is_cached() {
     );
     for mode in MODES {
         let mut f = Fixture::with_store(&program, mode, limited_store(2));
-        let read = event(&f.store, "key-actor", "key-read", "key-doc");
-        let release = event(&f.store, "key-actor", "key-release", "key-doc");
-        f.store.append(&f.history, &[read]).unwrap();
+        let read = event("key-actor", "key-read", "key-doc");
+        let release = event("key-actor", "key-release", "key-doc");
+        f.store
+            .append(&f.history, std::slice::from_ref(&read))
+            .unwrap();
         for strict in [true, false] {
             f.vm.set_strict_builtin_errors(strict);
             // Replaying the same request must not find a cursor published by its failed attempt.
             for _ in 0..2 {
                 assert!(matches!(
-                    f.decide(release),
+                    f.decide(&release),
                     Err(VmError::ResourceLimitExceeded { used: 2, limit: 2, pc })
                         if matches!(program.instructions.get(pc), Some(Instruction::HistoryStep { .. }))
                 ));
             }
             assert_eq!(f.store.len(&f.history).unwrap(), 1);
-            assert_eq!(f.decide(read).unwrap(), Value::Undefined);
+            assert_eq!(f.decide(&read).unwrap(), Value::Undefined);
         }
 
         let mut fits = Fixture::with_store(&program, mode, limited_store(3));
-        fits.store.append(&fits.history, &[read]).unwrap();
-        assert_eq!(fits.decide(release).unwrap(), Value::from(1usize));
+        fits.store
+            .append(&fits.history, std::slice::from_ref(&read))
+            .unwrap();
+        assert_eq!(fits.decide(&release).unwrap(), Value::from(1usize));
     }
 }
 
 #[test]
 fn evicting_evidence_invalidates_pinned_and_cached_grants() {
     let program = table(&[prior_edit_rule("pressure-release", "pressure-edit")], 1);
-    let mut f = Fixture::new(&program, ExecutionMode::Suspendable);
-    let row_bytes = std::mem::size_of::<Event>();
+    // `mlimit` is split evenly between graph and history; long rows let the history half
+    // hold only a few rows while the graph half still fits the table.
+    let doc = format!("pressure-doc{}", "x".repeat(200_000));
+    let read = event("pressure-actor", "pressure-read", &doc);
+    let edit = event("pressure-actor", "pressure-edit", &doc);
+    let release = event("pressure-actor", "pressure-release", &doc);
+    // Mirrors the store's per-record accounting; reads and edits have equal byte lengths.
+    let row_bytes = std::mem::size_of::<history_store::store::Event>()
+        + std::mem::size_of::<Record>()
+        + read
+            .fields()
+            .iter()
+            .map(|(name, value)| {
+                std::mem::size_of::<(String, RecordValue)>()
+                    + name.len()
+                    + match value {
+                        RecordValue::Str(s) => s.len(),
+                        RecordValue::Int(_) => 0,
+                    }
+            })
+            .sum::<usize>();
     let owner = Arc::new(HistoryStore::with_limits(StoreLimits {
         mlimit: Some(16 * row_bytes),
         rlimit: None,
     }));
-    // The small store owns the rows; its unlimited peer pays for the graph and keys.
-    f.history = owner.new_history().unwrap();
-    let read = event(&f.store, "pressure-actor", "pressure-read", "pressure-doc");
-    let edit = event(&f.store, "pressure-actor", "pressure-edit", "pressure-doc");
-    let release = event(
-        &f.store,
-        "pressure-actor",
-        "pressure-release",
-        "pressure-doc",
-    );
-    f.store.append(&f.history, &[edit]).unwrap();
-    assert_eq!(f.decide(release).unwrap(), Value::Undefined);
-    f.store.append(&f.history, &[read; 2]).unwrap();
+    let mut f = Fixture::with_store(&program, ExecutionMode::Suspendable, owner);
+    f.store
+        .append(&f.history, std::slice::from_ref(&edit))
+        .unwrap();
+    assert_eq!(f.decide(&release).unwrap(), Value::Undefined);
+    f.store.append(&f.history, &vec![read.clone(); 2]).unwrap();
     f.vm.set_step_mode(true);
-    f.decide(release).unwrap();
+    f.decide(&release).unwrap();
     let pc = f.run_to_history();
     f.vm.resume(None).unwrap();
     assert_step(&f.vm, pc);
 
     // The retained seven reads still cover the pinned length of three, but not its evidence.
-    f.store.append(&f.history, &[read; 6]).unwrap();
-    assert_eq!(owner.len(&f.history).unwrap(), 7);
-    assert_eq!(owner.history_bytes(), 7 * row_bytes);
-    assert_eq!(f.store.history_bytes(), 0);
+    f.store.append(&f.history, &vec![read.clone(); 6]).unwrap();
+    assert_eq!(f.store.len(&f.history).unwrap(), 7);
+    assert_eq!(f.store.history_bytes(), 7 * row_bytes);
     assert!(matches!(
         finish(&mut f.vm),
         Err(VmError::History {
@@ -372,7 +377,7 @@ fn evicting_evidence_invalidates_pinned_and_cached_grants() {
         })
     ));
     f.vm.set_step_mode(false);
-    assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
+    assert_eq!(f.decide(&release).unwrap(), Value::from(0usize));
 }
 
 #[test]
@@ -380,16 +385,18 @@ fn prior_edit_requires_same_principal_and_resource_without_appending_candidate()
     let program = table(&[prior_edit_rule("release", "edit")], 256);
     for mode in MODES {
         let mut f = Fixture::new(&program, mode);
-        let edit = event(&f.store, "alice", "edit", "doc");
-        let release = event(&f.store, "alice", "release", "doc");
-        let bob = event(&f.store, "bob", "release", "doc");
-        let other = event(&f.store, "alice", "release", "other");
-        assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
-        f.store.append(&f.history, &[edit]).unwrap();
-        assert_eq!(f.decide(release).unwrap(), Value::Undefined);
-        assert_eq!(f.decide(bob).unwrap(), Value::from(0usize));
-        assert_eq!(f.decide(other).unwrap(), Value::from(0usize));
-        assert_eq!(f.decide(edit).unwrap(), Value::Undefined);
+        let edit = event("alice", "edit", "doc");
+        let release = event("alice", "release", "doc");
+        let bob = event("bob", "release", "doc");
+        let other = event("alice", "release", "other");
+        assert_eq!(f.decide(&release).unwrap(), Value::from(0usize));
+        f.store
+            .append(&f.history, std::slice::from_ref(&edit))
+            .unwrap();
+        assert_eq!(f.decide(&release).unwrap(), Value::Undefined);
+        assert_eq!(f.decide(&bob).unwrap(), Value::from(0usize));
+        assert_eq!(f.decide(&other).unwrap(), Value::from(0usize));
+        assert_eq!(f.decide(&edit).unwrap(), Value::Undefined);
         assert_eq!(f.store.len(&f.history).unwrap(), 1);
         // Ordinary repeated execution keeps the staged typed input.
         assert_eq!(
@@ -406,14 +413,18 @@ fn cached_prefixes_preserve_history_revision_and_binding_semantics() {
         let store = Arc::new(HistoryStore::new());
         let mut a = Fixture::with_store(&program, mode, store.clone());
         let mut b = Fixture::with_store(&program, mode, store.clone());
-        let alice_edit = event(&store, "alice", "edit", "doc");
-        let bob_edit = event(&store, "bob", "edit", "doc");
-        let alice_release = event(&store, "alice", "release", "doc");
-        let bob_release = event(&store, "bob", "release", "doc");
-        store.append(&a.history, &[alice_edit]).unwrap();
-        store.append(&b.history, &[bob_edit]).unwrap();
+        let alice_edit = event("alice", "edit", "doc");
+        let bob_edit = event("bob", "edit", "doc");
+        let alice_release = event("alice", "release", "doc");
+        let bob_release = event("bob", "release", "doc");
+        store
+            .append(&a.history, std::slice::from_ref(&alice_edit))
+            .unwrap();
+        store
+            .append(&b.history, std::slice::from_ref(&bob_edit))
+            .unwrap();
 
-        let assert_verdict = |f: &mut Fixture, request: Event, granted: bool| {
+        let assert_verdict = |f: &mut Fixture, request: &Record, granted: bool| {
             let len = f.store.len(&f.history).unwrap();
             assert_eq!(
                 f.decide(request).unwrap(),
@@ -423,71 +434,87 @@ fn cached_prefixes_preserve_history_revision_and_binding_semantics() {
         };
 
         for _ in 0..2 {
-            assert_verdict(&mut a, alice_release, true);
-            assert_verdict(&mut a, bob_release, false);
-            assert_verdict(&mut b, alice_release, false);
-            assert_verdict(&mut b, bob_release, true);
+            assert_verdict(&mut a, &alice_release, true);
+            assert_verdict(&mut a, &bob_release, false);
+            assert_verdict(&mut b, &alice_release, false);
+            assert_verdict(&mut b, &bob_release, true);
         }
 
-        store.append(&b.history, &[alice_edit]).unwrap();
-        assert_verdict(&mut b, alice_release, true);
-        assert_verdict(&mut b, bob_release, true);
+        store
+            .append(&b.history, std::slice::from_ref(&alice_edit))
+            .unwrap();
+        assert_verdict(&mut b, &alice_release, true);
+        assert_verdict(&mut b, &bob_release, true);
 
-        a.replace(&[bob_edit]);
+        a.replace(std::slice::from_ref(&bob_edit));
         assert_eq!(store.len(&a.history).unwrap(), 1);
-        assert_verdict(&mut a, alice_release, false);
-        assert_verdict(&mut a, bob_release, true);
-        assert_verdict(&mut b, alice_release, true);
-        assert_verdict(&mut b, bob_release, true);
+        assert_verdict(&mut a, &alice_release, false);
+        assert_verdict(&mut a, &bob_release, true);
+        assert_verdict(&mut b, &alice_release, true);
+        assert_verdict(&mut b, &bob_release, true);
 
         for _ in 0..17 {
             let mut other = Fixture::with_store(&program, mode, store.clone());
-            store.append(&other.history, &[alice_edit]).unwrap();
-            assert_verdict(&mut other, alice_release, true);
-            assert_verdict(&mut other, bob_release, false);
+            store
+                .append(&other.history, std::slice::from_ref(&alice_edit))
+                .unwrap();
+            assert_verdict(&mut other, &alice_release, true);
+            assert_verdict(&mut other, &bob_release, false);
         }
 
-        assert_verdict(&mut a, alice_release, false);
-        assert_verdict(&mut a, bob_release, true);
-        assert_verdict(&mut b, alice_release, true);
-        assert_verdict(&mut b, bob_release, true);
+        assert_verdict(&mut a, &alice_release, false);
+        assert_verdict(&mut a, &bob_release, true);
+        assert_verdict(&mut b, &alice_release, true);
+        assert_verdict(&mut b, &bob_release, true);
     }
 }
 
 #[test]
-fn wrappers_share_histories_without_sharing_residuals() {
+fn histories_share_one_vm_without_sharing_residuals() {
     let program = table(&[prior_edit_rule("release", "edit")], 1);
     for mode in MODES {
-        let peer = Arc::new(HistoryStore::new());
-        // The VM caches tables in its own wrapper; histories and requests come from `peer`.
         let mut f = Fixture::new(&program, mode);
-        let alice_edit = event(&peer, "alice", "edit", "doc");
-        let bob_edit = event(&peer, "bob", "edit", "doc");
-        let alice_release = event(&peer, "alice", "release", "doc");
-        let bob_release = event(&peer, "bob", "release", "doc");
-        let other_release = event(&peer, "alice", "release", "other");
+        let peer = f.store.clone();
+        let alice_edit = event("alice", "edit", "doc");
+        let bob_edit = event("bob", "edit", "doc");
+        let alice_release = event("alice", "release", "doc");
+        let bob_release = event("bob", "release", "doc");
+        let other_release = event("alice", "release", "other");
         let history = peer.new_history().unwrap();
         let interleaved = peer.new_history().unwrap();
-        let mut decide = |history: &HistoryHandle, request: Event| {
-            f.vm.set_history_input(history.clone(), request).unwrap();
+        // Another store's handle is never staged against this attachment.
+        let foreign = HistoryStore::new().new_history().unwrap();
+        assert!(matches!(
+            f.vm.set_history_input(foreign, alice_release.clone()),
+            Err(VmError::History {
+                source: HistoryError::WrongHistoryOwner,
+                ..
+            })
+        ));
+        let mut decide = |history: &HistoryHandle, request: &Record| {
+            f.vm.set_history_input(history.clone(), request.clone())
+                .unwrap();
             f.vm.execute_entry_point_by_name(f.entry).unwrap()
         };
         let deny = Value::from(0usize);
-        assert_eq!(decide(&history, alice_release), deny);
+        assert_eq!(decide(&history, &alice_release), deny);
         // Equal lengths, revisions and bindings: only the record key separates residuals.
-        peer.append(&history, &[alice_edit]).unwrap();
-        peer.append(&interleaved, &[bob_edit]).unwrap();
+        peer.append(&history, std::slice::from_ref(&alice_edit))
+            .unwrap();
+        peer.append(&interleaved, std::slice::from_ref(&bob_edit))
+            .unwrap();
         for _ in 0..2 {
-            assert_eq!(decide(&history, alice_release), Value::Undefined);
-            assert_eq!(decide(&interleaved, alice_release), deny);
-            assert_eq!(decide(&history, bob_release), deny);
-            assert_eq!(decide(&interleaved, bob_release), Value::Undefined);
-            assert_eq!(decide(&history, other_release), deny);
+            assert_eq!(decide(&history, &alice_release), Value::Undefined);
+            assert_eq!(decide(&interleaved, &alice_release), deny);
+            assert_eq!(decide(&history, &bob_release), deny);
+            assert_eq!(decide(&interleaved, &bob_release), Value::Undefined);
+            assert_eq!(decide(&history, &other_release), deny);
         }
         peer.truncate(&history, 0).unwrap();
-        peer.append(&history, &[bob_edit]).unwrap();
-        assert_eq!(decide(&history, alice_release), deny);
-        assert_eq!(decide(&history, bob_release), Value::Undefined);
+        peer.append(&history, std::slice::from_ref(&bob_edit))
+            .unwrap();
+        assert_eq!(decide(&history, &alice_release), deny);
+        assert_eq!(decide(&history, &bob_release), Value::Undefined);
         assert_eq!(peer.len(&history).unwrap(), 1);
         assert_eq!(peer.len(&interleaved).unwrap(), 1);
     }
@@ -509,34 +536,37 @@ fn approval_must_follow_edit_be_other_actor_and_not_be_stale() {
     let program = table(&[approval_rule()], 256);
     for mode in MODES {
         let mut f = Fixture::new(&program, mode);
-        let edit = event(&f.store, "alice", "edit", "doc");
-        let approve = event(&f.store, "bob", "approve", "doc");
-        let self_approve = event(&f.store, "alice", "approve", "doc");
-        let wrong = event(&f.store, "bob", "approve", "other");
-        let unrelated = event(&f.store, "alice", "edit", "other");
-        let request = event(&f.store, "alice", "release", "doc");
+        let edit = event("alice", "edit", "doc");
+        let approve = event("bob", "approve", "doc");
+        let self_approve = event("alice", "approve", "doc");
+        let wrong = event("bob", "approve", "other");
+        let unrelated = event("alice", "edit", "other");
+        let request = event("alice", "release", "doc");
         for (history, grant) in [
             (vec![], false),
-            (vec![edit], false),
-            (vec![approve, edit], false),
-            (vec![edit, self_approve], false),
-            (vec![edit, wrong], false),
-            (vec![edit, approve], true),
-            (vec![edit, approve, edit], false),
-            (vec![edit, approve, unrelated], true),
-            (vec![edit, approve, edit, approve], true),
+            (vec![edit.clone()], false),
+            (vec![approve.clone(), edit.clone()], false),
+            (vec![edit.clone(), self_approve.clone()], false),
+            (vec![edit.clone(), wrong.clone()], false),
+            (vec![edit.clone(), approve.clone()], true),
+            (vec![edit.clone(), approve.clone(), edit.clone()], false),
+            (vec![edit.clone(), approve.clone(), unrelated.clone()], true),
+            (
+                vec![edit.clone(), approve.clone(), edit.clone(), approve.clone()],
+                true,
+            ),
         ] {
             f.replace(&history);
             assert_eq!(
-                f.decide(request).unwrap(),
+                f.decide(&request).unwrap(),
                 expected((!grant).then_some(0)),
                 "{history:?}"
             );
         }
-        f.replace(&[edit, approve, edit]);
-        assert_eq!(f.decide(request).unwrap(), Value::from(0usize));
+        f.replace(&[edit.clone(), approve.clone(), edit.clone()]);
+        assert_eq!(f.decide(&request).unwrap(), Value::from(0usize));
         f.store.truncate(&f.history, 2).unwrap();
-        assert_eq!(f.decide(request).unwrap(), Value::Undefined);
+        assert_eq!(f.decide(&request).unwrap(), Value::Undefined);
     }
 }
 
@@ -620,7 +650,7 @@ fn lock_table_matches_independent_oracle_in_both_runners() {
             let want = lock_oracle(&history, candidate);
             denials += usize::from(want.is_some());
             assert_eq!(
-                f.decide(request).unwrap(),
+                f.decide(&request).unwrap(),
                 expected(want),
                 "{history:?} {candidate:?}"
             );
@@ -653,14 +683,14 @@ fn incremental_append_truncate_and_repeated_candidates_match_scratch() {
                 _ => {
                     let candidate = rng.event();
                     let request = f.sample(candidate);
-                    let got = f.decide(request).unwrap();
+                    let got = f.decide(&request).unwrap();
                     let mut fresh = Fixture::new(&program, mode);
                     let events: Vec<_> = history.iter().map(|&e| fresh.sample(e)).collect();
                     let fresh_request = fresh.sample(candidate);
                     fresh.replace(&events);
-                    assert_eq!(got, fresh.decide(fresh_request).unwrap());
+                    assert_eq!(got, fresh.decide(&fresh_request).unwrap());
                     assert_eq!(got, expected(lock_oracle(&history, candidate)));
-                    assert_eq!(f.decide(request).unwrap(), got);
+                    assert_eq!(f.decide(&request).unwrap(), got);
                 }
             }
             assert_eq!(f.store.len(&f.history).unwrap(), history.len());
@@ -687,10 +717,10 @@ fn require_forbid_order_returns_first_violated_rule() {
     for mode in MODES {
         for (index, program) in programs.iter().enumerate() {
             let mut f = Fixture::new(program, mode);
-            let request = event(&f.store, "alice", "read", "doc");
-            assert_eq!(f.decide(request).unwrap(), Value::from(index));
+            let request = event("alice", "read", "doc");
+            assert_eq!(f.decide(&request).unwrap(), Value::from(index));
             f.entry = "data.t.allow";
-            assert_eq!(f.decide(request).unwrap(), Value::Undefined);
+            assert_eq!(f.decide(&request).unwrap(), Value::Undefined);
         }
     }
 }
@@ -727,55 +757,9 @@ const VARIABLES: [&str; 3] = ["p", "a", "r"];
 const COORDINATES: [&str; 3] = ["principal", "action", "resource"];
 const ORACLE_REQUEST: &str = r#"{"principal": p, "action": a, "resource": r}"#;
 
-/// Borrowed-string event for the typed-semantics side of the oracle comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct TestEvent<'a> {
-    principal: &'a str,
-    action: &'a str,
-    resource: &'a str,
-}
-
-/// Tagged coordinate of a [`TestEvent`]; constants in rules carry their coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum TestComponent<'a> {
-    Principal(&'a str),
-    Action(&'a str),
-    Resource(&'a str),
-}
-
-impl history_syntax::KeyHash for TestComponent<'_> {
-    fn key_hash(&self) -> u64 {
-        history_syntax::key_hash::hash_via_std(self)
-    }
-}
-
-impl<'a> history_syntax::Event for TestEvent<'a> {
-    type Component = TestComponent<'a>;
-    type Arity = history_syntax::N3;
-
-    fn component(self, index: usize) -> TestComponent<'a> {
-        match index {
-            0 => TestComponent::Principal(self.principal),
-            1 => TestComponent::Action(self.action),
-            _ => TestComponent::Resource(self.resource),
-        }
-    }
-
-    fn coordinate(component: TestComponent<'a>) -> usize {
-        match component {
-            TestComponent::Principal(_) => 0,
-            TestComponent::Action(_) => 1,
-            TestComponent::Resource(_) => 2,
-        }
-    }
-}
-
-fn source_event(word: WordEvent) -> TestEvent<'static> {
-    TestEvent {
-        principal: IDS[word[0]],
-        action: IDS[word[1]],
-        resource: IDS[word[2]],
-    }
+/// Record for the typed-semantics side of the oracle comparison.
+fn source_event(word: WordEvent) -> Record {
+    event(IDS[word[0]], IDS[word[1]], IDS[word[2]])
 }
 
 fn join<T>(children: &[T], separator: &str, render: impl Fn(&T) -> String) -> String {
@@ -787,7 +771,7 @@ fn join<T>(children: &[T], separator: &str, render: impl Fn(&T) -> String) -> St
 }
 
 impl Test {
-    fn owned(&self) -> TestExpr<TestEvent<'static>> {
+    fn owned(&self) -> TestExpr {
         match self {
             Self::Bool(true) => TestExpr::True,
             Self::Bool(false) => TestExpr::False,
@@ -798,10 +782,9 @@ impl Test {
                 literal,
             } => {
                 let pattern = if *variable {
-                    ComponentPattern::variable(VARIABLES[*field])
+                    Pattern::variable(VARIABLES[*field])
                 } else {
-                    // Tag the constant with this coordinate through the authoring event.
-                    ComponentPattern::constant(source_event([*literal; 3]).component(*field))
+                    Pattern::constant(RecordValue::str(IDS[*literal]))
                 };
                 TestExpr::Atom {
                     comparison: if *unequal {
@@ -809,7 +792,7 @@ impl Test {
                     } else {
                         Comparison::Eq
                     },
-                    pattern: AtomPattern::new(Component(u8::try_from(*field).unwrap()), pattern),
+                    pattern: AtomPattern::new(COORDINATES[*field], pattern),
                 }
             }
             Self::And(children) => TestExpr::And(children.iter().map(Self::owned).collect()),
@@ -858,7 +841,7 @@ impl Test {
 }
 
 impl Regex {
-    fn owned(&self) -> RegexExpr<TestEvent<'static>> {
+    fn owned(&self) -> RegexExpr {
         match self {
             Self::Empty => RegexExpr::Empty,
             Self::All => RegexExpr::All,
@@ -1064,92 +1047,40 @@ fn mode_name(mode: RuleMode) -> &'static str {
     }
 }
 
-fn oracle_head(action: Option<&'static str>) -> Head<TestEvent<'static>> {
+fn oracle_head(action: Option<&'static str>) -> Head {
     Head::new([
-        ComponentPattern::variable("p"),
-        action.map_or_else(
-            || ComponentPattern::variable("a"),
-            |action| ComponentPattern::constant(TestComponent::Action(action)),
+        ("principal", Pattern::variable("p")),
+        (
+            "action",
+            action.map_or_else(
+                || Pattern::variable("a"),
+                |action| Pattern::constant(RecordValue::str(action)),
+            ),
         ),
-        ComponentPattern::variable("r"),
+        ("resource", Pattern::variable("r")),
     ])
-}
-
-/// Interns portable constants exactly as `RegoVM::attach_history` does.
-struct StoreEncoder<'a>(&'a HistoryStore);
-
-impl FlatEncoder<String> for StoreEncoder<'_> {
-    fn encode(&mut self, field: Component, value: &String) -> Result<u64, HistoryError> {
-        self.0.intern(field, value)
-    }
-}
-
-/// Whether the rule holds according to the unverified `junco_core::reference` evaluator.
-fn reference_holds(
-    pair: &FlatPair<u64>,
-    mode: RuleMode,
-    request: &[u64],
-    events: &[[u64; 3]],
-) -> bool {
-    if !head_matches(&pair.head, request) {
-        return true;
-    }
-    let mut lang = Lang::inflate(pair, &mut Unmetered).unwrap();
-    for event in events {
-        lang = lang.step(pair, event, request, &mut Unmetered).unwrap();
-    }
-    lang.nullable() == (mode == RuleMode::Require)
 }
 
 #[test]
 fn exhaustive_typed_words_match_split_oracle_and_concrete_derivatives() {
     let (corpus, alphabet, words) = oracle_corpus_and_words();
-    let store = HistoryStore::new();
-    let slots = [["id1"; 3], ["id2"; 3], ["id1", "id2", "id1"]].map(|[p, a, r]| {
-        [
-            store.intern(PRINCIPAL, p).unwrap(),
-            store.intern(ACTION, a).unwrap(),
-            store.intern(RESOURCE, r).unwrap(),
-        ]
-    });
     for regex in corpus {
         let base = table(&[rule("require", ORACLE_REQUEST, &regex.rego())], 256);
-        let source = &base.history_tables[0].rules[0];
-        let pair = lower_flat(
-            &source.source,
-            &mut StoreEncoder(&store),
-            &mut Unmetered,
-            &mut ObservationWorld,
-        )
-        .unwrap();
-        for binding in [[1, 1, 1], [2, 2, 2]] {
-            for word in &words {
-                let events: Vec<_> = word
-                    .iter()
-                    .map(|e| slots[alphabet.iter().position(|a| a == e).unwrap()])
-                    .collect();
-                assert_eq!(
-                    reference_holds(&pair, source.mode, &slots[binding[0] - 1], &events),
-                    regex.accepts(word, &binding),
-                    "reference evaluator: {regex:?} {word:?} {binding:?}"
-                );
-            }
-        }
         for batch_size in BATCHES {
             let program = with_batch(&base, batch_size);
             for mode in MODES {
                 let mut f = Fixture::new(&program, mode);
                 let ids = [
-                    event(&f.store, "id1", "id1", "id1"),
-                    event(&f.store, "id2", "id2", "id2"),
-                    event(&f.store, "id1", "id2", "id1"),
+                    event("id1", "id1", "id1"),
+                    event("id2", "id2", "id2"),
+                    event("id1", "id2", "id1"),
                 ];
                 for binding in [[1, 1, 1], [2, 2, 2]] {
-                    let request = ids[binding[0] - 1];
+                    let request = &ids[binding[0] - 1];
                     for word in &words {
                         let events: Vec<_> = word
                             .iter()
-                            .map(|e| ids[alphabet.iter().position(|a| a == e).unwrap()])
+                            .map(|e| ids[alphabet.iter().position(|a| a == e).unwrap()].clone())
                             .collect();
                         f.replace(&events);
                         let want = regex.accepts(word, &binding);
@@ -1180,8 +1111,8 @@ fn assert_shared_decision(
     regex: &Regex,
     mode: RuleMode,
     fixture: &mut Fixture,
-    compiled: &mut CompiledRule<TestEvent<'static>>,
-    history: &History<TestEvent<'static>>,
+    compiled: &mut CompiledRule,
+    history: &History,
     word: &[WordEvent],
     binding: WordEvent,
 ) {
@@ -1191,7 +1122,6 @@ fn assert_shared_decision(
         RuleMode::Forbid => inside,
     };
     let request = event(
-        &fixture.store,
         &format!("id{}", binding[0]),
         &format!("id{}", binding[1]),
         &format!("id{}", binding[2]),
@@ -1205,7 +1135,7 @@ fn assert_shared_decision(
             "typed semantics: {regex:?} {word:?} {binding:?} {mode:?}"
         );
         assert_eq!(
-            fixture.decide(request).unwrap(),
+            fixture.decide(&request).unwrap(),
             Value::Bool(!violation),
             "Rego history rule: {regex:?} {word:?} {binding:?} {mode:?}"
         );
@@ -1229,7 +1159,7 @@ fn typed_semantics_and_rego_history_rules_agree() {
                     // The rule's own Boolean: `first`/`allow` composition is covered elsewhere.
                     let mut fixture =
                         Fixture::new(&program, execution_mode).with_entry("data.t.r0");
-                    let store = Arc::new(Store::new().unwrap());
+                    let store = Arc::new(Store::new(MAX_ARITY).unwrap());
                     let mut compiled = CompiledRule::new(
                         store.clone(),
                         Rule::new(rule_mode, oracle_head(None), regex.owned()),
@@ -1240,7 +1170,6 @@ fn typed_semantics_and_rego_history_rules_agree() {
                         .iter()
                         .map(|e| {
                             event(
-                                &fixture.store,
                                 &format!("id{}", e[0]),
                                 &format!("id{}", e[1]),
                                 &format!("id{}", e[2]),
@@ -1266,7 +1195,8 @@ fn typed_semantics_and_rego_history_rules_agree() {
                                     .store
                                     .append(
                                         &fixture.history,
-                                        &[ids[alphabet.iter().position(|a| a == e).unwrap()]],
+                                        &[ids[alphabet.iter().position(|a| a == e).unwrap()]
+                                            .clone()],
                                     )
                                     .unwrap();
                             }
@@ -1298,7 +1228,7 @@ fn typed_semantics_and_rego_history_rules_agree() {
                                 history.push(source_event(alphabet[replacement])).unwrap();
                                 fixture
                                     .store
-                                    .append(&fixture.history, &[ids[replacement]])
+                                    .append(&fixture.history, &[ids[replacement].clone()])
                                     .unwrap();
                                 let mut replaced = prefix.to_vec();
                                 replaced.push(alphabet[replacement]);
@@ -1342,7 +1272,7 @@ fn typed_semantics_and_rego_history_rules_agree() {
             let program = with_batch(&base, batch_size);
             for execution_mode in MODES {
                 let mut fixture = Fixture::new(&program, execution_mode);
-                let store = Arc::new(Store::new().unwrap());
+                let store = Arc::new(Store::new(MAX_ARITY).unwrap());
                 let mut compiled = CompiledRule::new(
                     store.clone(),
                     Rule::new(rule_mode, oracle_head(Some(IDS[1])), regex.owned()),
@@ -1354,10 +1284,13 @@ fn typed_semantics_and_rego_history_rules_agree() {
                     history.truncate(0).unwrap();
                     for e in word {
                         history.push(source_event(e)).unwrap();
-                        let recorded = event(&fixture.store, "id1", "id1", "id1");
-                        fixture.store.append(&fixture.history, &[recorded]).unwrap();
+                        let recorded = event("id1", "id1", "id1");
+                        fixture
+                            .store
+                            .append(&fixture.history, std::slice::from_ref(&recorded))
+                            .unwrap();
                     }
-                    let mismatch = event(&fixture.store, "id1", "id2", "id1");
+                    let mismatch = event("id1", "id2", "id1");
                     for _ in 0..2 {
                         assert_eq!(
                             compiled
@@ -1365,7 +1298,7 @@ fn typed_semantics_and_rego_history_rules_agree() {
                                 .unwrap(),
                             None
                         );
-                        assert_eq!(fixture.decide(mismatch).unwrap(), Value::Undefined);
+                        assert_eq!(fixture.decide(&mismatch).unwrap(), Value::Undefined);
                         assert_eq!(fixture.store.len(&fixture.history).unwrap(), history.len());
                     }
                 }
@@ -1374,7 +1307,7 @@ fn typed_semantics_and_rego_history_rules_agree() {
     }
 }
 
-fn assert_flat_epsilon_language(source: FlatPair<String>, nodes: usize, edges: usize) {
+fn assert_flat_epsilon_language(source: FlatPair<RecordValue>, nodes: usize, edges: usize) {
     source.validate().unwrap();
     let assert_shape = |program: &Program| {
         let stored = &program.history_tables[0].rules[0].source;
@@ -1411,13 +1344,16 @@ fn assert_flat_epsilon_language(source: FlatPair<String>, nodes: usize, edges: u
             let restored = Arc::new(restored);
             for mode in MODES {
                 let mut fixture = Fixture::new(&restored, mode);
-                let probe = event(&fixture.store, "alice", "read", "doc");
+                let probe = event("alice", "read", "doc");
                 for _ in 0..2 {
-                    assert_eq!(fixture.decide(probe).unwrap(), Value::Undefined);
+                    assert_eq!(fixture.decide(&probe).unwrap(), Value::Undefined);
                 }
-                fixture.store.append(&fixture.history, &[probe]).unwrap();
+                fixture
+                    .store
+                    .append(&fixture.history, std::slice::from_ref(&probe))
+                    .unwrap();
                 for _ in 0..2 {
-                    assert_eq!(fixture.decide(probe).unwrap(), Value::from(0usize));
+                    assert_eq!(fixture.decide(&probe).unwrap(), Value::from(0usize));
                     assert_eq!(fixture.store.len(&fixture.history).unwrap(), 1);
                 }
                 assert_shape(&restored);
@@ -1537,19 +1473,19 @@ fn batch_edges_repeat_one_pc_and_charge_every_dispatch() {
         (1..)
             .find(|&limit| {
                 let mut f = Fixture::new(&program, mode).with_entry("data.t.r0");
-                let read = event(&f.store, "alice", "read", "doc");
+                let read = event("alice", "read", "doc");
                 f.vm.set_max_instructions(limit);
-                f.decide(read).is_ok()
+                f.decide(&read).is_ok()
             })
             .unwrap()
     });
     for len in [0usize, 1, 2, 3, 4, 6, 7] {
         let batches = len.div_ceil(3).max(1);
         let mut f = Fixture::new(&program, ExecutionMode::Suspendable).with_entry("data.t.r0");
-        let read = event(&f.store, "alice", "read", "doc");
-        f.replace(&vec![read; len]);
+        let read = event("alice", "read", "doc");
+        f.replace(&vec![read.clone(); len]);
         f.vm.set_step_mode(true);
-        f.decide(read).unwrap();
+        f.decide(&read).unwrap();
         assert_eq!(f.run_to_history(), step);
         for index in 0..batches {
             assert_step(&f.vm, step);
@@ -1562,15 +1498,15 @@ fn batch_edges_repeat_one_pc_and_charge_every_dispatch() {
         assert_eq!(finish(&mut f.vm).unwrap(), Value::Bool(true));
         for (mode, base) in MODES.into_iter().zip(bases) {
             let mut limited = Fixture::new(&program, mode).with_entry("data.t.r0");
-            let read = event(&limited.store, "alice", "read", "doc");
-            limited.replace(&vec![read; len]);
+            let read = event("alice", "read", "doc");
+            limited.replace(&vec![read.clone(); len]);
             limited.vm.set_max_instructions(base + batches - 2);
             assert!(matches!(
-                limited.decide(read),
+                limited.decide(&read),
                 Err(VmError::InstructionLimitExceeded { .. })
             ));
             limited.vm.set_max_instructions(base + batches - 1);
-            assert_eq!(limited.decide(read).unwrap(), Value::Bool(true));
+            assert_eq!(limited.decide(&read).unwrap(), Value::Bool(true));
         }
     }
 }
@@ -1579,16 +1515,16 @@ fn batch_edges_repeat_one_pc_and_charge_every_dispatch() {
 fn nullable_intermediate_prefix_cannot_grant_before_rejecting_suffix() {
     for mode in MODES {
         let mut f = Fixture::new(&read_star(1), mode);
-        let read = event(&f.store, "alice", "read", "doc");
-        let edit = event(&f.store, "alice", "edit", "doc");
-        f.replace(&[read, edit]);
+        let read = event("alice", "read", "doc");
+        let edit = event("alice", "edit", "doc");
+        f.replace(&[read.clone(), edit.clone()]);
         if mode == ExecutionMode::Suspendable {
             f.vm.set_step_mode(true);
-            f.decide(read).unwrap();
+            f.decide(&read).unwrap();
             f.run_to_history();
             assert_eq!(finish(&mut f.vm).unwrap(), Value::from(0usize));
         } else {
-            assert_eq!(f.decide(read).unwrap(), Value::from(0usize));
+            assert_eq!(f.decide(&read).unwrap(), Value::from(0usize));
         }
     }
 }
@@ -1596,19 +1532,21 @@ fn nullable_intermediate_prefix_cannot_grant_before_rejecting_suffix() {
 #[test]
 fn append_after_snapshot_is_excluded_but_fresh_decision_includes_it() {
     let mut f = Fixture::new(&read_star(3), ExecutionMode::Suspendable);
-    let read = event(&f.store, "alice", "read", "doc");
-    let edit = event(&f.store, "alice", "edit", "doc");
-    f.replace(&[read; 4]);
+    let read = event("alice", "read", "doc");
+    let edit = event("alice", "edit", "doc");
+    f.replace(&vec![read.clone(); 4]);
     f.vm.set_step_mode(true);
-    f.decide(read).unwrap();
+    f.decide(&read).unwrap();
     let step = f.run_to_history();
     // The first dispatch pins the decision's prefix.
     f.vm.resume(None).unwrap();
     assert_step(&f.vm, step);
-    f.store.append(&f.history, &[edit]).unwrap();
+    f.store
+        .append(&f.history, std::slice::from_ref(&edit))
+        .unwrap();
     assert_eq!(finish(&mut f.vm).unwrap(), Value::Undefined);
     f.vm.set_step_mode(false);
-    assert_eq!(f.decide(read).unwrap(), Value::from(0usize));
+    assert_eq!(f.decide(&read).unwrap(), Value::from(0usize));
 }
 
 #[test]
@@ -1621,36 +1559,40 @@ fn newer_shared_cache_prefix_cannot_seed_an_older_decision_target() {
         1,
     );
     let mut old = Fixture::new(&program, ExecutionMode::Suspendable);
-    let read = event(&old.store, "alice", "read", "doc");
-    let edit = event(&old.store, "alice", "edit", "doc");
-    old.replace(&[read; 3]);
+    let read = event("alice", "read", "doc");
+    let edit = event("alice", "edit", "doc");
+    old.replace(&vec![read.clone(); 3]);
     old.vm.set_step_mode(true);
-    old.decide(read).unwrap();
+    old.decide(&read).unwrap();
     old.run_to_history();
     // The first dispatch pins the decision's prefix.
     old.vm.resume(None).unwrap();
-    old.store.append(&old.history, &[edit]).unwrap();
+    old.store
+        .append(&old.history, std::slice::from_ref(&edit))
+        .unwrap();
     let mut newer = RegoVM::new();
     newer.load_program(program);
     newer.attach_history(old.store.clone()).unwrap();
-    newer.set_history_input(old.history.clone(), read).unwrap();
+    newer
+        .set_history_input(old.history.clone(), read.clone())
+        .unwrap();
     assert_eq!(
         newer.execute_entry_point_by_name("data.t.first").unwrap(),
         Value::from(1usize)
     );
     assert_eq!(finish(&mut old.vm).unwrap(), Value::Undefined);
     old.vm.set_step_mode(false);
-    assert_eq!(old.decide(read).unwrap(), Value::from(1usize));
+    assert_eq!(old.decide(&read).unwrap(), Value::from(1usize));
 }
 
 #[test]
 fn truncate_reappend_invalidates_batch_and_both_terminal_boundaries() {
     for resumes in 0..3 {
         let mut f = Fixture::new(&read_star(3), ExecutionMode::Suspendable);
-        let read = event(&f.store, "alice", "read", "doc");
-        f.replace(&[read; 4]);
+        let read = event("alice", "read", "doc");
+        f.replace(&vec![read.clone(); 4]);
         f.vm.set_step_mode(true);
-        f.decide(read).unwrap();
+        f.decide(&read).unwrap();
         f.run_to_history();
         // The first dispatch pins revision 0; later resumes finish the step and leave it.
         for _ in 0..resumes {
@@ -1659,7 +1601,7 @@ fn truncate_reappend_invalidates_batch_and_both_terminal_boundaries() {
         assert_step(&f.vm, step_pc(&f.program) + usize::from(resumes == 2));
         // Preserve length and bytes: only the revision can detect this rewrite.
         f.store.truncate(&f.history, 0).unwrap();
-        f.store.append(&f.history, &[read; 4]).unwrap();
+        f.store.append(&f.history, &vec![read.clone(); 4]).unwrap();
         assert!(matches!(
             finish(&mut f.vm),
             Err(VmError::History {
@@ -1675,19 +1617,19 @@ fn truncate_reappend_invalidates_batch_and_both_terminal_boundaries() {
             ExecutionState::Completed { .. }
         ));
         f.vm.set_step_mode(false);
-        assert_eq!(f.decide(read).unwrap(), Value::Undefined);
+        assert_eq!(f.decide(&read).unwrap(), Value::Undefined);
     }
 }
 
 #[test]
 fn suspended_execution_rejects_restaging_and_reattachment() {
     let mut f = Fixture::new(&read_star(1), ExecutionMode::Suspendable);
-    let read = event(&f.store, "alice", "read", "doc");
-    f.replace(&[read; 3]);
+    let read = event("alice", "read", "doc");
+    f.replace(&vec![read.clone(); 3]);
     f.vm.set_step_mode(true);
-    f.decide(read).unwrap();
+    f.decide(&read).unwrap();
     assert!(matches!(
-        f.vm.set_history_input(f.history.clone(), read),
+        f.vm.set_history_input(f.history.clone(), read.clone()),
         Err(VmError::HistoryExecutionActive { .. })
     ));
     assert!(matches!(
@@ -1705,14 +1647,15 @@ fn suspended_execution_rejects_restaging_and_reattachment() {
 fn load_program_cancels_suspension_and_drops_typed_context_not_shared_history() {
     let program = read_star(1);
     let mut f = Fixture::new(&program, ExecutionMode::Suspendable);
-    let read = event(&f.store, "alice", "read", "doc");
-    f.replace(&[read; 3]);
+    let read = event("alice", "read", "doc");
+    f.replace(&vec![read.clone(); 3]);
     let mut peer = RegoVM::new();
     peer.load_program(program.clone());
     peer.attach_history(f.store.clone()).unwrap();
-    peer.set_history_input(f.history.clone(), read).unwrap();
+    peer.set_history_input(f.history.clone(), read.clone())
+        .unwrap();
     f.vm.set_step_mode(true);
-    f.decide(read).unwrap();
+    f.decide(&read).unwrap();
     f.run_to_history();
     f.vm.resume(None).unwrap();
     f.vm.load_program(program);
@@ -1731,7 +1674,8 @@ fn load_program_cancels_suspension_and_drops_typed_context_not_shared_history() 
         f.vm.execute_entry_point_by_name("data.t.first"),
         Err(VmError::HistoryContextMissing { .. })
     ));
-    f.vm.set_history_input(f.history.clone(), read).unwrap();
+    f.vm.set_history_input(f.history.clone(), read.clone())
+        .unwrap();
     assert_eq!(
         f.vm.execute_entry_point_by_name("data.t.first").unwrap(),
         Value::Undefined
@@ -1744,47 +1688,46 @@ fn load_program_cancels_suspension_and_drops_typed_context_not_shared_history() 
 }
 
 #[test]
-fn staging_requires_attachment_and_each_domain_membership() {
+fn staging_requires_attachment_owner_and_consistent_field_types() {
     let program = read_star(256);
     let store = Arc::new(HistoryStore::new());
     let peer = Arc::new(HistoryStore::new());
-    let history = peer.new_history().unwrap();
-    let own = event(&peer, "alice", "read", "doc");
-    // Typed views encode through dictionaries the byte domains never contain.
-    let typed =
-        History::from_events(Arc::new(Store::new().unwrap()), [source_event([0; 3])]).unwrap();
-    let other = typed.numeric().as_slice()[0];
+    let history = store.new_history().unwrap();
+    let own = event("alice", "read", "doc");
     let mut vm = RegoVM::new();
     vm.load_program(program);
     assert!(matches!(
-        vm.set_history_input(history.clone(), own),
+        vm.set_history_input(history.clone(), own.clone()),
         Err(VmError::HistoryContextMissing { .. })
     ));
     vm.attach_history(store.clone()).unwrap();
-    // Wrappers share one process-wide store, so a peer's handle and identities stage.
-    vm.set_history_input(history.clone(), own).unwrap();
-    // Event fields are private: each typed-only coordinate is rejected while building.
-    for index in 0..3 {
-        let mut slots = [own.component(0), own.component(1), own.component(2)];
-        slots[index] = other.component(index);
-        assert!(matches!(
-            peer.event(&slots),
-            Err(HistoryError::UnknownId {
-                domain: "component",
-                ..
-            })
-        ));
-    }
+    vm.set_history_input(history.clone(), own.clone()).unwrap();
     assert!(matches!(
-        vm.set_history_input(history.clone(), other),
+        vm.set_history_input(peer.new_history().unwrap(), own.clone()),
         Err(VmError::History {
-            source: HistoryError::UnknownId {
-                domain: "component",
-                ..
-            },
+            source: HistoryError::WrongHistoryOwner,
             ..
         })
     ));
+    // The rule constant fixed `action` as a string field.
+    let typed = Record::new([
+        ("principal", RecordValue::str("alice")),
+        ("action", RecordValue::int(1)),
+        ("resource", RecordValue::str("doc")),
+    ]);
+    assert!(matches!(
+        vm.set_history_input(history.clone(), typed.clone()),
+        Err(VmError::History {
+            source: HistoryError::FieldType { ref field, .. },
+            ..
+        }) if field == "action"
+    ));
+    // A conflicting batch appends nothing.
+    assert!(matches!(
+        store.append(&history, &[own.clone(), typed]),
+        Err(HistoryError::FieldType { .. })
+    ));
+    assert_eq!(store.len(&history).unwrap(), 0);
     // Failed requests leave the previously staged input intact.
     assert_eq!(
         vm.execute_entry_point_by_name("data.t.first").unwrap(),
@@ -1807,9 +1750,9 @@ fn zero_batch_is_rejected_before_head_mismatch_shortcut() {
                 .unwrap_err()
                 .contains("zero batch_size"));
             let mut f = Fixture::new(&program, mode);
-            let request = event(&f.store, "alice", "read", "doc");
+            let request = event("alice", "read", "doc");
             assert!(matches!(
-                f.decide(request),
+                f.decide(&request),
                 Err(VmError::InvalidHistoryBatchSize { batch_size: 0, .. })
             ));
         }
@@ -1824,10 +1767,10 @@ fn current_binary_and_json_reintern_constants_in_fresh_store() {
         table(&[prior_edit_rule(&release, &edit)], 256)
     };
     let mut original = Fixture::new(&program, ExecutionMode::RunToCompletion);
-    let old_edit = event(&original.store, "alice", "edit", "doc");
-    let old_request = event(&original.store, "alice", "release", "doc");
-    original.replace(&[old_edit]);
-    assert_eq!(original.decide(old_request).unwrap(), Value::Undefined);
+    let old_edit = event("alice", "edit", "doc");
+    let old_request = event("alice", "release", "doc");
+    original.replace(std::slice::from_ref(&old_edit));
+    assert_eq!(original.decide(&old_request).unwrap(), Value::Undefined);
     let bytes = program.serialize_binary().unwrap();
     assert_eq!(Program::SERIALIZATION_VERSION, 7);
     assert_eq!(&bytes[4..8], &7u32.to_le_bytes());
@@ -1838,17 +1781,14 @@ fn current_binary_and_json_reintern_constants_in_fresh_store() {
     let json_program = Program::deserialize_json(&program.serialize_json().unwrap()).unwrap();
     for restored in [binary, json_program] {
         let store = Arc::new(HistoryStore::new());
-        let edit = event(&store, "alice", "edit", "doc");
-        let request = event(&store, "alice", "release", "doc");
-        // Wrappers share process-wide identities: restored byte constants reintern to them.
-        assert_eq!(edit, old_edit);
-        assert_eq!(request, old_request);
+        let edit = event("alice", "edit", "doc");
+        let request = event("alice", "release", "doc");
         let mut f = Fixture::with_store(&Arc::new(restored), ExecutionMode::RunToCompletion, store);
-        assert_eq!(f.decide(request).unwrap(), Value::from(0usize));
-        f.replace(&[edit]);
-        assert_eq!(f.decide(request).unwrap(), Value::Undefined);
-        let other = event(&f.store, "bob", "release", "doc");
-        assert_eq!(f.decide(other).unwrap(), Value::from(0usize));
+        assert_eq!(f.decide(&request).unwrap(), Value::from(0usize));
+        f.replace(std::slice::from_ref(&edit));
+        assert_eq!(f.decide(&request).unwrap(), Value::Undefined);
+        let other = event("bob", "release", "doc");
+        assert_eq!(f.decide(&other).unwrap(), Value::from(0usize));
     }
     assert_eq!(std::mem::size_of::<Instruction>(), 6);
 }
@@ -1888,15 +1828,15 @@ fn malformed_source_nodes_variables_and_indexes_are_rejected() {
     invalid.push(p);
     let mut p = base.clone();
     p.history_tables[0].rules[0].source.tests = vec![FlatTest::Atom {
-        field: PRINCIPAL,
-        term: FlatTerm::Variable(RESOURCE),
+        field: Component(1),
+        term: FlatTerm::Variable(Component(2)),
         positive: true,
     }];
     invalid.push(p);
     let mut p = base.clone();
     p.history_tables[0].rules[0].source.tests = vec![FlatTest::Atom {
-        field: ACTION,
-        term: FlatTerm::Variable(ACTION),
+        field: Component(0),
+        term: FlatTerm::Variable(Component(0)),
         positive: true,
     }];
     invalid.push(p); // Action is Constant in the head, not Bind.
@@ -1933,14 +1873,14 @@ fn malformed_source_nodes_variables_and_indexes_are_rejected() {
             .is_err();
         let store = Arc::new(HistoryStore::new());
         let history = store.new_history().unwrap();
-        let request = event(&store, "alice", "release", "doc");
+        let request = event("alice", "release", "doc");
         let mut vm = RegoVM::new();
         vm.load_program(Arc::new(program));
         if invalid_source {
             assert!(vm.attach_history(store).is_err());
         } else {
             vm.attach_history(store).unwrap();
-            vm.set_history_input(history, request).unwrap();
+            vm.set_history_input(history, request.clone()).unwrap();
             assert!(matches!(
                 vm.execute_entry_point_by_name("data.t.first"),
                 Err(VmError::InvalidHistoryStepParams { .. }
@@ -1971,21 +1911,17 @@ fn history_rule_error(call: &str) -> String {
 fn malformed_history_rules_report_compile_errors() {
     for (call, message) in [
         (
-            r#"require({"actor": a}, any)"#,
+            r#"require({1: a}, any)"#,
             "request pattern must be an object",
         ),
         (r#"require([], any)"#, "request pattern must be an object"),
         (
             r#"require({"action": "a", "action": "b"}, any)"#,
-            "duplicate request coordinate",
+            "duplicate request field `action`",
         ),
         (
-            r#"require({"principal": action}, any)"#,
-            "shadows the coordinate name",
-        ),
-        (
-            r#"require({"principal": 1}, any)"#,
-            "must be a string constant or a variable",
+            r#"require({"principal": [1]}, any)"#,
+            "must be a string or integer constant or a variable",
         ),
         (
             r#"require({}, [any, {action < "x"}])"#,
@@ -2009,7 +1945,7 @@ fn malformed_history_rules_report_compile_errors() {
         ),
         (
             r#"require({}, {principal == action})"#,
-            "comparison term must be",
+            "not bound by the head",
         ),
         (
             r#"require({"action": "release", "principal": x}, {resource == x})"#,
@@ -2024,6 +1960,18 @@ fn malformed_history_rules_report_compile_errors() {
         assert!(error.contains(message), "{call}: {error}");
     }
 
+    // Field names are arbitrary and integer constants are allowed.
+    for request in [
+        r#"{"actor": a}"#,
+        r#"{"principal": action}"#,
+        r#"{"principal": 1}"#,
+    ] {
+        program(
+            &rego_module(&format!("r0 := history.require({request}, any)\n")),
+            &["data.t.r0"],
+        );
+    }
+
     // A failed reservation leaves nothing behind: the same source then compiles and decides.
     let rule = prior_edit_rule("release", "edit");
     let call = format!("require({}, {})", rule.1, rule.2);
@@ -2031,12 +1979,15 @@ fn malformed_history_rules_report_compile_errors() {
     let error = history_rule_error(&call);
     assert!(error.contains("invalid history rule"), "{error}");
     drop(failing);
-    let mut f = Fixture::new(&table(&[rule], 256), ExecutionMode::RunToCompletion);
-    let edit = event(&f.store, "alice", "edit", "doc");
-    let release = event(&f.store, "alice", "release", "doc");
-    assert_eq!(f.decide(release).unwrap(), Value::from(0usize));
-    f.replace(&[edit]);
-    assert_eq!(f.decide(release).unwrap(), Value::Undefined);
+    let mut f = Fixture::new(
+        &table(std::slice::from_ref(&rule), 256),
+        ExecutionMode::RunToCompletion,
+    );
+    let edit = event("alice", "edit", "doc");
+    let release = event("alice", "release", "doc");
+    assert_eq!(f.decide(&release).unwrap(), Value::from(0usize));
+    f.replace(std::slice::from_ref(&edit));
+    assert_eq!(f.decide(&release).unwrap(), Value::Undefined);
 }
 
 #[test]
@@ -2074,12 +2025,12 @@ fn concurrent_vms_share_identities_and_fixed_prefix_without_sharing_candidates()
     );
     let store = Arc::new(HistoryStore::new());
     let history = store.new_history().unwrap();
-    let alice = event(&store, "alice", "read", "doc");
-    let bob = event(&store, "bob", "read", "doc");
-    store.append(&history, &[alice; 3]).unwrap();
+    let alice = event("alice", "read", "doc");
+    let bob = event("bob", "read", "doc");
+    store.append(&history, &vec![alice.clone(); 3]).unwrap();
     let ready = Arc::new(Barrier::new(3));
     let appended = Arc::new(Barrier::new(3));
-    let threads: Vec<_> = [alice, bob]
+    let threads: Vec<_> = [alice, bob.clone()]
         .into_iter()
         .map(|request| {
             let store = store.clone();
@@ -2088,13 +2039,12 @@ fn concurrent_vms_share_identities_and_fixed_prefix_without_sharing_candidates()
             let ready = ready.clone();
             let appended = appended.clone();
             std::thread::spawn(move || {
-                assert_eq!(event(&store, "alice", "read", "doc"), alice);
                 let mut vm = RegoVM::new();
                 vm.load_program(program.clone());
                 vm.set_execution_mode(ExecutionMode::Suspendable);
                 vm.set_step_mode(true);
                 vm.attach_history(store.clone()).unwrap();
-                vm.set_history_input(history, request).unwrap();
+                vm.set_history_input(history, request.clone()).unwrap();
                 vm.execute_entry_point_by_name("data.t.first").unwrap();
                 run_to_history(&mut vm, &program);
                 // The first dispatch pins the decision's prefix.
@@ -2109,7 +2059,7 @@ fn concurrent_vms_share_identities_and_fixed_prefix_without_sharing_candidates()
         })
         .collect();
     ready.wait();
-    store.append(&history, &[bob]).unwrap();
+    store.append(&history, std::slice::from_ref(&bob)).unwrap();
     appended.wait();
     for worker in threads {
         let (request, first, fresh) = worker.join().unwrap();
@@ -2122,11 +2072,11 @@ fn concurrent_vms_share_identities_and_fixed_prefix_without_sharing_candidates()
 #[test]
 fn decision_captures_history_at_its_first_history_step() {
     let mut f = Fixture::new(&read_star(1), ExecutionMode::Suspendable);
-    let read = event(&f.store, "alice", "read", "doc");
-    let edit = event(&f.store, "alice", "edit", "doc");
-    f.replace(&[read]);
+    let read = event("alice", "read", "doc");
+    let edit = event("alice", "edit", "doc");
+    f.replace(std::slice::from_ref(&read));
     f.vm.set_step_mode(true);
-    f.decide(read).unwrap();
+    f.decide(&read).unwrap();
     // Stop on the RuleInit just before the first HistoryStep: ordinary Rego
     // instructions ran, no history dispatch has, so this append is captured.
     while !matches!(
@@ -2139,7 +2089,9 @@ fn decision_captures_history_at_its_first_history_step() {
         f.program.instructions.get(f.vm.get_pc()),
         Some(Instruction::RuleInit { .. })
     ));
-    f.store.append(&f.history, &[edit]).unwrap();
+    f.store
+        .append(&f.history, std::slice::from_ref(&edit))
+        .unwrap();
     assert_eq!(finish(&mut f.vm).unwrap(), Value::from(0usize));
 }
 
@@ -2150,8 +2102,8 @@ fn concurrent_rewrite_invalidates_both_pinned_decisions() {
     let program = read_star(1);
     let store = Arc::new(HistoryStore::new());
     let history = store.new_history().unwrap();
-    let read = event(&store, "alice", "read", "doc");
-    store.append(&history, &[read; 3]).unwrap();
+    let read = event("alice", "read", "doc");
+    store.append(&history, &vec![read.clone(); 3]).unwrap();
     let paused = Arc::new(Barrier::new(3));
     let rewritten = Arc::new(Barrier::new(3));
     let workers: Vec<_> = (0..2)
@@ -2161,13 +2113,14 @@ fn concurrent_rewrite_invalidates_both_pinned_decisions() {
             let program = program.clone();
             let paused = paused.clone();
             let rewritten = rewritten.clone();
+            let read = read.clone();
             std::thread::spawn(move || {
                 let mut vm = RegoVM::new();
                 vm.load_program(program.clone());
                 vm.set_execution_mode(ExecutionMode::Suspendable);
                 vm.set_step_mode(true);
                 vm.attach_history(store).unwrap();
-                vm.set_history_input(history, read).unwrap();
+                vm.set_history_input(history, read.clone()).unwrap();
                 vm.execute_entry_point_by_name("data.t.first").unwrap();
                 run_to_history(&mut vm, &program);
                 // The first dispatch pins revision 0.
@@ -2189,7 +2142,7 @@ fn concurrent_rewrite_invalidates_both_pinned_decisions() {
         .collect();
     paused.wait();
     store.truncate(&history, 0).unwrap();
-    store.append(&history, &[read; 3]).unwrap();
+    store.append(&history, &vec![read.clone(); 3]).unwrap();
     rewritten.wait();
     for worker in workers {
         worker.join().unwrap();
@@ -2208,13 +2161,13 @@ fn fixed_head_compares_all_three_exact_byte_identities() {
     );
     for mode in MODES {
         let mut f = Fixture::new(&program, mode);
-        let exact = event(&f.store, "alice/\0é", "edit", "doc/é");
-        let other_principal = event(&f.store, "alice/\0e\u{301}", "edit", "doc/é");
-        let other_action = event(&f.store, "alice/\0é", "Edit", "doc/é");
-        let other_resource = event(&f.store, "alice/\0é", "edit", "doc//é");
-        assert_eq!(f.decide(exact).unwrap(), Value::from(0usize));
+        let exact = event("alice/\0é", "edit", "doc/é");
+        let other_principal = event("alice/\0e\u{301}", "edit", "doc/é");
+        let other_action = event("alice/\0é", "Edit", "doc/é");
+        let other_resource = event("alice/\0é", "edit", "doc//é");
+        assert_eq!(f.decide(&exact).unwrap(), Value::from(0usize));
         for request in [other_principal, other_action, other_resource] {
-            assert_eq!(f.decide(request).unwrap(), Value::Undefined);
+            assert_eq!(f.decide(&request).unwrap(), Value::Undefined);
         }
     }
 }
@@ -2265,15 +2218,16 @@ fn approvals_program() -> Arc<Program> {
 fn assert_approvals(program: &Arc<Program>, mode: ExecutionMode) {
     let store = Arc::new(HistoryStore::new());
     let history = store.new_history().unwrap();
-    let e = |principal, action| event(&store, principal, action, "doc");
+    let e = |principal, action| event(principal, action, "doc");
     let mut vm = RegoVM::new();
     vm.load_program(program.clone());
     vm.set_execution_mode(mode);
     vm.attach_history(store.clone()).unwrap();
-    let mut eval = |events: &[Event], request: Event, rule: &str| {
+    let mut eval = |events: &[Record], request: &Record, rule: &str| {
         store.truncate(&history, 0).unwrap();
         store.append(&history, events).unwrap();
-        vm.set_history_input(history.clone(), request).unwrap();
+        vm.set_history_input(history.clone(), request.clone())
+            .unwrap();
         vm.execute_entry_point_by_name(&format!("data.approvals.{rule}"))
             .unwrap()
     };
@@ -2287,52 +2241,83 @@ fn assert_approvals(program: &Arc<Program>, mode: ExecutionMode) {
     };
     let (alice_release, alice_edit) = (e("alice", "release"), e("alice", "edit"));
     assert_eq!(
-        eval(&[alice_edit], alice_release, "allow"),
+        eval(std::slice::from_ref(&alice_edit), &alice_release, "allow"),
         Value::Bool(true)
     );
-    assert!(messages(eval(&[alice_edit], alice_release, "deny")).is_empty());
+    assert!(messages(eval(
+        std::slice::from_ref(&alice_edit),
+        &alice_release,
+        "deny"
+    ))
+    .is_empty());
     let bob_edit = e("bob", "edit");
-    assert_eq!(eval(&[bob_edit], alice_release, "allow"), Value::Undefined);
     assert_eq!(
-        messages(eval(&[bob_edit], alice_release, "deny")),
+        eval(std::slice::from_ref(&bob_edit), &alice_release, "allow"),
+        Value::Undefined
+    );
+    assert_eq!(
+        messages(eval(
+            std::slice::from_ref(&bob_edit),
+            &alice_release,
+            "deny"
+        )),
         ["release requires a prior edit by the same actor"]
     );
     let (lock, remove) = (e("alice", "lock"), e("alice", "remove"));
-    assert_eq!(eval(&[lock], remove, "allow"), Value::Undefined);
     assert_eq!(
-        messages(eval(&[lock], remove, "deny")),
+        eval(std::slice::from_ref(&lock), &remove, "allow"),
+        Value::Undefined
+    );
+    assert_eq!(
+        messages(eval(std::slice::from_ref(&lock), &remove, "deny")),
         ["locked resources cannot be removed"]
     );
     let submit = e("alice", "submit");
     assert_eq!(
-        eval(&[submit], e("bob", "approve"), "approve_by_other"),
+        eval(
+            std::slice::from_ref(&submit),
+            &e("bob", "approve"),
+            "approve_by_other"
+        ),
         Value::Bool(true)
     );
     assert_eq!(
-        eval(&[submit], e("alice", "approve"), "approve_by_other"),
+        eval(
+            std::slice::from_ref(&submit),
+            &e("alice", "approve"),
+            "approve_by_other"
+        ),
         Value::Bool(false)
     );
     let (create, read) = (e("alice", "create"), e("alice", "read"));
     assert_eq!(
-        eval(&[], create, "first_action_is_create"),
+        eval(&[], &create, "first_action_is_create"),
         Value::Bool(true)
     );
     assert_eq!(
-        eval(&[read], create, "first_action_is_create"),
+        eval(
+            std::slice::from_ref(&read),
+            &create,
+            "first_action_is_create"
+        ),
         Value::Bool(false)
     );
     let audit = e("alice", "audit");
     assert_eq!(
-        eval(&[read, read], audit, "only_reads_so_far"),
+        eval(&[read.clone(), read.clone()], &audit, "only_reads_so_far"),
         Value::Bool(true)
     );
     assert_eq!(
-        eval(&[read, alice_edit], audit, "only_reads_so_far"),
+        eval(
+            &[read.clone(), alice_edit.clone()],
+            &audit,
+            "only_reads_so_far"
+        ),
         Value::Bool(false)
     );
     // Longer than one batch: the step repeats inside the rule frame.
     let long = vec![alice_edit; 600];
-    assert_eq!(eval(&long, alice_release, "allow"), Value::Bool(true));
+    assert_eq!(eval(&long, &alice_release, "allow"), Value::Bool(true));
 }
 
 #[test]
@@ -2385,22 +2370,25 @@ fn rego_module(body: &str) -> String {
     format!("package t\nimport rego.v1\n{body}")
 }
 
-fn prior_edit_source() -> FlatPair<String> {
+fn prior_edit_source() -> FlatPair<RecordValue> {
+    // Fields are sorted (action, principal, resource) and the head is padded to MAX_ARITY.
+    let mut head = vec![
+        FlatHead::Constant(RecordValue::str("release")),
+        FlatHead::Bind,
+        FlatHead::Bind,
+    ];
+    head.resize(MAX_ARITY, FlatHead::Any);
     FlatPair {
-        head: vec![
-            FlatHead::Bind,
-            FlatHead::Constant("release".to_owned()),
-            FlatHead::Bind,
-        ],
+        head,
         tests: vec![
             FlatTest::Atom {
-                field: Component(0),
-                term: FlatTerm::Variable(Component(0)),
+                field: Component(1),
+                term: FlatTerm::Variable(Component(1)),
                 positive: true,
             },
             FlatTest::Atom {
-                field: Component(1),
-                term: FlatTerm::Constant("edit".to_owned()),
+                field: Component(0),
+                term: FlatTerm::Constant(RecordValue::str("edit")),
                 positive: true,
             },
             FlatTest::Atom {
@@ -2451,6 +2439,7 @@ fn rego_history_rules_lower_to_one_table_and_history_step() {
     let rules = &program.history_tables[0].rules;
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].mode, RuleMode::Require);
+    assert_eq!(rules[0].fields, ["action", "principal", "resource"]);
     assert_eq!(rules[0].source, prior_edit_source());
     let steps = &program.instruction_data.history_step_params;
     assert_eq!(steps.len(), 1);

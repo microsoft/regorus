@@ -2420,23 +2420,28 @@ pub mod verify {
     }
 
     pub proof fn lemma_test_primitive_code(t: model::Test, c: history_syntax::Component, v: nat)
-        ensures test_primitives(t).contains(model::Primitive::Eq(c, model::GTerm::Constant(v)))
+        ensures crate::verify::refinement::encoding::atom_has_code(test_primitives(t), c, v)
             == crate::verify::refinement::encoding::test_mentions(t, c, v),
         decreases t,
     {
         reveal_with_fuel(test_primitives, 1);
-        reveal_with_fuel(crate::verify::refinement::encoding::test_mentions, 1);
+        reveal_with_fuel(crate::verify::refinement::encoding::test_mentions, 2);
         reveal(crate::verify::refinement::encoding::test_mention_child);
-        let p = model::Primitive::Eq(c, model::GTerm::Constant(v));
         match t {
             model::Test::And(cs) => {
+                let p = model::Primitive::Eq(c, model::GTerm::Constant(v));
+                let z = model::Primitive::Eq(c, model::GTerm::Absent);
                 lemma_test_primitive_prefix(t, cs.len(), p);
+                lemma_test_primitive_prefix(t, cs.len(), z);
                 assert forall|i: int| #![trigger cs[i]] 0 <= i < cs.len() implies
-                    test_primitives(cs[i]).contains(p) == crate::verify::refinement::encoding::test_mentions(cs[i], c, v) by {
+                    crate::verify::refinement::encoding::atom_has_code(test_primitives(cs[i]), c, v)
+                        == crate::verify::refinement::encoding::test_mentions(cs[i], c, v) by {
                     lemma_test_primitive_code(cs[i], c, v);
                 }
-                if test_primitives(t).contains(p) {
-                    let i = choose|i: int| 0 <= i < cs.len() && test_primitives(cs[i]).contains(p);
+                if crate::verify::refinement::encoding::atom_has_code(test_primitives(t), c, v) {
+                    let a = if test_primitives(t).contains(p) { p } else { z };
+                    lemma_test_primitive_prefix(t, cs.len(), a);
+                    let i = choose|i: int| 0 <= i < cs.len() && test_primitives(cs[i]).contains(a);
                     lemma_test_primitive_code(cs[i], c, v);
                     assert(crate::verify::refinement::encoding::test_mention_child(t, i) == Some(cs[i]));
                     assert(exists|j: int| #![trigger crate::verify::refinement::encoding::test_mention_child(t, j)]
@@ -2445,18 +2450,26 @@ pub mod verify {
                 if crate::verify::refinement::encoding::test_mentions(t, c, v) {
                     let i = choose|i: int| #![trigger crate::verify::refinement::encoding::test_mention_child(t, i)]
                         0 <= i < cs.len() && crate::verify::refinement::encoding::test_mentions(cs[i], c, v);
-                    lemma_test_primitive_code(cs[i], c, v);
-                    assert(test_primitives(cs[i]).contains(p));
+                    let a = if test_primitives(cs[i]).contains(p) { p } else { z };
+                    assert(test_primitives(cs[i]).contains(a));
+                    lemma_test_primitive_prefix(t, cs.len(), a);
+                    assert(exists|j: int| 0 <= j < cs.len() && test_primitives(cs[j]).contains(a));
                 }
             },
             model::Test::Or(cs) => {
+                let p = model::Primitive::Eq(c, model::GTerm::Constant(v));
+                let z = model::Primitive::Eq(c, model::GTerm::Absent);
                 lemma_test_primitive_prefix(t, cs.len(), p);
+                lemma_test_primitive_prefix(t, cs.len(), z);
                 assert forall|i: int| #![trigger cs[i]] 0 <= i < cs.len() implies
-                    test_primitives(cs[i]).contains(p) == crate::verify::refinement::encoding::test_mentions(cs[i], c, v) by {
+                    crate::verify::refinement::encoding::atom_has_code(test_primitives(cs[i]), c, v)
+                        == crate::verify::refinement::encoding::test_mentions(cs[i], c, v) by {
                     lemma_test_primitive_code(cs[i], c, v);
                 }
-                if test_primitives(t).contains(p) {
-                    let i = choose|i: int| 0 <= i < cs.len() && test_primitives(cs[i]).contains(p);
+                if crate::verify::refinement::encoding::atom_has_code(test_primitives(t), c, v) {
+                    let a = if test_primitives(t).contains(p) { p } else { z };
+                    lemma_test_primitive_prefix(t, cs.len(), a);
+                    let i = choose|i: int| 0 <= i < cs.len() && test_primitives(cs[i]).contains(a);
                     lemma_test_primitive_code(cs[i], c, v);
                     assert(crate::verify::refinement::encoding::test_mention_child(t, i) == Some(cs[i]));
                     assert(exists|j: int| #![trigger crate::verify::refinement::encoding::test_mention_child(t, j)]
@@ -2465,8 +2478,10 @@ pub mod verify {
                 if crate::verify::refinement::encoding::test_mentions(t, c, v) {
                     let i = choose|i: int| #![trigger crate::verify::refinement::encoding::test_mention_child(t, i)]
                         0 <= i < cs.len() && crate::verify::refinement::encoding::test_mentions(cs[i], c, v);
-                    lemma_test_primitive_code(cs[i], c, v);
-                    assert(test_primitives(cs[i]).contains(p));
+                    let a = if test_primitives(cs[i]).contains(p) { p } else { z };
+                    assert(test_primitives(cs[i]).contains(a));
+                    lemma_test_primitive_prefix(t, cs.len(), a);
+                    assert(exists|j: int| 0 <= j < cs.len() && test_primitives(cs[j]).contains(a));
                 }
             },
             _ => {},
@@ -2474,7 +2489,7 @@ pub mod verify {
     }
 
     pub proof fn lemma_regex_primitive_code(r: language::Regex<model::Test>, c: history_syntax::Component, v: nat)
-        ensures regex_primitives(r).contains(model::Primitive::Eq(c, model::GTerm::Constant(v)))
+        ensures crate::verify::refinement::encoding::atom_has_code(regex_primitives(r), c, v)
             == crate::verify::refinement::encoding::regex_mentions(r, c, v),
         decreases r,
     {
@@ -2482,6 +2497,7 @@ pub mod verify {
         reveal_with_fuel(crate::verify::refinement::encoding::regex_mentions, 2);
         reveal(crate::verify::refinement::encoding::regex_mention_child);
         let p = model::Primitive::Eq(c, model::GTerm::Constant(v));
+        let z = model::Primitive::Eq(c, model::GTerm::Absent);
         match r {
             language::Regex::Test(t) => { lemma_test_primitive_code(t, c, v); },
             language::Regex::Star(b) | language::Regex::Not(b) => {
@@ -2489,13 +2505,16 @@ pub mod verify {
             },
             language::Regex::Union(cs) | language::Regex::Intersect(cs) | language::Regex::Concat(cs) => {
                 lemma_regex_primitive_prefix(r, cs.len(), p);
+                lemma_regex_primitive_prefix(r, cs.len(), z);
                 assert forall|i: int| 0 <= i < cs.len() implies
-                    regex_primitives(cs[i]).contains(p)
+                    crate::verify::refinement::encoding::atom_has_code(regex_primitives(cs[i]), c, v)
                         == crate::verify::refinement::encoding::regex_mentions(cs[i], c, v) by {
                     lemma_regex_primitive_code(cs[i], c, v);
                 }
-                if regex_primitives(r).contains(p) {
-                    let i = choose|i: int| 0 <= i < cs.len() && regex_primitives(cs[i]).contains(p);
+                if crate::verify::refinement::encoding::atom_has_code(regex_primitives(r), c, v) {
+                    let a = if regex_primitives(r).contains(p) { p } else { z };
+                    lemma_regex_primitive_prefix(r, cs.len(), a);
+                    let i = choose|i: int| 0 <= i < cs.len() && regex_primitives(cs[i]).contains(a);
                     lemma_regex_primitive_code(cs[i], c, v);
                     assert(crate::verify::refinement::encoding::regex_mentions(cs[i], c, v));
                     assert(crate::verify::refinement::encoding::regex_mention_child(r, i) == Some(cs[i]));
@@ -2506,7 +2525,10 @@ pub mod verify {
                 if crate::verify::refinement::encoding::regex_mentions(r, c, v) {
                     let i = choose|i: int| 0 <= i < cs.len() && crate::verify::refinement::encoding::regex_mentions(cs[i], c, v);
                     lemma_regex_primitive_code(cs[i], c, v);
-                    assert(regex_primitives(regex_kids(r)[i]).contains(p));
+                    let a = if regex_primitives(cs[i]).contains(p) { p } else { z };
+                    assert(regex_primitives(regex_kids(r)[i]).contains(a));
+                    lemma_regex_primitive_prefix(r, cs.len(), a);
+                    assert(exists|j: int| 0 <= j < cs.len() && regex_primitives(regex_kids(r)[j]).contains(a));
                 }
             },
             _ => {},
@@ -2947,6 +2969,8 @@ pub mod verify {
                             assert forall|p: model::Primitive| regex_primitives(r).contains(p) implies allowed.contains(p) by {
                                 lemma_regex_primitive_prefix(xs.last(), cs.len(), p);
                                 assert(regex_primitives(cs[i]).contains(p));
+                                assert(regex_kids(xs.last())[i] == r);
+                                assert(regex_primitives(regex_kids(xs.last())[i]).contains(p));
                                 assert(exists|j: int| 0 <= j < cs.len() && regex_primitives(regex_kids(xs.last())[j]).contains(p));
                                 assert(regex_primitives(xs.last()).contains(p));
                             }

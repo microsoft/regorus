@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 #![cfg(feature = "rvm")]
 
-use history_syntax::{Component, RuleMode};
+use history_syntax::{Component, RuleMode, Value, MAX_ARITY};
 use junco_core::flat::{FlatHead, FlatPair, FlatRegex, FlatTerm, FlatTest};
-use regorus::rvm::program::{DeserializationResult, Program};
+use regorus::rvm::program::{DeserializationResult, HistoryTableRule, Program};
 use serde_json::{json, Value as Json};
 
 // Rego compiler output for `r0 := history.require({"action": "release", "principal": actor,
@@ -27,24 +27,28 @@ fn fixture() -> Program {
 #[test]
 fn v7_fixtures_preserve_bytes_schema_and_topology() {
     assert_eq!(Program::SERIALIZATION_VERSION, 7);
-    assert_eq!(BINARY.len(), 434);
-    assert_eq!(JSON.len(), 4409);
+    assert_eq!(BINARY.len(), 468);
+    assert_eq!(JSON.len(), 4717);
     assert_eq!(&BINARY[4..8], &7u32.to_le_bytes());
     let expected = FlatPair {
-        head: vec![
+        // Fields are sorted by name; unnamed coordinates up to MAX_ARITY stay unconstrained.
+        head: [
+            FlatHead::Constant(Value::str("release")),
             FlatHead::Bind,
-            FlatHead::Constant("release".to_owned()),
             FlatHead::Bind,
-        ],
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(FlatHead::Any, MAX_ARITY - 3))
+        .collect(),
         tests: vec![
             FlatTest::Atom {
-                field: Component(0),
-                term: FlatTerm::Variable(Component(0)),
+                field: Component(1),
+                term: FlatTerm::Variable(Component(1)),
                 positive: true,
             },
             FlatTest::Atom {
-                field: Component(1),
-                term: FlatTerm::Constant("edit".to_owned()),
+                field: Component(0),
+                term: FlatTerm::Constant(Value::str("edit")),
                 positive: true,
             },
             FlatTest::Atom {
@@ -67,6 +71,7 @@ fn v7_fixtures_preserve_bytes_schema_and_topology() {
         assert_eq!(program.history_tables[0].rules.len(), 1);
         let rule = &program.history_tables[0].rules[0];
         assert_eq!(rule.mode, RuleMode::Require);
+        assert_eq!(rule.fields, ["action", "principal", "resource"]);
         assert_eq!(rule.source, expected);
         let step = &program.instruction_data.history_step_params[0];
         assert_eq!(
@@ -78,11 +83,14 @@ fn v7_fixtures_preserve_bytes_schema_and_topology() {
         let schema: Json = serde_json::from_str(&program.serialize_json().unwrap()).unwrap();
         assert_eq!(
             schema["history_tables"][0]["rules"][0],
-            json!({"mode": "Require", "source": {
-                "head": ["Bind", {"Constant": "release"}, "Bind"],
+            json!({"mode": "Require", "fields": ["action", "principal", "resource"], "source": {
+                "head": [
+                    {"Constant": {"Str": "release"}}, "Bind", "Bind",
+                    "Any", "Any", "Any", "Any", "Any"
+                ],
                 "tests": [
-                    {"Atom": {"field": 0, "term": {"Variable": 0}, "positive": true}},
-                    {"Atom": {"field": 1, "term": {"Constant": "edit"}, "positive": true}},
+                    {"Atom": {"field": 1, "term": {"Variable": 1}, "positive": true}},
+                    {"Atom": {"field": 0, "term": {"Constant": {"Str": "edit"}}, "positive": true}},
                     {"Atom": {"field": 2, "term": {"Variable": 2}, "positive": true}},
                     {"And": [0, 1, 2]}
                 ],
@@ -117,7 +125,7 @@ fn unchecked_json(program: &Program) -> String {
     document.to_string()
 }
 
-fn pair(tests: Vec<FlatTest<String>>, regexes: Vec<FlatRegex>, root: u32) -> FlatPair<String> {
+fn pair(tests: Vec<FlatTest<Value>>, regexes: Vec<FlatRegex>, root: u32) -> FlatPair<Value> {
     FlatPair {
         head: vec![FlatHead::Bind, FlatHead::Any, FlatHead::Bind],
         tests,
@@ -226,8 +234,27 @@ fn untrusted_artifacts_reject_invalid_sources_without_history_runtime() {
                 root: 0,
             },
         ),
+        (
+            "head arity above maximum",
+            FlatPair {
+                head: vec![FlatHead::Any; MAX_ARITY + 1],
+                tests: vec![],
+                regexes: vec![FlatRegex::All],
+                root: 0,
+            },
+        ),
     ];
-    let mut invalid = cases.to_vec();
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let fields = names(&["action", "principal", "resource"]);
+    let mut invalid: Vec<_> = cases
+        .into_iter()
+        .map(|(name, source)| (name, fields.clone(), source))
+        .collect();
     let mut constant_head = pair(
         vec![FlatTest::Atom {
             field: Component(0),
@@ -237,10 +264,40 @@ fn untrusted_artifacts_reject_invalid_sources_without_history_runtime() {
         vec![FlatRegex::Test(0)],
         0,
     );
-    constant_head.head[0] = FlatHead::Constant("alice".to_owned());
-    invalid.push(("unbound constant head", constant_head));
-    for (name, source) in invalid {
+    constant_head.head[0] = FlatHead::Constant(Value::str("alice"));
+    invalid.push(("unbound constant head", fields.clone(), constant_head));
+    // Structurally valid sources whose coordinates do not match the named fields.
+    let any = pair(vec![], vec![FlatRegex::All], 0);
+    invalid.push((
+        "duplicate field name",
+        names(&["action", "action", "resource"]),
+        any.clone(),
+    ));
+    invalid.push((
+        "more fields than head coordinates",
+        names(&["action", "principal", "resource", "amount"]),
+        any.clone(),
+    ));
+    invalid.push(("bound unnamed field", names(&["action", "principal"]), any));
+    let mut unnamed_test = pair(
+        vec![FlatTest::Atom {
+            field: Component(2),
+            term: FlatTerm::Constant(Value::str("doc")),
+            positive: true,
+        }],
+        vec![FlatRegex::Test(0)],
+        0,
+    );
+    unnamed_test.head[2] = FlatHead::Any;
+    unnamed_test.validate().unwrap();
+    invalid.push((
+        "test on unnamed field",
+        names(&["action", "principal"]),
+        unnamed_test,
+    ));
+    for (name, fields, source) in invalid {
         let mut program = fixture();
+        program.history_tables[0].rules[0].fields = fields;
         program.history_tables[0].rules[0].source = source;
         assert!(program.validate_limits().is_err(), "{name}");
         assert!(program.serialize_json().is_err(), "{name}");
@@ -319,9 +376,13 @@ fn canonical_enum_discriminants_and_atom_fields_keep_v7_order() {
             u8::try_from(index).unwrap()
         );
     }
-    for (index, term) in [FlatTerm::Constant("x"), FlatTerm::Variable(Component(0))]
-        .iter()
-        .enumerate()
+    for (index, term) in [
+        FlatTerm::Constant("x"),
+        FlatTerm::Variable(Component(0)),
+        FlatTerm::Absent,
+    ]
+    .iter()
+    .enumerate()
     {
         assert_eq!(
             postcard::to_allocvec(term).unwrap()[0],
@@ -339,9 +400,30 @@ fn canonical_enum_discriminants_and_atom_fields_keep_v7_order() {
     }
     assert_eq!(postcard::to_allocvec(&RuleMode::Require).unwrap(), [0]);
     assert_eq!(postcard::to_allocvec(&RuleMode::Forbid).unwrap(), [1]);
+    // Str, then Int as a zigzag varint.
+    assert_eq!(
+        postcard::to_allocvec(&Value::str("x")).unwrap(),
+        [0, 1, b'x']
+    );
+    assert_eq!(postcard::to_allocvec(&Value::int(-1)).unwrap(), [1, 1]);
+    // Mode, then field names, then the source.
+    let rule = HistoryTableRule {
+        mode: RuleMode::Forbid,
+        fields: vec!["a".to_owned()],
+        source: FlatPair {
+            head: vec![FlatHead::Any],
+            tests: vec![],
+            regexes: vec![FlatRegex::All],
+            root: 0,
+        },
+    };
+    assert_eq!(
+        postcard::to_allocvec(&rule).unwrap(),
+        [1, 1, 1, b'a', 1, 0, 0, 1, 1, 0]
+    );
     let atom = FlatTest::Atom {
         field: Component(2),
-        term: FlatTerm::<String>::Variable(Component(2)),
+        term: FlatTerm::<Value>::Variable(Component(2)),
         positive: true,
     };
     // Atom discriminant, field, term discriminant, variable coordinate, polarity.

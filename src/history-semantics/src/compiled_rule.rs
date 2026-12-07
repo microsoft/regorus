@@ -1,53 +1,47 @@
 //! Store-bound owned DSL compilation and retained numeric decisions.
 
-use crate::runtime::RuleRuntime;
+use crate::runtime::{MatchBudget, RuleRuntime, match_rlimit};
 use alloc::sync::Arc;
 use history_store::history::History;
 #[cfg(verus_keep_ghost)]
 use history_store::history::StoredHistory;
-use history_store::typed::Store;
-use history_syntax::Event;
-use history_syntax::syntax::{Rule, RuleMode};
+use history_store::record::Store;
+use history_store::record::verify::{Snapshot, Transaction};
+use history_store::store::Event as NumericEvent;
+use history_syntax::Record;
+use history_syntax::syntax::{RegexExpr, Rule, RuleMode};
 use junco_core::errors::{CompileError, HistoryError};
 use junco_core::flat::FlatPair;
-use junco_core::flatten::flatten_rule;
 use junco_core::limits::Limits;
-#[cfg(test)]
-use junco_core::limits::Unmetered;
 use junco_core::observation::ObservationWorld;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::verify::typed_decision as decision;
+use crate::verify::record_decision as decision;
 #[cfg(verus_keep_ghost)]
 use history_store::history::verify as raw;
 #[cfg(verus_keep_ghost)]
-use history_store::typed::verify as books;
+use history_store::record::verify as books;
 #[cfg(verus_keep_ghost)]
 use junco_core::spec::semantics as dsl;
 #[cfg(verus_keep_ghost)]
 use junco_core::verify::{
     encoding, flatten as source,
     history_specs::{no_invariant_compile_failure, no_invariant_failure},
+    record_language as language,
 };
 #[cfg(verus_keep_ghost)]
 use verify::*;
 
-#[cfg(verus_keep_ghost)]
-verus! {
-broadcast use {vstd::std_specs::vec::group_vec_axioms, vstd::seq::group_seq_lemmas,
-    junco_core::kernel::verify::group_kernel_views};
-/// The result retains a structural witness, not an assumed language equivalence.
-pub(crate) open spec fn compiled_source<E: Event>(
-    rule: Rule<E>, mode: RuleMode, numeric: FlatPair<u64>,
-    maps: encoding::Codebook<E::Component>, eq: encoding::Equality<E::Component>,
-    domain: encoding::Domain<E::Component>,
-) -> bool {
-    mode == rule.mode && exists|flat: junco_core::flat::FlatRule<E::Component>|
-        source::flattened::<E>(rule, flat)
-            && encoding::lowering(flat.source, numeric, maps, eq)
-            && encoding::constants_in_domain(flat.source, domain)
-}
+/// Report the warning on stderr when available; no matching decision depends on it.
+#[verus_verify(external_body)]
+fn warn_match_cost(tail: &RegexExpr) {
+    #[cfg(feature = "std")]
+    std::eprintln!(
+        "warning: Given rlimit is less than the potential cost of checking regex {tail:?}, this could fail at runtime"
+    );
+    #[cfg(not(feature = "std"))]
+    let _ = tail;
 }
 
 #[cfg(verus_keep_ghost)]
@@ -62,22 +56,22 @@ pub mod verify {
         pub(crate) registration: books::HistoryRegistration,
     }
 
-    pub open(crate) spec fn source_rule<E: Event>(compiled: CompiledRule<E>) -> Rule<E> {
+    pub open(crate) spec fn source_rule(compiled: CompiledRule) -> Rule {
         compiled.source@
     }
 
     /// Native store owner retained by this compiled rule.
-    pub open(crate) spec fn compiled_store<E: Event>(compiled: CompiledRule<E>) -> Arc<Store<E>> {
+    pub open(crate) spec fn compiled_store(compiled: CompiledRule) -> Arc<Store> {
         compiled.store
     }
 
     /// Encoding witnesses are retained without exposing their representation.
-    pub closed spec fn compiled_maps_frame<E: Event>(before: CompiledRule<E>, after: CompiledRule<E>) -> bool {
-        after.maps@ == before.maps@
+    pub closed spec fn compiled_snapshot_frame(before: CompiledRule, after: CompiledRule) -> bool {
+        compiled_snapshot(after) == compiled_snapshot(before)
     }
 
     /// A failed decision retains the committed numeric cursor cache.
-    pub closed spec fn compiled_cursor_frame<E: Event>(before: CompiledRule<E>, after: CompiledRule<E>) -> bool {
+    pub open(crate) spec fn compiled_cursor_frame(before: CompiledRule, after: CompiledRule) -> bool {
         after.runtime.cursors@ == before.runtime.cursors@
     }
 
@@ -116,39 +110,44 @@ pub mod verify {
         crate::runtime::verify::lemma_snapshot_compatible_intro(snapshots.insert(key, events), key.0, key.1, events);
     }
 
-    pub open(crate) spec fn compiled_wf<E: Event>(compiled: CompiledRule<E>) -> bool {
-        books::store_wf(*compiled.store)
-            && junco_core::flat::verify::structural_wf(compiled.template)
-            && decision::runtime_represents(compiled.template, compiled.runtime)
-            && observations_wf(books::registry_id(&compiled.store),
-                compiled.runtime.snapshots@, compiled.observations@)
-            && (junco_core::spec::hypotheses::event_obligations::<E>() ==> books::maps_wf::<E>(compiled.maps@)
-                && books::snapshot_published::<E>(books::registry_id(&compiled.store), compiled.maps@)
-                && compiled_source::<E>(compiled.source@, compiled.mode, compiled.template,
-                    compiled.maps@, source::component_equality::<E>(), books::domain::<E>()))
+    pub open(crate) spec fn compiled_snapshot(compiled: CompiledRule) -> Snapshot { compiled.snapshot@ }
+
+    pub open(crate) spec fn decision_transaction(compiled: CompiledRule) -> Transaction { compiled.transaction@ }
+
+    pub open(crate) spec fn compiled_wf(compiled: CompiledRule) -> bool {
+        let s = compiled_snapshot(compiled);
+        let cap = compiled.store.capacity_spec();
+        &&& books::store_wf(*compiled.store)
+        &&& books::snapshot_wf(s, cap) && books::snapshot_published(books::registry_id(&compiled.store), s)
+        &&& junco_core::flat::verify::structural_wf(compiled.template) && compiled.template.head@.len() == cap
+        &&& compiled.mode == compiled.source@.mode && dsl::rule_wf(compiled.source@@)
+        &&& history_syntax::spec::records::ty_le(dsl::rule_ty(compiled.source@@), junco_core::compile::registry_ty(s.fields))
+        &&& language::compiled(compiled.source@, compiled.template, s.fields, s.book)
+        &&& decision::runtime_represents(compiled.template, compiled.runtime)
+        &&& observations_wf(books::registry_id(&compiled.store), compiled.runtime.snapshots@, compiled.observations@)
     }
 
-    pub open(crate) spec fn constructed<E: Event>(compiled: CompiledRule<E>, rule: Rule<E>, store: Arc<Store<E>>) -> bool {
+    pub open(crate) spec fn constructed(compiled: CompiledRule, rule: Rule, store: Arc<Store>) -> bool {
         compiled_wf(compiled) && compiled.source@ == rule && compiled.store == store
             && compiled.runtime.cursors@ == Seq::<history_store::cache::HistoryCursor>::empty()
             && compiled.runtime.snapshots@ == Map::<(usize, u64), Seq<junco_core::verify::history_specs::EventView>>::empty()
     }
 
     /// Introduces decision readiness from actual rule and history constructors.
-    pub proof fn lemma_constructed_decision<E: Event>(compiled: CompiledRule<E>, rule: Rule<E>,
-        store: Arc<Store<E>>, history: History<E>)
+    pub proof fn lemma_constructed_decision(compiled: CompiledRule, rule: Rule,
+        store: Arc<Store>, history: History)
         requires constructed(compiled, rule, store), raw::history_wf(history),
         ensures decision_requires(compiled, history), compiled_wf(compiled),
             source_rule(compiled) == rule, compiled_store(compiled) == store,
             books::store_wf(*store),
     {}
 
-    pub open(crate) spec fn decision_requires<E: Event>(compiled: CompiledRule<E>, history: History<E>) -> bool {
+    pub open(crate) spec fn decision_requires(compiled: CompiledRule, history: History) -> bool {
         compiled_wf(compiled) && raw::history_wf(history)
     }
 
     /// Readiness is preserved when a well-formed history is paired with a retained rule.
-    pub proof fn lemma_decision_requires<E: Event>(compiled: CompiledRule<E>, history: History<E>)
+    pub proof fn lemma_decision_requires(compiled: CompiledRule, history: History)
         requires compiled_wf(compiled), raw::history_wf(history),
         ensures decision_requires(compiled, history),
     {}
@@ -181,17 +180,17 @@ pub mod verify {
             history_store::store::verify::events_view(raw::stored_events(&stored)));
     }
 
-    pub open spec fn dsl_result<E: Event>(rule: Rule<E>, history: History<E>, candidate: E,
+    pub open spec fn dsl_result(rule: Rule, history: History, candidate: Record,
         result: Result<Option<bool>, HistoryError>) -> bool {
         result matches Ok(answer) ==> answer == dsl::rule_evaluation(
             rule@, candidate, raw::raw_events(history))
     }
 
     /// Outcome of the ordered scan: the first violated source (`least_violation` in the semantics) or none
-    /// (`policy_permits`), under the event laws.
-    pub open spec fn ordered_result<E: Event>(sources: Seq<Rule<E>>, history: History<E>, candidate: E,
+    /// (`policy_permits`).
+    pub open spec fn ordered_result(sources: Seq<Rule>, history: History, candidate: Record,
         result: Result<Option<usize>, HistoryError>) -> bool {
-        junco_core::spec::hypotheses::event_obligations::<E>() ==> match result {
+        match result {
             Ok(Some(index)) => dsl::least_violation(dsl::rule_views(sources), candidate, raw::raw_events(history), index as int),
             Ok(None) => dsl::policy_permits(dsl::rule_views(sources), candidate, raw::raw_events(history)),
             Err(_) => true,
@@ -199,7 +198,7 @@ pub mod verify {
     }
 
     /// A scan that violated no source permits the candidate (`policy_permits` over the views).
-    pub proof fn lemma_no_violation_permits<E: Event>(sources: Seq<Rule<E>>, candidate: E, history: Seq<E>)
+    pub proof fn lemma_no_violation_permits(sources: Seq<Rule>, candidate: Record, history: Seq<Record>)
         requires forall|j: int| 0 <= j < sources.len() ==> !dsl::rule_violated(sources[j]@, candidate, history),
         ensures dsl::policy_permits(dsl::rule_views(sources), candidate, history),
     {
@@ -209,46 +208,46 @@ pub mod verify {
         }
     }
 
-    pub open spec fn compiled_sources<E: Event>(rules: Seq<CompiledRule<E>>) -> Seq<Rule<E>> {
-        rules.map(|i: int, rule: CompiledRule<E>| source_rule(rule))
+    pub open spec fn compiled_sources(rules: Seq<CompiledRule>) -> Seq<Rule> {
+        rules.map(|i: int, rule: CompiledRule| source_rule(rule))
     }
 
-    pub open(crate) spec fn compiled_table_wf<E: Event>(rules: Seq<CompiledRule<E>>, store: Arc<Store<E>>) -> bool {
+    pub open(crate) spec fn compiled_table_wf(rules: Seq<CompiledRule>, store: Arc<Store>) -> bool {
         books::store_wf(*store) && forall|i: int| 0 <= i < rules.len() ==>
             compiled_wf(rules[i]) && rules[i].store == store
     }
 
-    pub open(crate) spec fn compiled_structure_frame<E: Event>(before: CompiledRule<E>, after: CompiledRule<E>) -> bool {
+    pub open(crate) spec fn compiled_structure_frame(before: CompiledRule, after: CompiledRule) -> bool {
         compiled_wf(after) && source_rule(after) == source_rule(before)
             && after.store == before.store && after.mode == before.mode
-            && after.template == before.template
+            && after.template == before.template && compiled_snapshot(after) == compiled_snapshot(before)
     }
 
-    pub open(crate) spec fn compiled_table_frame<E: Event>(before: Seq<CompiledRule<E>>, after: Seq<CompiledRule<E>>) -> bool {
+    pub open(crate) spec fn compiled_table_frame(before: Seq<CompiledRule>, after: Seq<CompiledRule>) -> bool {
         before.len() == after.len() && forall|i: int| 0 <= i < before.len() ==>
             compiled_structure_frame(before[i], after[i])
     }
 
-    pub(crate) proof fn lemma_compiled_sources_frame<E: Event>(before: Seq<CompiledRule<E>>, after: Seq<CompiledRule<E>>)
+    pub(crate) proof fn lemma_compiled_sources_frame(before: Seq<CompiledRule>, after: Seq<CompiledRule>)
         requires compiled_table_frame(before, after),
         ensures compiled_sources(before) == compiled_sources(after),
     {
         assert(compiled_sources(before) =~= compiled_sources(after));
     }
 
-    pub(crate) proof fn lemma_compiled_mode_frame<E: Event>(before: Seq<CompiledRule<E>>, after: Seq<CompiledRule<E>>, index: int)
+    pub(crate) proof fn lemma_compiled_mode_frame(before: Seq<CompiledRule>, after: Seq<CompiledRule>, index: int)
         requires compiled_table_frame(before, after), 0 <= index < before.len(),
         ensures after[index].mode_spec() == before[index].mode_spec(),
     { reveal(CompiledRule::mode_spec); }
 
-    pub proof fn lemma_compiled_source_mode<E: Event>(compiled: CompiledRule<E>, mode: RuleMode)
-        requires compiled_wf(compiled), junco_core::spec::hypotheses::event_obligations::<E>(), mode == compiled.mode_spec(),
+    pub proof fn lemma_compiled_source_mode(compiled: CompiledRule, mode: RuleMode)
+        requires compiled_wf(compiled), mode == compiled.mode_spec(),
         ensures mode == source_rule(compiled).mode,
     { reveal(CompiledRule::mode_spec); }
 
-    pub proof fn lemma_dsl_violation<E: Event>(compiled: CompiledRule<E>, history: History<E>, candidate: E,
+    pub proof fn lemma_dsl_violation(compiled: CompiledRule, history: History, candidate: Record,
         result: Result<Option<bool>, HistoryError>, mode: RuleMode)
-        requires compiled_wf(compiled), junco_core::spec::hypotheses::event_obligations::<E>(),
+        requires compiled_wf(compiled),
             dsl_result(source_rule(compiled), history, candidate, result), mode == compiled.mode_spec(),
         ensures result matches Ok(answer) ==> dsl::rule_violated(source_rule(compiled)@, candidate, raw::raw_events(history))
             == match answer { None => false, Some(accepted) => match mode {
@@ -258,31 +257,88 @@ pub mod verify {
         reveal(CompiledRule::mode_spec);
     }
 
-    pub open(crate) spec fn decision_result<E: Event>(before: CompiledRule<E>, after: CompiledRule<E>,
-        history: History<E>, candidate: E, result: Result<Option<bool>, HistoryError>) -> bool {
-        compiled_structure_frame(before, after) && after.maps@ == before.maps@
-            && no_invariant_failure(result)
-            && (result is Err ==> after.runtime.cursors@ == before.runtime.cursors@)
-            && (junco_core::spec::hypotheses::event_obligations::<E>() ==> dsl_result(before.source@, history, candidate, result))
-            && ((result == Err(HistoryError::WrongHistoryOwner))
-                == !books::same_store_owner(before.store, raw::store_of(history)))
+    pub open spec fn construction_result(store: Arc<Store>, rule: Rule, tx: Transaction,
+        result: Result<CompiledRule, CompileError>) -> bool {
+        match result {
+            Ok(c) => constructed(c, rule, store) && compiled_snapshot(c) == tx.after && dsl::rule_wf(rule@)
+                && history_syntax::spec::records::ty_le(dsl::rule_ty(rule@), junco_core::compile::registry_ty(tx.after.fields)),
+            Err(e) => source::compile_error(e, rule@, tx.before.fields, store.capacity_spec()),
+        }
     }
 
+    /// If this source fits the actual acquired environment, only operational errors remain.
+    pub proof fn lemma_constructor_input_complete(store: Arc<Store>, rule: Rule, tx: Transaction,
+        result: Result<CompiledRule, CompileError>)
+        requires construction_result(store, rule, tx, result), dsl::rule_wf(rule@),
+            history_syntax::spec::records::compatible(junco_core::compile::registry_ty(tx.before.fields), dsl::rule_ty(rule@)),
+            (junco_core::compile::registry_names(tx.before.fields) + dsl::rule_fields(rule@)).len() <= store.capacity_spec(),
+        ensures result is Ok || (result matches Err(CompileError::Runtime(e)) && dsl::resource_error(e)),
+    {
+        if let Err(e) = result {
+            match e {
+                CompileError::DuplicateHeadField { field } => {
+                    let (i, j) = choose|i: int, j: int| 0 <= i < j < rule@.head.len()
+                        && (#[trigger] rule@.head[i]).0 == field@ && (#[trigger] rule@.head[j]).0 == field@;
+                    assert(rule@.head[i].0 != rule@.head[j].0);
+                },
+                CompileError::VariableFieldConflict { name } => {
+                    let (i, j) = choose|i: int, j: int| 0 <= i < j < rule@.head.len()
+                        && (#[trigger] rule@.head[i]).1 == history_syntax::spec::records::PatternView::Variable(name@)
+                        && (#[trigger] rule@.head[j]).1 == history_syntax::spec::records::PatternView::Variable(name@);
+                    assert(dsl::distinct_names(rule@.head[i].1, rule@.head[j].1));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    pub open spec fn constructor_result(store: Arc<Store>, rule: Rule, result: Result<CompiledRule, CompileError>) -> bool {
+        let empty = books::empty_snapshot(store.capacity_spec());
+        &&& (result matches Ok(c) ==> constructed(c, rule, store))
+        &&& no_invariant_compile_failure(result)
+        &&& exists|tx: Transaction| books::transaction_frame(&*store, empty, empty, tx) && #[trigger] construction_result(store, rule, tx, result)
+    }
+
+    pub open(crate) spec fn decision_result(before: CompiledRule, after: CompiledRule,
+        history: History, candidate: Record, result: Result<Option<bool>, HistoryError>) -> bool {
+        let tx = decision_transaction(after);
+        &&& compiled_structure_frame(before, after)
+        &&& no_invariant_failure(result)
+        &&& (result is Err ==> after.runtime.cursors@ == before.runtime.cursors@)
+        &&& dsl_result(before.source@, history, candidate, result)
+        &&& (result == Err(HistoryError::WrongHistoryOwner)) == !books::same_store_owner(before.store, raw::store_of(history))
+        &&& result != Err(HistoryError::WrongHistoryOwner) ==> {
+            &&& books::transaction_frame(&*before.store, compiled_snapshot(before), raw::history_snapshot(history), tx)
+            &&& crate::spec::monitor::input_outcome(tx, candidate, result)
+        }
+    }
+
+    pub proof fn lemma_decision_input_complete(before: CompiledRule, after: CompiledRule, history: History,
+        candidate: Record, result: Result<Option<bool>, HistoryError>)
+        requires decision_result(before, after, history, candidate, result), history_syntax::spec::records::record_wf(candidate),
+            history_syntax::spec::records::compatible(junco_core::compile::registry_ty(decision_transaction(after).before.fields),
+                history_syntax::spec::records::record_ty(candidate@)),
+            (junco_core::compile::registry_names(decision_transaction(after).before.fields) + candidate@.dom()).len() <= compiled_store(before).capacity_spec(),
+        ensures !(result matches Err(e) && dsl::input_error(e)),
+    {}
+
     /// Eliminates a checked decision without revealing graphs, maps, or cursors.
-    pub proof fn lemma_decision_result_facts<E: Event>(
-        before: CompiledRule<E>, after: CompiledRule<E>, history: History<E>,
-        candidate: E, result: Result<Option<bool>, HistoryError>)
+    pub proof fn lemma_decision_result_facts(
+        before: CompiledRule, after: CompiledRule, history: History,
+        candidate: Record, result: Result<Option<bool>, HistoryError>)
         requires decision_result(before, after, history, candidate, result),
         ensures compiled_wf(after), compiled_structure_frame(before, after),
             source_rule(after) == source_rule(before), compiled_store(after) == compiled_store(before),
-            compiled_maps_frame(before, after),
+            compiled_snapshot_frame(before, after),
+            result != Err(HistoryError::WrongHistoryOwner) ==>
+                crate::spec::monitor::input_outcome(decision_transaction(after), candidate, result),
             no_invariant_failure(result),
             result is Err ==> compiled_cursor_frame(before, after),
             raw::history_wf(history) ==> decision_requires(after, history),
             (result == Err(HistoryError::WrongHistoryOwner))
                 == !books::same_store_owner(compiled_store(before), raw::store_of(history)),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> dsl_result(source_rule(before), history, candidate, result),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> match result {
+            dsl_result(source_rule(before), history, candidate, result),
+            match result {
                 Ok(answer) => answer == dsl::rule_evaluation(
                     source_rule(before)@, candidate, raw::raw_events(history)),
                 Err(_) => true,
@@ -301,41 +357,27 @@ pub mod verify {
         }
     }
 
-    pub(crate) proof fn lemma_typed_result<E: Event>(compiled: CompiledRule<E>, history: History<E>, candidate: E,
-        request: history_store::store::Event, maps: books::ComponentMaps<E>, result: Result<Option<bool>, HistoryError>)
-        requires compiled_wf(compiled), raw::history_wf(history), junco_core::spec::hypotheses::event_obligations::<E>(),
-            books::maps_wf::<E>(maps), books::maps_extend::<E>(compiled.maps@, maps),
-            books::maps_extend::<E>(raw::history_maps(history), maps), books::event_encoded::<E>(maps, candidate, request),
+    pub(crate) proof fn lemma_record_result(compiled: CompiledRule, history: History, candidate: Record,
+        request: NumericEvent, s: Snapshot, result: Result<Option<bool>, HistoryError>)
+        requires compiled_wf(compiled), raw::history_wf(history), compiled.store == raw::store_of(history),
+            books::snapshot_wf(s, compiled.store.capacity_spec()), books::snapshot_extends(compiled_snapshot(compiled), s),
+            books::snapshot_extends(raw::history_snapshot(history), s), books::record_encoded(s, candidate@, request),
+            encoding::event_representation(books::numeric_values(request), request@),
             numeric_result(compiled.template, request, *history.numeric(), result),
         ensures dsl_result(compiled.source@, history, candidate, result),
+            result matches Ok(answer) ==> (answer == Some(true)) == junco_core::verify::history_specs::pair_lang(
+                language::kernel_head(compiled.template), language::kernel_regex(compiled.template, compiled.template.root as nat),
+                request@, (*history.numeric())@.events),
     {
-        raw::lemma_history_wf(history);
-        assert(raw::raw_word(history) =~= raw::raw_events(history).map(
-            |i: int, event: E| history_syntax::spec::events::event_view(event)));
-        let flat = choose|flat: junco_core::flat::FlatRule<E::Component>|
-            source::flattened::<E>(compiled.source@, flat)
-                && encoding::lowering(flat.source, compiled.template, compiled.maps@, source::component_equality::<E>())
-                && encoding::constants_in_domain(flat.source, books::domain::<E>());
-        assert(compiled.source@.head@.len() == history_syntax::spec::events::arity::<E>());
-        assert(compiled.template.head@.len() == compiled.source@.head@.len());
-        assert(history_syntax::spec::events::event_view(candidate).len() == compiled.source@.head@.len());
-        let numeric_word = raw::stored_events(history.numeric()).map(|i: int, event: history_store::store::Event| books::numeric_values(event));
-        assert forall|i: int| 0 <= i < raw::raw_events(history).len() implies
-            books::event_encoded::<E>(maps, raw::raw_events(history)[i], raw::stored_events(history.numeric())[i]) by {
-            books::lemma_event_extension::<E>(raw::history_maps(history), maps, raw::raw_events(history)[i], raw::stored_events(history.numeric())[i]);
+        let old = compiled_snapshot(compiled);
+        let word = raw::numeric_word(history);
+        raw::lemma_history_word(history, s);
+        history_store::history::lemma_stored_history_view(*history.numeric());
+        language::rule_evaluation_pair_lang(compiled.source@, compiled.template, old.fields, old.book, s.fields, s.book,
+            candidate, books::numeric_values(request), raw::raw_events(history), word, request@, (*history.numeric())@.events);
+        assert forall|i: int| 0 <= i < word.len() implies (#[trigger] word[i]).len() == books::numeric_values(request).len() by {
+            assert(language::record_encoded(s.fields, s.book, raw::raw_word(history)[i], word[i]));
         }
-        assert forall|i: int| 0 <= i < numeric_word.len() implies
-            numeric_word[i].len() == books::numeric_values(request).len() by {
-            assert(books::event_encoded::<E>(maps, raw::raw_events(history)[i],
-                raw::stored_events(history.numeric())[i]));
-        }
-        assert(encoding::word_encoded(maps, source::component_equality::<E>(), books::domain::<E>(),
-            raw::raw_word(history), numeric_word));
-        assert(junco_core::verify::encoding::word_representation(numeric_word,
-            history_store::store::verify::events_view(raw::stored_events(history.numeric()))));
-        encoding::lemma_dsl_later_maps_preservation::<E>(compiled.source@, flat, compiled.template,
-            compiled.maps@, maps, books::domain::<E>(), history_syntax::spec::events::event_view(candidate), raw::raw_word(history),
-            books::numeric_values(request), numeric_word);
         crate::compile::verify::lemma_flat_head(compiled.template, books::numeric_values(request), request@);
         if let Ok(answer) = result {
             match answer {
@@ -349,7 +391,7 @@ pub mod verify {
                                 history_store::store::verify::events_view(raw::stored_events(history.numeric())));
                     crate::compile::verify::lemma_bindings_match(compiled.template, request, bindings);
                     crate::compile::verify::lemma_flat_regex(compiled.template, compiled.template.root as nat,
-                        books::numeric_values(request), request@, numeric_word,
+                        books::numeric_values(request), request@, word,
                         history_store::store::verify::events_view(raw::stored_events(history.numeric())), bindings@);
                 },
             }
@@ -358,87 +400,32 @@ pub mod verify {
     }
 }
 
-verus! {
-type LoweredRule<E> = (RuleMode, FlatPair<u64>, Ghost<history_store::typed::ComponentMaps<E>>, Option<FlatPair<<E as Event>::Component>>);
-
-impl<E: Event> CompiledRule<E> {
-    /// Flatten before locking; publish one finite snapshot after encoding constants.
-    fn lower<L: Limits>(
-        store: &Store<E>, rule: &Rule<E>, limits: &mut L, world: &mut ObservationWorld,
-    ) -> (result: Result<LoweredRule<E>, CompileError>)
-        requires books::store_wf(*store),
-        ensures result matches Ok((mode, numeric, maps, _)) ==> mode == rule.mode
-            && junco_core::flat::verify::structural_wf(numeric)
-            && books::snapshot_published::<E>(books::registry_id(store), maps@)
-            && (junco_core::spec::hypotheses::event_obligations::<E>() ==> books::maps_wf::<E>(maps@)
-                && compiled_source::<E>(*rule, mode, numeric, maps@,
-                    source::component_equality::<E>(), books::domain::<E>())),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> no_invariant_compile_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::head_scoped(rule.head@)
-                && dsl::regex_scoped(rule.tail@, rule.head@)
-                ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-                    && !(result matches Err(CompileError::UnboundVariable { .. }))
-                    && !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::rule_wf(rule@)
-                && rule@.head.len() == history_syntax::spec::events::arity::<E>()
-                && dsl::rule_constants_tagged::<E>(rule@)
-                ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && dsl::resource_error(error))),
-    {
-        let flat = flatten_rule(rule, limits, world)?;
-        proof_decl! { let ghost flattened = flat; }
-        proof! {
-            books::lemma_empty_snapshot::<E>(store);
-            if junco_core::spec::hypotheses::event_obligations::<E>() {
-                books::lemma_native_obligations_projection::<E>();
-                books::lemma_empty_maps_wf::<E>();
-                assert(encoding::constants_in_domain(flat.source, books::domain::<E>()));
-            }
-        }
-        let (result, maps) = store.lower_with_snapshot(&flat.source, limits, world,
-            verus_exec_expr! { Ghost(books::empty_maps::<E>()) });
-        let numeric = result?;
-        proof! {
-            if junco_core::spec::hypotheses::event_obligations::<E>() {
-                assert(source::flattened::<E>(*rule, flattened));
-                assert(compiled_source::<E>(*rule, flat.mode, numeric, maps@,
-                    source::component_equality::<E>(), books::domain::<E>()));
-            }
-        }
-        // Only a capped std build may need the source constants for an admission warning.
-        let warning_source = if cfg!(feature = "std") && store.limits().rlimit.is_some() {
-            Some(flat.source)
-        } else {
-            None
-        };
-        Ok((flat.mode, numeric, maps, warning_source))
-    }
-}
-}
-
 /// A rule owns one graph generation; all histories and constants share its store.
 #[verus_verify]
-pub struct CompiledRule<E: Event> {
+pub struct CompiledRule {
     pub(crate) template: FlatPair<u64>,
     pub(crate) mode: RuleMode,
-    pub(crate) store: Arc<Store<E>>,
+    pub(crate) store: Arc<Store>,
     pub(crate) runtime: RuleRuntime,
     #[cfg(verus_keep_ghost)]
-    pub(crate) source: Ghost<Rule<E>>,
+    pub(crate) source: Ghost<Rule>,
     #[cfg(verus_keep_ghost)]
-    pub(crate) maps: Ghost<books::ComponentMaps<E>>,
+    pub(crate) snapshot: Ghost<Snapshot>,
+    #[cfg(verus_keep_ghost)]
+    pub(crate) transaction: Ghost<Transaction>,
     #[cfg(verus_keep_ghost)]
     pub(crate) observations: Tracked<Map<(usize, u64), ObservedHistory>>,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
-impl<E: Event> CompiledRule<E> {
+impl CompiledRule {
     pub closed spec fn mode_spec(&self) -> RuleMode { self.mode }
 }
 }
 
 #[verus_verify]
-impl<E: Event> CompiledRule<E> {
+impl CompiledRule {
     // Pointer comparison relates native identity to contents, never registry equality to identity.
     #[doc(hidden)]
     #[verus_verify]
@@ -448,99 +435,104 @@ impl<E: Event> CompiledRule<E> {
             == junco_core::verify::history_assumptions::arc_identity(*right)),
         result == books::same_store_owner(*left, *right),
         result ==> *left == *right && **left == **right)]
-    pub fn same_owner(left: &Arc<Store<E>>, right: &Arc<Store<E>>) -> bool {
+    pub fn same_owner(left: &Arc<Store>, right: &Arc<Store>) -> bool {
         Arc::ptr_eq(left, right)
     }
 
     /// Consume the source on every outcome using its iterative disposal path.
-    /// Native event laws exclude internal failures; scoped sources also exclude scope/validation diagnostics.
-    #[verus_spec(result => requires books::store_wf(*store),
-        ensures result matches Ok(compiled) ==> constructed(compiled, rule, store),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> no_invariant_compile_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::head_scoped(rule.head@)
-                && dsl::regex_scoped(rule.tail@, rule.head@)
-                ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-                    && !(result matches Err(CompileError::UnboundVariable { .. }))
-                    && !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::rule_wf(rule@)
-                && rule@.head.len() == history_syntax::spec::events::arity::<E>()
-                && dsl::rule_constants_tagged::<E>(rule@)
-                ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && dsl::resource_error(error))))]
-    pub fn new(store: Arc<Store<E>>, rule: Rule<E>) -> Result<Self, CompileError> {
+    #[verus_spec(result => requires books::store_wf(*store), ensures constructor_result(store, rule, result))]
+    pub fn new(store: Arc<Store>, rule: Rule) -> Result<Self, CompileError> {
         let mut limits = store.limiter();
         Self::new_with_limits(store, rule, &mut limits, &mut ObservationWorld)
     }
 
-    #[verus_spec(result => requires books::store_wf(*store),
-        ensures result matches Ok(compiled) ==> constructed(compiled, rule, store),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> no_invariant_compile_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::head_scoped(rule.head@)
-                && dsl::regex_scoped(rule.tail@, rule.head@)
-                ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-                    && !(result matches Err(CompileError::UnboundVariable { .. }))
-                    && !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::rule_wf(rule@)
-                && rule@.head.len() == history_syntax::spec::events::arity::<E>()
-                && dsl::rule_constants_tagged::<E>(rule@)
-                ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && dsl::resource_error(error))))]
+    #[verus_spec(result => requires books::store_wf(*store), ensures constructor_result(store, rule, result))]
     pub(crate) fn new_with_limits<L: Limits>(
-        store: Arc<Store<E>>,
-        rule: Rule<E>,
+        store: Arc<Store>,
+        rule: Rule,
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> Result<Self, CompileError> {
-        Self::construct(store, rule, cfg!(feature = "cache"), limits, world)
+        proof! { books::lemma_empty_snapshot(&*store); }
+        let (result, _tx) = Self::new_observed(
+            store,
+            rule,
+            limits,
+            world,
+            verus_exec_expr! { Ghost(books::empty_snapshot(store.capacity_spec())) },
+        );
+        result
     }
 
-    #[verus_spec(result => requires books::store_wf(*store),
-        ensures result matches Ok(compiled) ==> constructed(compiled, rule, store),
-            junco_core::spec::hypotheses::event_obligations::<E>() ==> no_invariant_compile_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::head_scoped(rule.head@)
-                && dsl::regex_scoped(rule.tail@, rule.head@)
-                ==> !(result matches Err(CompileError::VariableComponentConflict { .. }))
-                    && !(result matches Err(CompileError::UnboundVariable { .. }))
-                    && !(result matches Err(CompileError::Runtime(HistoryError::InvalidPolicy { .. }))),
-            junco_core::spec::hypotheses::event_obligations::<E>() && dsl::rule_wf(rule@)
-                && rule@.head.len() == history_syntax::spec::events::arity::<E>()
-                && dsl::rule_constants_tagged::<E>(rule@)
-                ==> (result is Ok || (result matches Err(CompileError::Runtime(error)) && dsl::resource_error(error))))]
+    #[verus_spec(out => requires books::store_wf(*store), books::snapshot_published(books::registry_id(&*store), prior@),
+        ensures books::transaction_frame(&*store, prior@, prior@, out.1@), construction_result(store, rule, out.1@, out.0))]
+    pub(crate) fn new_observed<L: Limits>(
+        store: Arc<Store>,
+        rule: Rule,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+        prior: Ghost<Snapshot>,
+    ) -> (Result<Self, CompileError>, Ghost<Transaction>) {
+        Self::construct(store, rule, cfg!(feature = "cache"), limits, world, prior)
+    }
+
+    #[verus_spec(out => requires books::store_wf(*store), books::snapshot_published(books::registry_id(&*store), prior@),
+        ensures books::transaction_frame(&*store, prior@, prior@, out.1@), construction_result(store, rule, out.1@, out.0))]
     fn construct<L: Limits>(
-        store: Arc<Store<E>>,
-        rule: Rule<E>,
+        store: Arc<Store>,
+        rule: Rule,
         precompile: bool,
         limits: &mut L,
         world: &mut ObservationWorld,
-    ) -> Result<Self, CompileError> {
+        prior: Ghost<Snapshot>,
+    ) -> (Result<Self, CompileError>, Ghost<Transaction>) {
         proof_decl! { let ghost source = rule; }
-        // No `?` may bypass disposal of the caller's recursive owned source.
-        let owner = history_store::typed::borrow_store(&store);
-        let lowered = Self::lower(owner, &rule, limits, world);
+        let owner = history_store::record::borrow_store(&store);
+        let (lowered, tx) = owner.lower_observed(&rule, limits, world, prior, prior);
+        let (mode, template) = match lowered {
+            Ok(pair) => pair,
+            Err(e) => {
+                rule.dispose();
+                return (Err(e), tx);
+            }
+        };
+        let match_limit = match limits.rlimit() {
+            Some(limit) => match_rlimit(crate::compile::match_cost(&template), Some(limit)),
+            None => None,
+        };
+        if match_limit.is_some() {
+            warn_match_cost(&rule.tail);
+        }
         rule.dispose();
-        let (mode, template, _maps, warning_source) = lowered?;
-        let runtime = RuleRuntime::new_accounted(
-            store.numeric_store(),
+        let runtime = match RuleRuntime::new_for_rule(
+            owner,
             &template,
             precompile,
-            &store.limiter(),
+            MatchBudget::Fixed(match_limit),
             limits,
             world,
-        )?;
-        if let Some(source) = warning_source {
-            runtime.warn_match_cost(&source);
-        }
+        ) {
+            Ok(runtime) => runtime,
+            Err(e) => return (Err(CompileError::Runtime(e)), tx),
+        };
         proof_decl! { let tracked observations = Map::<(usize, u64), ObservedHistory>::tracked_empty(); }
-        Ok(Self {
-            template,
-            mode,
-            store,
-            runtime,
-            #[cfg(verus_keep_ghost)]
-            source: verus_exec_expr! { Ghost(source) },
-            #[cfg(verus_keep_ghost)]
-            maps: _maps,
-            #[cfg(verus_keep_ghost)]
-            observations: verus_exec_expr! { Tracked(observations) },
-        })
+        (
+            Ok(Self {
+                template,
+                mode,
+                store,
+                runtime,
+                #[cfg(verus_keep_ghost)]
+                source: verus_exec_expr! { Ghost(source) },
+                #[cfg(verus_keep_ghost)]
+                snapshot: verus_exec_expr! { Ghost(tx@.after) },
+                #[cfg(verus_keep_ghost)]
+                transaction: tx,
+                #[cfg(verus_keep_ghost)]
+                observations: verus_exec_expr! { Tracked(observations) },
+            }),
+            tx,
+        )
     }
 
     #[verus_spec(result => ensures result == self.mode_spec())]
@@ -553,38 +545,76 @@ impl<E: Event> CompiledRule<E> {
     /// Foreign native store owners yield `WrongHistoryOwner`; matching owners never do.
     /// Readiness excludes internal invariant failures on both matching and foreign-owner paths.
     #[verus_spec(result => requires decision_requires(*old(self), *history),
-        ensures decision_result(*old(self), *final(self), *history, *candidate, result),
-            no_invariant_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>()
-                && compiled_store(*old(self)) == raw::store_of(*history)
-                ==> (result matches Err(error) ==> dsl::resource_error(error)))]
+        ensures decision_result(*old(self), *final(self), *history, *candidate, result))]
     pub fn accepts_history(
         &mut self,
-        history: &History<E>,
-        candidate: &E,
+        history: &History,
+        candidate: &Record,
     ) -> Result<Option<bool>, HistoryError> {
         let mut limits = self.store.limiter();
         self.accepts_history_with_limits(history, candidate, &mut limits, &mut ObservationWorld)
     }
 
     #[verus_spec(result => requires decision_requires(*old(self), *history),
-        ensures decision_result(*old(self), *final(self), *history, *candidate, result),
-            no_invariant_failure(result),
-            junco_core::spec::hypotheses::event_obligations::<E>()
-                && compiled_store(*old(self)) == raw::store_of(*history)
-                ==> (result matches Err(error) ==> dsl::resource_error(error)))]
+        ensures decision_result(*old(self), *final(self), *history, *candidate, result))]
     pub(crate) fn accepts_history_with_limits<L: Limits>(
         &mut self,
-        history: &History<E>,
-        candidate: &E,
+        history: &History,
+        candidate: &Record,
+        limits: &mut L,
+        world: &mut ObservationWorld,
+    ) -> Result<Option<bool>, HistoryError> {
+        if !Self::same_owner(&self.store, history.store()) {
+            return Err(HistoryError::WrongHistoryOwner);
+        }
+        proof! { raw::lemma_history_wf(*history); }
+        let owner = history_store::record::borrow_store(&self.store);
+        let (encoded, _tx) = owner.encode_observed(
+            candidate,
+            limits,
+            world,
+            verus_exec_expr! { Ghost(compiled_snapshot(*self)) },
+            verus_exec_expr! { Ghost(raw::history_snapshot(*history)) },
+        );
+        let request = match encoded {
+            Ok(request) => request,
+            Err(e) => {
+                proof! { *self.transaction = _tx@; }
+                return Err(e);
+            }
+        };
+        let result = self.accepts_encoded_with_limits(
+            history,
+            candidate,
+            &request,
+            verus_exec_expr! { Ghost(_tx@.after) },
+            limits,
+            world,
+        );
+        proof! {
+            *self.transaction = _tx@;
+            assert(books::encode_result(_tx@, *candidate, Ok(request)));
+        }
+        result
+    }
+
+    /// Evaluate an already encoded candidate without reacquiring the shared registry.
+    #[verus_spec(result => requires decision_requires(*old(self), *history), old(self).store == raw::store_of(*history),
+        books::snapshot_wf(_snapshot@, old(self).store.capacity_spec()), books::snapshot_extends(compiled_snapshot(*old(self)), _snapshot@),
+        books::snapshot_extends(raw::history_snapshot(*history), _snapshot@), books::record_encoded(_snapshot@, _candidate@, *request),
+        encoding::event_representation(books::numeric_values(*request), request@),
+        ensures compiled_structure_frame(*old(self), *final(self)), dsl_result(source_rule(*old(self)), *history, *_candidate, result),
+            result matches Err(e) ==> dsl::resource_error(e) && compiled_cursor_frame(*old(self), *final(self)))]
+    pub(crate) fn accepts_encoded_with_limits<L: Limits>(
+        &mut self,
+        history: &History,
+        _candidate: &Record,
+        request: &NumericEvent,
+        _snapshot: Ghost<Snapshot>,
         limits: &mut L,
         world: &mut ObservationWorld,
     ) -> Result<Option<bool>, HistoryError> {
         proof_decl! { let ghost entry = *self; }
-        // Check before projections, codebook publication, or any residual lookup.
-        if !Self::same_owner(&self.store, history.store()) {
-            return Err(HistoryError::WrongHistoryOwner);
-        }
         proof! {
             raw::lemma_history_wf(*history);
             assert(history.id() == history.numeric().id());
@@ -605,17 +635,10 @@ impl<E: Event> CompiledRule<E> {
             *self.runtime.snapshots = self.runtime.snapshots@.insert(key, events);
             assert(compiled_wf(*self));
         }
-        let owner = history_store::typed::borrow_store(&self.store);
-        let (encoded, _maps) = owner.encode_event_with_snapshot(
-            candidate,
-            verus_exec_expr! { Ghost(self.maps@) },
-            verus_exec_expr! { Ghost(raw::history_maps(*history)) },
-        );
-        let request = encoded?;
         proof_decl! { let ghost observed = self.runtime.snapshots@; }
-        let first =
-            self.runtime
-                .accepts(&self.template, &request, history.numeric(), limits, world);
+        let first = self
+            .runtime
+            .accepts(&self.template, request, history.numeric(), limits, world);
         proof! {
             let key = (history.id(), history.numeric().revision());
             let events = history_store::store::verify::events_view(raw::stored_events(history.numeric()));
@@ -626,14 +649,18 @@ impl<E: Event> CompiledRule<E> {
         let result = match first {
             Err(HistoryError::GraphBudget { .. } | HistoryError::GraphIndex) => {
                 // A failed replacement must not discard the old committed cursor cache.
-                let mut replacement = RuleRuntime::new_accounted(
-                    self.store.numeric_store(),
+                let mut replacement = RuleRuntime::new_for_rule(
+                    &self.store,
                     &self.template,
                     cfg!(feature = "cache"),
-                    &self.store.limiter(),
+                    self.runtime.match_budget,
                     limits,
                     world,
                 )?;
+                #[cfg(feature = "bench-cursor-cache")]
+                {
+                    replacement.skip_cursor_cache = self.runtime.skip_cursor_cache;
+                }
                 proof_decl! { let tracked mut replacement_observations = Map::<(usize, u64), ObservedHistory>::tracked_empty(); }
                 proof! {
                     history_store::history::lemma_stored_history_view(*history.numeric());
@@ -652,7 +679,7 @@ impl<E: Event> CompiledRule<E> {
                 proof_decl! { let ghost new_snapshots = replacement.snapshots@; }
                 let answer = replacement.accepts(
                     &self.template,
-                    &request,
+                    request,
                     history.numeric(),
                     limits,
                     world,
@@ -674,21 +701,25 @@ impl<E: Event> CompiledRule<E> {
             }
             other => other,
         };
-        proof! {
-            if junco_core::spec::hypotheses::event_obligations::<E>() {
-                lemma_typed_result(entry, *history, *candidate, request, _maps@, result);
-            }
-        }
+        proof! { lemma_record_result(entry, *history, *_candidate, *request, _snapshot@, result); }
         result
     }
 }
 
 #[cfg(any(test, feature = "test-util"))]
-impl<E: Event> CompiledRule<E> {
+impl CompiledRule {
     /// Construct the same runtime without optional precompilation for work probes.
-    pub fn new_lazy(store: Arc<Store<E>>, rule: Rule<E>) -> Result<Self, CompileError> {
+    pub fn new_lazy(store: Arc<Store>, rule: Rule) -> Result<Self, CompileError> {
         let mut limits = store.limiter();
-        Self::construct(store, rule, false, &mut limits, &mut ObservationWorld)
+        Self::construct(
+            store,
+            rule,
+            false,
+            &mut limits,
+            &mut ObservationWorld,
+            verus_exec_expr! { Ghost(books::empty_snapshot(store.capacity_spec())) },
+        )
+        .0
     }
 
     pub fn work_counters(&self) -> &crate::runtime::WorkCounters {
@@ -723,60 +754,53 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use history_syntax::syntax::{
-        AtomPattern, Comparison, Component, ComponentPattern, Head, RegexExpr, TestExpr,
-    };
-    use history_syntax::{Component3, N3};
-    use junco_core::limits::LimitError;
+    use history_syntax::Value;
+    use history_syntax::syntax::{AtomPattern, Comparison, Head, Pattern, TestExpr};
+    use junco_core::limits::{LimitError, Unmetered};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    struct Probe(u8, u8, u8);
-
-    impl Event for Probe {
-        type Component = Component3<u8, u8, u8>;
-        type Arity = N3;
-        fn component(self, index: usize) -> Self::Component {
-            match index {
-                0 => Component3::C0(self.0),
-                1 => Component3::C1(self.1),
-                _ => Component3::C2(self.2),
-            }
-        }
-        fn coordinate(component: Self::Component) -> usize {
-            match component {
-                Component3::C0(_) => 0,
-                Component3::C1(_) => 1,
-                Component3::C2(_) => 2,
-            }
-        }
+    #[test]
+    fn match_meter_is_needed_only_below_the_cost() {
+        assert_eq!(match_rlimit(6, None), None);
+        assert_eq!(match_rlimit(6, Some(7)), None);
+        assert_eq!(match_rlimit(6, Some(6)), None);
+        assert_eq!(match_rlimit(6, Some(5)), Some(5));
+        assert_eq!(match_rlimit(0, Some(0)), None);
     }
 
-    fn head() -> Head<Probe> {
-        Head::new([
-            ComponentPattern::variable("actor"),
-            ComponentPattern::constant(Component3::C1(2)),
-            ComponentPattern::variable("resource"),
+    fn probe(actor: i64, action: i64, resource: i64) -> Record {
+        Record::new([
+            ("actor", Value::int(actor)),
+            ("action", Value::int(action)),
+            ("resource", Value::int(resource)),
         ])
     }
 
-    fn reads() -> Rule<Probe> {
+    fn head() -> Head {
+        Head::new([
+            ("actor", Pattern::variable("actor")),
+            ("action", Pattern::constant(2)),
+            ("resource", Pattern::variable("resource")),
+        ])
+    }
+
+    fn reads() -> Rule {
         Rule::new(
             RuleMode::Require,
             head(),
             RegexExpr::star(RegexExpr::test(TestExpr::atom(
                 Comparison::Eq,
-                AtomPattern::new(Component(1), ComponentPattern::constant(Component3::C1(1))),
+                AtomPattern::new("action", Pattern::constant(1)),
             ))),
         )
     }
 
     #[test]
     fn consuming_constructor_disposes_deep_success_and_unbound_failure() {
-        let store = Arc::new(Store::new().unwrap());
+        let store = Arc::new(Store::new(3).unwrap());
         let mut valid = RegexExpr::epsilon();
         let mut invalid = RegexExpr::test(TestExpr::atom(
             Comparison::Eq,
-            AtomPattern::new(Component(0), ComponentPattern::variable("missing")),
+            AtomPattern::new("actor", Pattern::variable("missing")),
         ));
         for _ in 0..4096 {
             valid = RegexExpr::star(valid);
@@ -789,7 +813,7 @@ mod tests {
         .unwrap();
         let history = History::new(Arc::clone(&store)).unwrap();
         assert_eq!(
-            compiled.accepts_history(&history, &Probe(1, 2, 1)),
+            compiled.accepts_history(&history, &probe(1, 2, 1)),
             Ok(Some(true))
         );
         assert!(matches!(CompiledRule::new(store,
@@ -812,16 +836,16 @@ mod tests {
 
     #[test]
     fn answer_and_publication_errors_preserve_committed_cursors_and_history() {
-        let store = Arc::new(Store::new().unwrap());
-        let mut history = History::from_events(Arc::clone(&store), [Probe(1, 1, 1)]).unwrap();
+        let store = Arc::new(Store::new(3).unwrap());
+        let mut history = History::from_events(Arc::clone(&store), [probe(1, 1, 1)]).unwrap();
         let mut compiled = CompiledRule::new_lazy(store, reads()).unwrap();
-        let candidate = Probe(1, 2, 1);
+        let candidate = probe(1, 2, 1);
         assert_eq!(
             compiled.accepts_history(&history, &candidate),
             Ok(Some(true))
         );
         let prior = compiled.cursor_positions();
-        history.push(Probe(1, 1, 1)).unwrap();
+        history.push(probe(1, 1, 1)).unwrap();
         let revision = history.numeric().revision();
         let raw = history.as_slice().to_vec();
         let numeric = history.numeric().as_slice().to_vec();
@@ -854,12 +878,12 @@ mod tests {
 
     #[test]
     fn failed_graph_replacement_keeps_old_generation_cache() {
-        let store = Arc::new(Store::new().unwrap());
-        let mut history = History::from_events(Arc::clone(&store), [Probe(1, 1, 1)]).unwrap();
+        let store = Arc::new(Store::new(3).unwrap());
+        let mut history = History::from_events(Arc::clone(&store), [probe(1, 1, 1)]).unwrap();
         let read = || {
             RegexExpr::test(TestExpr::atom(
                 Comparison::Eq,
-                AtomPattern::new(Component(1), ComponentPattern::constant(Component3::C1(1))),
+                AtomPattern::new("action", Pattern::constant(1)),
             ))
         };
         let rule = Rule::new(
@@ -868,20 +892,18 @@ mod tests {
             RegexExpr::concat([RegexExpr::star(read()), read()]),
         );
         let mut compiled = CompiledRule::new_lazy(store, rule).unwrap();
-        let candidate = Probe(1, 2, 1);
+        let candidate = probe(1, 2, 1);
         assert_eq!(
             compiled.accepts_history(&history, &candidate),
             Ok(Some(true))
         );
         let prior = compiled.cursor_positions();
-        let charged = compiled.store.graph_bytes();
-        history.push(Probe(1, 1, 1)).unwrap();
+        history.push(probe(1, 1, 1)).unwrap();
         let pressure =
             compiled.replace_graph_byte_pressure(junco_core::limits::MAX_GRAPH_BYTES + 1);
         let request = compiled
             .store
-            .encode_event_with_snapshot(&candidate, Ghost::assume_new(), Ghost::assume_new())
-            .0
+            .encode_record(&candidate, &mut Unmetered, &mut ObservationWorld)
             .unwrap();
         assert!(matches!(
             compiled.runtime.accepts(
@@ -903,7 +925,6 @@ mod tests {
             Err(HistoryError::Limit(_))
         ));
         assert_eq!(compiled.cursor_positions(), prior);
-        assert_eq!(compiled.store.graph_bytes(), charged);
         assert_eq!(
             compiled.replace_graph_byte_pressure(pressure),
             junco_core::limits::MAX_GRAPH_BYTES + 1
@@ -914,7 +935,6 @@ mod tests {
             Ok(Some(true))
         );
         assert_eq!(compiled.work_events(), 2);
-        assert_eq!(compiled.store.graph_bytes(), charged);
         compiled.reset_work_events();
         assert_eq!(
             compiled.accepts_history(&history, &candidate),
@@ -925,113 +945,99 @@ mod tests {
 
     #[test]
     fn candidate_allocation_failure_keeps_prior_cursors_and_history() {
-        let store = Arc::new(Store::new().unwrap());
-        let history = History::from_events(Arc::clone(&store), [Probe(1, 1, 1)]).unwrap();
+        let store = Arc::new(Store::new(3).unwrap());
+        let history = History::from_events(Arc::clone(&store), [probe(1, 1, 1)]).unwrap();
         let mut compiled = CompiledRule::new(store, reads()).unwrap();
         assert_eq!(
-            compiled.accepts_history(&history, &Probe(1, 2, 1)),
+            compiled.accepts_history(&history, &probe(1, 2, 1)),
             Ok(Some(true))
         );
         let prior = compiled.cursor_positions();
+        // The byte domains are shared across tests; this actor must require a fresh ID.
+        let fresh = probe(i64::MIN + 52_319, 2, 1);
         let failure = junco_core::observation::fail_reservations_after(0);
         assert_eq!(
-            compiled.accepts_history(&history, &Probe(2, 2, 1)),
+            compiled.accepts_history(&history, &fresh),
             Err(HistoryError::AllocationFailed)
         );
         drop(failure);
         assert_eq!(compiled.cursor_positions(), prior);
-        assert_eq!(history.as_slice(), [Probe(1, 1, 1)]);
+        assert_eq!(history.as_slice(), [probe(1, 1, 1)]);
         assert_eq!(history.numeric().len(), 1);
         assert_eq!(history.numeric().revision(), 0);
-        assert_eq!(
-            compiled.accepts_history(&history, &Probe(2, 2, 1)),
-            Ok(Some(true))
-        );
+        assert_eq!(compiled.accepts_history(&history, &fresh), Ok(Some(true)));
     }
 
     #[test]
-    fn foreign_owner_is_rejected_before_even_head_mismatch_projections() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        static PROJECTIONS: AtomicUsize = AtomicUsize::new(0);
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        struct Counted(Probe);
-        impl Event for Counted {
-            type Component = <Probe as Event>::Component;
-            type Arity = N3;
-            fn component(self, index: usize) -> Self::Component {
-                PROJECTIONS.fetch_add(1, Ordering::SeqCst);
-                self.0.component(index)
-            }
-            fn coordinate(component: Self::Component) -> usize {
-                Probe::coordinate(component)
-            }
-        }
-        let store = Arc::new(Store::new().unwrap());
-        let foreign = Arc::new(Store::new().unwrap());
-        let rule = Rule::<Counted>::new(
-            RuleMode::Require,
-            Head::new([
-                ComponentPattern::variable("actor"),
-                ComponentPattern::constant(Component3::C1(2)),
-                ComponentPattern::variable("resource"),
-            ]),
-            RegexExpr::epsilon(),
-        );
-        let mut compiled = CompiledRule::new(store, rule).unwrap();
-        let history = History::new(foreign).unwrap();
+    fn foreign_owner_is_rejected_before_encoding_candidate() {
+        let store = Arc::new(Store::new(4).unwrap());
+        let history = History::new(Arc::new(Store::new(4).unwrap())).unwrap();
+        let mut compiled = CompiledRule::new(Arc::clone(&store), reads()).unwrap();
+        let fields = store.fields();
+        let candidate = Record::new([("new", Value::int(1))]);
         assert_eq!(
-            compiled.accepts_history(&history, &Counted(Probe(1, 3, 1))),
+            compiled.accepts_history(&history, &candidate),
             Err(HistoryError::WrongHistoryOwner)
         );
-        assert_eq!(PROJECTIONS.load(Ordering::SeqCst), 0);
+        assert_eq!(store.fields(), fields);
         assert!(compiled.cursor_positions().is_empty());
     }
 
     #[test]
     fn four_coordinate_decisions_bind_and_retain_the_whole_candidate() {
-        use history_syntax::Component4;
-        type Four = (u8, u8, u8, u8);
-
-        let variable = |index, name| {
-            TestExpr::<Four>::atom(
+        let four = |p, h, a, l| {
+            Record::new([
+                ("principal", Value::int(p)),
+                ("handle", Value::int(h)),
+                ("action", Value::int(a)),
+                ("label", Value::int(l)),
+            ])
+        };
+        let variable = |field| {
+            TestExpr::atom(
                 Comparison::Eq,
-                AtomPattern::new(Component(index), ComponentPattern::variable(name)),
+                AtomPattern::new(field, Pattern::variable(field)),
             )
         };
-        let rule = Rule::<Four>::new(
+        let rule = Rule::new(
             RuleMode::Require,
             Head::new([
-                ComponentPattern::variable("principal"),
-                ComponentPattern::variable("handle"),
-                ComponentPattern::constant(Component4::C2(3)),
-                ComponentPattern::variable("label"),
+                ("principal", Pattern::variable("principal")),
+                ("handle", Pattern::variable("handle")),
+                ("action", Pattern::constant(3)),
+                ("label", Pattern::variable("label")),
             ]),
             RegexExpr::star(RegexExpr::test(TestExpr::and([
-                variable(0, "principal"),
-                variable(1, "handle"),
+                variable("principal"),
+                variable("handle"),
                 TestExpr::atom(
                     Comparison::Eq,
-                    AtomPattern::new(Component(2), ComponentPattern::constant(Component4::C2(1))),
+                    AtomPattern::new("action", Pattern::constant(1)),
                 ),
-                variable(3, "label"),
+                variable("label"),
             ]))),
         );
-        let store = Arc::new(Store::<Four>::new().unwrap());
-        let mut history = History::from_events(Arc::clone(&store), [(7, 11, 1, 9); 2]).unwrap();
+        let store = Arc::new(Store::new(4).unwrap());
+        let mut history =
+            History::from_events(Arc::clone(&store), [four(7, 11, 1, 9), four(7, 11, 1, 9)])
+                .unwrap();
         let mut compiled = CompiledRule::new(store, rule).unwrap();
-        let matching = (7, 11, 3, 9);
+        let matching = four(7, 11, 3, 9);
         assert_eq!(
             compiled.accepts_history(&history, &matching),
             Ok(Some(true))
         );
-        for different in [(8, 11, 3, 9), (7, 12, 3, 9), (7, 11, 3, 8)] {
+        for different in [four(8, 11, 3, 9), four(7, 12, 3, 9), four(7, 11, 3, 8)] {
             assert_eq!(
                 compiled.accepts_history(&history, &different),
                 Ok(Some(false))
             );
         }
-        assert_eq!(compiled.accepts_history(&history, &(7, 11, 4, 9)), Ok(None));
-        history.push((7, 11, 1, 8)).unwrap();
+        assert_eq!(
+            compiled.accepts_history(&history, &four(7, 11, 4, 9)),
+            Ok(None)
+        );
+        history.push(four(7, 11, 1, 8)).unwrap();
         assert_eq!(
             compiled.accepts_history(&history, &matching),
             Ok(Some(false))

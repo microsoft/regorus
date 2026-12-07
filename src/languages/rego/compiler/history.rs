@@ -2,15 +2,13 @@
 // Licensed under the MIT License.
 
 //! Lowering of `history.require(request, language)` / `history.forbid(...)`
-//! into one typed history-table rule evaluated by a single `HistoryStep`.
+//! over named record fields into one history-table rule evaluated by a single `HistoryStep`.
 
 #![allow(clippy::pattern_type_mismatch)]
 
 use super::{Compiler, CompilerError, Register, Result, SpannedCompilerError};
 use crate::ast::{ArithOp, BinOp, BoolOp, Expr, ExprRef};
-use crate::languages::history_table::{
-    table_rule, SourceComponent, SourceEvent, ACTION, PRINCIPAL, RESOURCE,
-};
+use crate::languages::history_table::table_rule;
 use crate::lexer::Span;
 use crate::rvm::instructions::HistoryStepParams;
 use crate::rvm::program::HistoryTable;
@@ -20,19 +18,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use history_syntax::{
-    AtomPattern, Comparison, Component, ComponentPattern, Head, RegexExpr, Rule, RuleMode, TestExpr,
+    AtomPattern, Comparison, Head, Pattern, RegexExpr, Rule, RuleMode, TestExpr,
+    Value as RecordValue,
 };
 
 /// Maximum number of history events one `HistoryStep` dispatch consumes.
 pub const HISTORY_BATCH_SIZE: u32 = 256;
-
-const COORDINATES: [(&str, Component); 3] = [
-    ("principal", PRINCIPAL),
-    ("action", ACTION),
-    ("resource", RESOURCE),
-];
-
-type Event<'a> = SourceEvent<'a>;
 
 pub(super) fn history_mode(path: &str) -> Option<RuleMode> {
     match path {
@@ -58,6 +49,7 @@ impl Compiler<'_> {
         let rule = Rule::new(mode, lower_request(request)?, lower_language(language)?);
         let table_rule = table_rule(&rule)
             .map_err(|error| general(format!("invalid history rule: {error}")).at(span))?;
+        rule.dispose();
         if self.program.history_tables.is_empty() {
             self.program
                 .add_history_table(HistoryTable { rules: Vec::new() });
@@ -114,80 +106,62 @@ fn string_literal(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn coordinate(name: &str) -> Option<Component> {
-    COORDINATES
-        .iter()
-        .find(|&&(coordinate, _)| coordinate == name)
-        .map(|&(_, component)| component)
-}
-
-fn tagged(component: Component, text: &str) -> SourceComponent<'_> {
-    match component {
-        PRINCIPAL => SourceComponent::Principal(text),
-        ACTION => SourceComponent::Action(text),
-        _ => SourceComponent::Resource(text),
+/// A string literal or a 64-bit signed integer literal.
+fn constant(expr: &Expr) -> Option<RecordValue> {
+    match expr {
+        Expr::Number {
+            value: Value::Number(number),
+            ..
+        } => number.as_i64().map(RecordValue::Int),
+        _ => string_literal(expr).map(RecordValue::str),
     }
 }
 
-fn lower_request(expr: &Expr) -> Result<Head<Event<'_>>> {
-    const SHAPE: &str =
-        "request pattern must be an object with string keys principal, action, resource";
+/// A request variable usable on the right of a comparison or as a request field value.
+fn variable(expr: &Expr) -> Option<&str> {
+    var_name(expr).filter(|name| !matches!(*name, "_" | "any"))
+}
+
+fn lower_request(expr: &Expr) -> Result<Head> {
+    const SHAPE: &str = "request pattern must be an object with string field names";
     let Expr::Object { fields, .. } = expr else {
         return Err(invalid(expr, SHAPE));
     };
-    let mut slots: [Option<ComponentPattern<SourceComponent<'_>>>; 3] = [None, None, None];
+    let mut slots: Vec<(String, Pattern)> = Vec::new();
     for (_, key, value) in fields {
-        let (name, component) = string_literal(key)
-            .and_then(|name| Some((name, coordinate(name)?)))
-            .ok_or_else(|| invalid(key, SHAPE))?;
-        let slot = slots
-            .get_mut(component.index())
-            .ok_or_else(|| invalid(key, SHAPE))?;
-        if slot.is_some() {
-            return Err(invalid(
-                key,
-                format!("duplicate request coordinate `{name}`"),
-            ));
+        let name = string_literal(key).ok_or_else(|| invalid(key, SHAPE))?;
+        if slots.iter().any(|(field, _)| field == name) {
+            return Err(invalid(key, format!("duplicate request field `{name}`")));
         }
-        *slot = Some(if let Some(constant) = string_literal(value) {
-            ComponentPattern::constant(tagged(component, constant))
+        let pattern = if let Some(value) = constant(value) {
+            Pattern::Constant(value)
         } else {
             match var_name(value) {
-                Some("_") => continue,
-                Some(variable) if coordinate(variable).is_some() => {
-                    return Err(invalid(
-                        value,
-                        format!("variable `{variable}` shadows the coordinate name; rename it"),
-                    ));
-                }
+                // `$` never occurs in Rego identifiers, so `_` binds an unreachable variable.
+                Some("_") => Pattern::variable(format!("${name}")),
                 Some("any") => {
                     return Err(invalid(
                         value,
                         "variable `any` names the universal history; rename it",
                     ));
                 }
-                Some(variable) => ComponentPattern::variable(variable),
+                Some(variable) => Pattern::variable(variable),
                 None => {
                     return Err(invalid(
                         value,
                         format!(
-                            "request coordinate `{name}` must be a string constant or a variable"
+                            "request field `{name}` must be a string or integer constant or a variable"
                         ),
                     ));
                 }
             }
-        });
+        };
+        slots.push((name.into(), pattern));
     }
-    // `$` never occurs in Rego identifiers, so wildcard slots bind unreachable variables.
-    let [principal, action, resource] = slots;
-    Ok(Head::new([
-        principal.unwrap_or_else(|| ComponentPattern::variable("$principal")),
-        action.unwrap_or_else(|| ComponentPattern::variable("$action")),
-        resource.unwrap_or_else(|| ComponentPattern::variable("$resource")),
-    ]))
+    Ok(Head::new(slots))
 }
 
-fn lower_language(expr: &Expr) -> Result<RegexExpr<Event<'_>>> {
+fn lower_language(expr: &Expr) -> Result<RegexExpr> {
     Ok(match expr {
         Expr::Var { .. } => match var_name(expr) {
             Some("any") => RegexExpr::all(),
@@ -256,8 +230,8 @@ fn lower_language(expr: &Expr) -> Result<RegexExpr<Event<'_>>> {
     })
 }
 
-fn lower_atom(expr: &Expr) -> Result<TestExpr<Event<'_>>> {
-    const SHAPE: &str = "comparison must be `principal|action|resource == term` or `!= term`";
+fn lower_atom(expr: &Expr) -> Result<TestExpr> {
+    const SHAPE: &str = "comparison must be `field == term` or `field != term`";
     let Expr::BoolExpr { op, lhs, rhs, .. } = expr else {
         return Err(invalid(expr, SHAPE));
     };
@@ -266,28 +240,18 @@ fn lower_atom(expr: &Expr) -> Result<TestExpr<Event<'_>>> {
         BoolOp::Ne => Comparison::Neq,
         _ => return Err(invalid(expr, SHAPE)),
     };
-    let component = var_name(lhs)
-        .and_then(coordinate)
+    let field = var_name(lhs)
+        .filter(|name| !matches!(*name, "_" | "any"))
         .ok_or_else(|| invalid(expr, SHAPE))?;
-    let pattern = if let Some(constant) = string_literal(rhs) {
-        ComponentPattern::constant(tagged(component, constant))
+    let pattern = if let Some(value) = constant(rhs) {
+        Pattern::Constant(value)
     } else {
-        match var_name(rhs) {
-            Some(variable)
-                if variable != "_" && variable != "any" && coordinate(variable).is_none() =>
-            {
-                ComponentPattern::variable(variable)
-            }
-            _ => {
-                return Err(invalid(
-                    rhs,
-                    "comparison term must be a string constant or a request variable",
-                ));
-            }
-        }
+        Pattern::variable(variable(rhs).ok_or_else(|| {
+            invalid(
+                rhs,
+                "comparison term must be a string or integer constant or a request variable",
+            )
+        })?)
     };
-    Ok(TestExpr::atom(
-        comparison,
-        AtomPattern::new(component, pattern),
-    ))
+    Ok(TestExpr::atom(comparison, AtomPattern::new(field, pattern)))
 }

@@ -1,14 +1,14 @@
 //! The rule/diagnostic pairing a policy table is built from, generalized over the per-policy
 //! context a denial renders from.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 #[cfg(verus_keep_ghost)]
 use self::verify::{diagnostic_identity, policy_rule_diagnostic, policy_rule_source};
 use super::atoms::{PRINCIPAL_VAR, RESOURCE_VAR};
 #[cfg(verus_keep_ghost)]
-use history_syntax::spec::events::PatternView;
-use history_syntax::{ComponentPattern, Event, Head, RegexExpr, Rule, RuleMode};
+use history_syntax::spec::records::PatternView;
+use history_syntax::{Head, Pattern, RegexExpr, Rule, RuleMode, Value};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::view::DeepView;
@@ -21,10 +21,9 @@ pub type Diagnostic<C> = NativeDiagnostic<C>;
 
 /// One trace-policy rule paired with the diagnostic its violation surfaces.
 #[verus_verify(external_body)]
-#[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(E))]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(C))]
-pub struct PolicyRule<E: Event, C> {
-    pub rule: Rule<E>,
+pub struct PolicyRule<C> {
+    pub rule: Rule,
     pub diagnostic: Diagnostic<C>,
 }
 
@@ -48,8 +47,8 @@ impl<C> NativeDiagnostic<C> {
 pub mod verify {
     use super::*;
 
-    pub uninterp spec fn policy_rule_source<E: Event, C>(item: PolicyRule<E, C>) -> Rule<E>;
-    pub uninterp spec fn policy_rule_diagnostic<E: Event, C>(item: PolicyRule<E, C>) -> int;
+    pub uninterp spec fn policy_rule_source<C>(item: PolicyRule<C>) -> Rule;
+    pub uninterp spec fn policy_rule_diagnostic<C>(item: PolicyRule<C>) -> int;
 
     // Identity of the supplied native Box only; no freshness or output law.
     pub open spec fn diagnostic_identity<C>(diagnostic: Diagnostic<C>) -> int {
@@ -92,44 +91,41 @@ pub fn diagnostic_from_fn<C, F: Fn(&C) -> (String, Vec<String>) + 'static>(
 #[verus_verify(external_body)]
 #[verus_spec(result => ensures policy_rule_source(result) == rule,
     policy_rule_diagnostic(result) == diagnostic_identity(diagnostic))]
-pub(crate) fn pack_policy_rule<E: Event, C>(
-    rule: Rule<E>,
-    diagnostic: Diagnostic<C>,
-) -> PolicyRule<E, C> {
+pub(crate) fn pack_policy_rule<C>(rule: Rule, diagnostic: Diagnostic<C>) -> PolicyRule<C> {
     PolicyRule { rule, diagnostic }
 }
 
-/// Builds a `Forbid` rule using the three-ary `(principal, action, resource)` convention.
+/// Forbids the action for a candidate with a principal and a resource when `tail` matches.
 #[verus_verify]
-#[verus_spec(result => requires history_syntax::spec::events::arity::<E>() == 3,
-    ensures
+#[verus_spec(result => ensures
     policy_rule_source(result).mode == RuleMode::Forbid,
     policy_rule_source(result).head@ == seq![
-        PatternView::Variable(seq!['p']), PatternView::Constant(action), PatternView::Variable(seq!['r']),
+        ("action"@, PatternView::Constant(action@)),
+        ("principal"@, PatternView::Variable(PRINCIPAL_VAR@)),
+        ("resource"@, PatternView::Variable(RESOURCE_VAR@)),
     ],
     policy_rule_source(result).tail == tail,
     policy_rule_diagnostic(result) == diagnostic_identity(diagnostic),
 )]
-// The iterator proof below needs a Vec built by pushes, not vec!.
-#[allow(clippy::vec_init_then_push)]
-pub fn forbid<E: Event, C>(
-    action: E::Component,
-    tail: RegexExpr<E>,
-    diagnostic: Diagnostic<C>,
-) -> PolicyRule<E, C> {
+pub fn forbid<C>(action: Value, tail: RegexExpr, diagnostic: Diagnostic<C>) -> PolicyRule<C> {
+    // Already in canonical field order.
+    let head = Head(vec![
+        (String::from_str("action"), Pattern::Constant(action)),
+        (
+            String::from_str("principal"),
+            Pattern::Variable(String::from_str(PRINCIPAL_VAR)),
+        ),
+        (
+            String::from_str("resource"),
+            Pattern::Variable(String::from_str(RESOURCE_VAR)),
+        ),
+    ]);
     proof! {
-        reveal_strlit("p");
-        reveal_strlit("r");
-        assert(PRINCIPAL_VAR@ == seq!['p']);
-        assert(RESOURCE_VAR@ == seq!['r']);
+        broadcast use {vstd::std_specs::vec::group_vec_axioms, vstd::seq::group_seq_lemmas};
+        assert(head@ =~= seq![("action"@, PatternView::Constant(action@)),
+            ("principal"@, PatternView::Variable(PRINCIPAL_VAR@)),
+            ("resource"@, PatternView::Variable(RESOURCE_VAR@))]);
     }
-    let mut slots = Vec::with_capacity(3);
-    slots.push(ComponentPattern::Variable(String::from_str(PRINCIPAL_VAR)));
-    slots.push(ComponentPattern::Constant(action));
-    slots.push(ComponentPattern::Variable(String::from_str(RESOURCE_VAR)));
-    let iter = slots.into_iter();
-    proof! { vstd::std_specs::iter::axiom_from_iterator_ensures(iter); }
-    let head = Head::new(iter);
     let rule = Rule::new(RuleMode::Forbid, head, tail);
     pack_policy_rule(rule, diagnostic)
 }

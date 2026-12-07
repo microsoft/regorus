@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
-use regorus::languages::history_table::{HistoryStore, ACTION, PRINCIPAL, RESOURCE};
+use regorus::languages::history_table::{HistoryStore, Record, Value as RecordValue};
 use regorus::languages::rego::compiler::Compiler;
 use regorus::rvm::vm::RegoVM;
 use regorus::{Engine, Value};
@@ -23,21 +23,25 @@ fn history_table_case(c: &mut Criterion, name: &str, language: &str) {
     let policy = engine.compile_with_entrypoint(&"data.t.r0".into()).unwrap();
     let program = Compiler::compile_from_policy(&policy, &["data.t.r0"]).unwrap();
     let store = Arc::new(HistoryStore::new());
-    let principal = store.intern(PRINCIPAL, "alice").unwrap();
-    let resource = store.intern(RESOURCE, "document").unwrap();
-    let edit = store.intern(ACTION, "edit").unwrap();
-    let release = store.intern(ACTION, "release").unwrap();
-    let event = store.event(&[principal, edit, resource]).unwrap();
-    let request = store.event(&[principal, release, resource]).unwrap();
+    let record = |action: &str| {
+        Record::new([
+            ("principal", RecordValue::str("alice")),
+            ("action", RecordValue::str(action)),
+            ("resource", RecordValue::str("document")),
+        ])
+    };
+    let event = record("edit");
+    let request = record("release");
     let mut group = c.benchmark_group(name);
     for length in [16, 256, 4096] {
         let history = store.new_history().unwrap();
-        let events = vec![event; length];
+        let events = vec![event.clone(); length];
         store.append(&history, &events).unwrap();
         let mut vm = RegoVM::new();
         vm.load_program(program.clone());
         vm.attach_history(store.clone()).unwrap();
-        vm.set_history_input(history.clone(), request).unwrap();
+        vm.set_history_input(history.clone(), request.clone())
+            .unwrap();
         assert_eq!(
             vm.execute_entry_point_by_name("data.t.r0").unwrap(),
             Value::Bool(true)
@@ -67,7 +71,9 @@ fn history_table_case(c: &mut Criterion, name: &str, language: &str) {
         let mut primer = RegoVM::new();
         primer.load_program(program.clone());
         primer.attach_history(store.clone()).unwrap();
-        primer.set_history_input(history.clone(), request).unwrap();
+        primer
+            .set_history_input(history.clone(), request.clone())
+            .unwrap();
         group.bench_with_input(
             BenchmarkId::new("append_one_warm", length),
             &length,
@@ -79,7 +85,9 @@ fn history_table_case(c: &mut Criterion, name: &str, language: &str) {
                             primer.execute_entry_point_by_name("data.t.r0").unwrap(),
                             Value::Bool(true),
                         );
-                        store.append(&history, &[event]).unwrap();
+                        store
+                            .append(&history, std::slice::from_ref(&event))
+                            .unwrap();
                     },
                     |()| black_box(vm.execute_entry_point_by_name("data.t.r0").unwrap()),
                     BatchSize::PerIteration,

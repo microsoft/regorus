@@ -4,6 +4,7 @@
 use crate::limits::LimitError;
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+use history_syntax::Ty;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -12,6 +13,16 @@ use vstd::prelude::*;
 pub enum HistoryError {
     #[error("invalid history policy at {path}: {message}")]
     InvalidPolicy { path: String, message: &'static str },
+    #[error("field {field} holds {expected} values, got {found}")]
+    FieldType {
+        field: String,
+        expected: Ty,
+        found: Ty,
+    },
+    #[error("field {field} exceeds the store capacity of {capacity} fields")]
+    FieldCapacity { field: String, capacity: usize },
+    #[error("field {field} occurs twice in one record")]
+    DuplicateField { field: String },
     #[error("history variable {name:?} is not bound by request pattern")]
     UnboundVariable { name: String },
     #[error("history symbolic graph payload exceeds {limit} bytes")]
@@ -32,10 +43,10 @@ pub enum HistoryError {
     WrongHistoryOwner,
     #[error("checkpoint does not belong to this history")]
     WrongCheckpointOwner,
-    #[error("checkpoint precedes the retained history")]
-    CheckpointEvicted,
     #[error("checkpoint is beyond the current history")]
     CheckpointBeyondHistory,
+    #[error("checkpoint precedes the retained history")]
+    CheckpointEvicted,
     #[error("history revision exhausted")]
     RevisionExhausted,
     #[error("history changed from revision {expected} to {actual}")]
@@ -138,15 +149,18 @@ impl HistoryError {
 #[verus_verify(external_derive)]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompileError {
-    /// The head must have exactly the event type's number of coordinates.
-    #[error("head has {found} slots but the event type has {expected}")]
-    HeadArity { expected: usize, found: usize },
-    /// Tagged constants may only be used in their own coordinate.
-    #[error("constant of coordinate {coordinate} used in coordinate {component}")]
-    ComponentCoordinate { component: usize, coordinate: usize },
-    /// One variable name occurs in different product components in the same rule.
-    #[error("variable {name:?} occurs in different product components")]
-    VariableComponentConflict { name: String },
+    #[error("field {field} holds {expected} values, got {found}")]
+    FieldType {
+        field: String,
+        expected: Ty,
+        found: Ty,
+    },
+    #[error("field {field} exceeds the store capacity of {capacity} fields")]
+    FieldCapacity { field: String, capacity: usize },
+    #[error("field {field} occurs twice in one head")]
+    DuplicateHeadField { field: String },
+    #[error("variable {name:?} occurs in different fields")]
+    VariableFieldConflict { name: String },
     /// A tail references a variable that its head does not bind.
     #[error("tail variable {name:?} is not bound by the head")]
     UnboundVariable { name: String },
@@ -156,9 +170,22 @@ pub enum CompileError {
 
 #[verus_verify]
 impl From<HistoryError> for CompileError {
-    #[verus_spec(result => ensures result == Self::Runtime(error))]
     fn from(error: HistoryError) -> Self {
-        Self::Runtime(error)
+        match error {
+            HistoryError::FieldType {
+                field,
+                expected,
+                found,
+            } => Self::FieldType {
+                field,
+                expected,
+                found,
+            },
+            HistoryError::FieldCapacity { field, capacity } => {
+                Self::FieldCapacity { field, capacity }
+            }
+            other => Self::Runtime(other),
+        }
     }
 }
 
@@ -171,7 +198,13 @@ impl vstd::std_specs::convert::FromSpecImpl<LimitError> for HistoryError {
 
 impl vstd::std_specs::convert::FromSpecImpl<HistoryError> for CompileError {
     open spec fn obeys_from_spec() -> bool { true }
-    open spec fn from_spec(error: HistoryError) -> Self { Self::Runtime(error) }
+    open spec fn from_spec(error: HistoryError) -> Self {
+        match error {
+            HistoryError::FieldType { field, expected, found } => Self::FieldType { field, expected, found },
+            HistoryError::FieldCapacity { field, capacity } => Self::FieldCapacity { field, capacity },
+            other => Self::Runtime(other),
+        }
+    }
 }
 
 }

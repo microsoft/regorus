@@ -1,10 +1,6 @@
 //! Verified `eq_spec`-keyed map: entries in insertion order behind a chained hash index on
 //! `KeyHash::key_hash`. Under `key_laws` `find` is a lookup on `eq_spec` classes, by proof;
 //! nothing here assumes anything about `std::hash::Hash`.
-//!
-//! Keys are user component types, so user `Eq`/`KeyHash` code runs under the store lock. A panic
-//! there unwinds through the lock and is outside the trusted base: Verus assumes the lock
-//! invariant on re-entry, and the contracts below hold only for code that returns.
 
 use alloc::vec::Vec;
 use hashconsius::index::Buckets;
@@ -121,6 +117,11 @@ impl<K: Eq + KeyHash, V> KeyedMap<K, V> {
             None => None,
         }
     }
+
+    /// Consume the hash index and return its entries in insertion order.
+    pub fn into_entries(self) -> (entries: Vec<(K,V)>)
+        ensures entries@ == self@,
+    { self.entries }
 
     pub fn at(&self, i: usize) -> (r: &(K, V))
         requires i < self@.len(),

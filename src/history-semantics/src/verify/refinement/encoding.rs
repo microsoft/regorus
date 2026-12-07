@@ -1,29 +1,25 @@
-//! Layer 1: typed rules and pairs as numeric ones.
+//! Sparse records and compiled rules as numeric search inputs.
 //!
-//! The typed-to-numeric bridge is the existing verified front end, which the analyzer already
-//! calls (`PolicyAnalyzer::add_rule` and `tail_included`): `flatten_rule_parts` (`junco_core::verify::flatten`,
-//! `flattened`, `flattening_preserves_semantics`), `lower_flat` with the analyzer's encoder
-//! (`junco_core::verify::encoding`, `lowering`, `lemma_dsl_later_maps_preservation`), and the
-//! graph compiler (`crate::compile`, `lemma_flat_regex`, the `compile` contract). This layer only
-//! adds what those do not state: the numeric rule with its mode, the whole-candidate valuation
-//! the analyzer uses (the runtime uses head bindings, with 0 at unbound components), and
-//! renaming invariance for fresh values.
-use super::semantics::*;
+//! `record_language::flattening_preserves_semantics` relates the named rule to a
+//! lowered pair, including missing fields. `lemma_front_end_denies` transfers that
+//! result from the runtime's head bindings to the analyzer's whole-candidate valuation.
 use crate::compile::verify as numeric;
-use history_syntax::Event;
-use history_syntax::spec::events::RuleView;
+use history_syntax::Value;
+use history_syntax::spec::records::{FieldView, RecordView, ValueView};
 use history_syntax::syntax::{Component, Rule, RuleMode};
+use junco_core::spec::questions::{DomainsView, domain_at, event_in};
 use junco_core::spec::semantics::{rule_violated_view, violated_by};
 
 use junco_core::flat::verify as portable;
-use junco_core::flat::{FlatHead, FlatPair, FlatRule};
+use junco_core::flat::{FlatHead, FlatPair};
 use junco_core::flat::{FlatRegex, FlatTerm, FlatTest};
 use junco_core::kernel::verify as model;
 
+use junco_core::compile::{RegistryView, registry_extends, registry_wf};
 use junco_core::verify::encoding as enc;
-use junco_core::verify::flatten as fl;
 use junco_core::verify::history_specs as language;
 use junco_core::verify::history_specs::{EventView, Regex, Subst};
+use junco_core::verify::record_language as record;
 use vstd::prelude::*;
 
 verus! {
@@ -35,20 +31,26 @@ pub open spec fn n_lang(theta: Subst, r: Regex<model::Test>, w: Seq<EventView>) 
     language::numeric_lang(model::gsem(theta), r, w)
 }
 
-/// A numeric head: a code per constant component, `None` for a variable.
-pub type NHead = Seq<Option<nat>>;
+/// A numeric head keeps presence checks distinct from unconstrained coordinates.
+pub type NHead = language::Head;
 
 /// A numeric rule. Tail atoms compare component `i` with a code or with `Variable(i)`, which reads
 /// the candidate's component `i`.
 pub struct NRule { pub mode: RuleMode, pub head: NHead, pub tail: Regex<model::Test> }
 
+pub open spec fn head_operand(h: language::HeadField) -> Option<nat> {
+    match h { language::HeadField::Any => None, language::HeadField::Bind => Some(0),
+        language::HeadField::Constant(v) => Some(v) }
+}
+
 pub open spec fn n_head_field(h: NHead, c: Component) -> Option<nat> {
-    if (c.0 as nat) < h.len() { h[c.0 as int] } else { None }
+    if (c.0 as nat) < h.len() { head_operand(h[c.0 as int]) } else { None }
 }
 
 pub open spec fn n_head_matches(h: NHead, theta: Subst) -> bool {
     h.len() == theta.len() && forall|i: int| 0 <= i < h.len() ==>
-        (#[trigger] h[i] matches Some(v) ==> theta[i] == v)
+        match #[trigger] h[i] { language::HeadField::Any => true,
+            language::HeadField::Bind => theta[i] != 0, language::HeadField::Constant(v) => theta[i] == v }
 }
 
 pub open spec fn n_rule_denies(rule: NRule, theta: Subst, w: Seq<EventView>) -> bool {
@@ -80,31 +82,55 @@ pub open spec fn n_theta_ok(d: NDomains, theta: Subst) -> bool {
     language::event_wf(theta, d.len()) && n_event_in(d, theta)
 }
 
+/// A finite declaration ranges over present values only. Unregistered coordinates have
+/// no declaration; a partial codebook need only agree on values for which it has receipts.
+pub open spec fn domains_encoded(domains: DomainsView, d: NDomains, fields: RegistryView, book: enc::Codebook<Value>) -> bool {
+    &&& d.len() == book.len()
+    &&& forall|k: FieldView| #[trigger] domain_at(domains,k) is Some ==> exists|i:int|
+        0 <= i < fields.len() && (#[trigger] fields[i]).0 == k
+    &&& forall|i:int| 0 <= i < d.len() ==> {
+        let declared = if i < fields.len() { domain_at(domains,fields[i].0) } else { None };
+        match (declared, #[trigger] d[i]) {
+            (None,None) => true,
+            (Some(values),Some(codes)) => !codes.contains(0) && forall|v:ValueView,id:u64|
+                #[trigger] record::value_receipt(book,enc::field_at(i),v,id) ==> (codes.contains(id as nat) == values.contains(v)),
+            _ => false,
+        }
+    }
+}
+
+pub proof fn lemma_domains_encoded(domains: DomainsView, d: NDomains, fields: RegistryView, book: enc::Codebook<Value>,
+    row: RecordView, slots: Seq<u64>, e: EventView)
+    requires registry_wf(fields,book.len()), domains_encoded(domains,d,fields,book),
+        record::record_encoded(fields,book,row,slots), enc::event_representation(slots,e),
+    ensures event_in(domains,row) == n_event_in(d,e),
+{
+    if event_in(domains,row) {
+        assert forall|i:int| 0 <= i < d.len() implies (#[trigger] d[i] matches Some(codes) ==> codes.contains(e[i])) by {
+            assert(record::sparse_slot(fields,book,row,i,slots[i]));
+            assert(e[i] == slots[i] as nat);
+            if d[i] is Some { assert(domain_at(domains,fields[i].0) is Some); }
+        }
+    }
+    if n_event_in(d,e) {
+        assert forall|k:FieldView| #[trigger] domain_at(domains,k) is Some implies row.contains_key(k)
+            && junco_core::spec::questions::in_domain(domain_at(domains,k),row[k]) by {
+            let i = choose|i:int| 0 <= i < fields.len() && (#[trigger] fields[i]).0 == k;
+            assert(record::sparse_slot(fields,book,row,i,slots[i]));
+            assert(e[i] == slots[i] as nat);
+            assert(d[i] is Some);
+        }
+    }
+}
+
 // ----- the verified front end -----
 
-/// The view of an executable rule.
-pub open spec fn rule_view<E: Event>(rule: Rule<E>) -> RuleView<E::Component> {
-    RuleView { mode: rule.mode, head: rule.head@, tail: rule.tail@ }
-}
-
-/// What the analyzer's front end establishes for an added rule: the verified `flatten_rule`
-/// (`flattening_client` gives `flattened`, hence `head_scoped` and `regex_scoped`) and
-/// `lower_flat` (`lowering` and `constants_in_domain` for the encoder's books).
-pub open spec fn front_end_ok<E: Event>(
-    rule: Rule<E>, flat: FlatRule<E::Component>, template: FlatPair<u64>,
-    maps: enc::Codebook<E::Component>, domain: enc::Domain<E::Component>,
-) -> bool {
-    &&& fl::flattened::<E>(rule, flat)
-    &&& enc::lowering(flat.source, template, maps, fl::component_equality::<E>())
-    &&& enc::constants_in_domain(flat.source, domain)
-}
-
-pub open spec fn head_code(h: FlatHead<u64>) -> Option<nat> {
-    match h { FlatHead::Constant(v) => Some(v as nat), _ => None }
+pub open spec fn head_code(h: FlatHead<u64>) -> language::HeadField {
+    h@
 }
 
 /// The numeric rule `n` searched by the analyzer stands for the lowered template: same mode and
-/// head constants, and a tail with the template's language (`numeric::source_regex`) under every
+/// head (including binder presence), and a tail with the template's language under every
 /// valuation. The `compile` contract gives the tail clause for the compiled graph root.
 pub open spec fn represents(n: NRule, mode: RuleMode, template: FlatPair<u64>) -> bool {
     &&& n.mode == mode
@@ -113,7 +139,7 @@ pub open spec fn represents(n: NRule, mode: RuleMode, template: FlatPair<u64>) -
         ==> #[trigger] n_lang(theta, n.tail, w) == numeric::source_regex(template, template.root as nat, theta, w)
 }
 
-/// Agreement includes the valuation lengths formerly fixed by the tuple type.
+/// Valuations must span the same field registry as the template.
 pub open spec fn agrees_on_binds(template: FlatPair<u64>, a: Subst, b: Subst) -> bool {
     a.len() == template.head@.len() && b.len() == template.head@.len()
         && forall|i: int| 0 <= i < template.head@.len() && #[trigger] numeric::head_view(template)[i] is Bind
@@ -130,40 +156,28 @@ pub open spec fn stmt_source_regex_local() -> bool {
                 == #[trigger] numeric::source_regex(template, template.root as nat, b, w))
 }
 
-/// Typed denial is numeric denial for a rule passed through the front end. Proof plan, from
-/// existing results: `enc::lemma_dsl_later_maps_preservation` (typed head and language equal the
-/// numeric flat ones), `numeric::lemma_flat_head` and `numeric::lemma_flat_regex` (flat language
-/// equals `source_regex` under the head bindings), `stmt_source_regex_local`, and `represents`.
-/// Like the runtime's typed guarantees, it is conditional on the encoder's books (`maps_wf`, which
-/// requires nonzero codes) and on the pair being encoded. Tails (`tail_included`) are the case
-/// `mode = Forbid`.
-pub open spec fn stmt_front_end_denies<E: Event>() -> bool {
-    forall|rule: Rule<E>, flat: FlatRule<E::Component>, template: FlatPair<u64>,
-        maps: enc::Codebook<E::Component>, later: enc::Codebook<E::Component>,
-        domain: enc::Domain<E::Component>, n: NRule,
-        candidate: Seq<E::Component>,
-        history: Seq<Seq<E::Component>>,
-        request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>|
-        #![trigger front_end_ok(rule, flat, template, maps, domain), represents(n, rule.mode, template),
-            enc::extends(maps, later, fl::component_equality::<E>()),
-            enc::event_encoded(later, fl::component_equality::<E>(), domain, candidate, request),
-            enc::word_encoded(later, fl::component_equality::<E>(), domain, history, word),
+/// A stored compiled rule and a sparse record/word encoded in any later compatible book
+/// give the same denial in the record semantics and the numeric search.
+pub open spec fn stmt_front_end_denies() -> bool {
+    forall|rule: Rule, template: FlatPair<u64>, old_fields: RegistryView, maps: enc::Codebook<Value>,
+        fields: RegistryView, later: enc::Codebook<Value>, n: NRule, candidate: RecordView,
+        history: Seq<RecordView>, request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>|
+        #![trigger record::compiled(rule, template, old_fields, maps), represents(n, rule.mode, template),
+            record::record_encoded(fields, later, candidate, request), record::word_encoded(fields, later, history, word),
             enc::event_representation(request, theta), enc::word_representation(word, w)]
-        front_end_ok(rule, flat, template, maps, domain) && represents(n, rule.mode, template)
-            && candidate.len() == rule.head@.len()
-            && enc::extends(maps, later, fl::component_equality::<E>())
-            && enc::maps_wf(later, fl::component_equality::<E>(), domain)
-            && enc::event_encoded(later, fl::component_equality::<E>(), domain, candidate, request)
-            && enc::word_encoded(later, fl::component_equality::<E>(), domain, history, word)
-            && enc::event_representation(request, theta) && enc::word_representation(word, w)
-            ==> (rule_violated_view(rule_view(rule), candidate, history) == n_rule_denies(n, theta, w))
+        record::compiled(rule, template, old_fields, maps) && represents(n, rule.mode, template)
+        && registry_extends(old_fields, fields) && registry_wf(old_fields, template.head@.len())
+        && registry_wf(fields, template.head@.len()) && later.len() == template.head@.len()
+        && enc::extends(maps, later, record::value_equality()) && enc::maps_wf(later, record::value_equality(), record::value_domain())
+        && record::record_encoded(fields, later, candidate, request) && record::word_encoded(fields, later, history, word)
+        && enc::event_representation(request, theta) && enc::word_representation(word, w) ==> (rule_violated_view(rule@, candidate, history) == n_rule_denies(n, theta, w))
 }
 
 // ----- fresh values -----
 
 /// Numeric genericity: renaming the values of a pair injectively, fixing the codes of the
 /// rules' constants, preserves denial. Together with `stmt_front_end_denies` this transfers a
-/// numeric verdict to every typed pair and every typed instantiation of fresh values.
+/// numeric verdict to encoded record pairs and their fresh-value instantiations.
 pub open spec fn n_renaming_ok(f: spec_fn(nat) -> nat, fixed: ISet<nat>, values: ISet<nat>) -> bool {
     &&& forall|x: nat, y: nat| values.contains(x) && values.contains(y) ==> (#[trigger] f(x) == #[trigger] f(y) <==> x == y)
     &&& forall|x: nat| #[trigger] fixed.contains(x) ==> f(x) == x
@@ -179,6 +193,12 @@ pub open spec fn n_rename_history(f: spec_fn(nat) -> nat, w: Seq<EventView>) -> 
     w.map(|i: int, e: EventView| n_rename_event(f, e))
 }
 
+/// Numeric comparisons can mention zero via either the raw sentinel or the canonical constant.
+pub open spec fn atom_has_code(ps: Set<model::Primitive>, field: Component, code: nat) -> bool {
+    ps.contains(model::Primitive::Eq(field, model::GTerm::Constant(code)))
+        || (code == 0 && ps.contains(model::Primitive::Eq(field, model::GTerm::Absent)))
+}
+
 /// The rule's head or tail compares component `c` with the code `v`.
 pub open spec fn rule_mentions(rule: NRule, c: Component, v: nat) -> bool {
     n_head_field(rule.head, c) == Some(v) || regex_mentions(rule.tail, c, v)
@@ -186,7 +206,7 @@ pub open spec fn rule_mentions(rule: NRule, c: Component, v: nat) -> bool {
 
 /// The codes occurring in a rule (head constants and tail atoms).
 pub open spec fn n_rule_codes(rule: NRule) -> ISet<nat> {
-    ISet::new(|v: nat| (exists|i: int| 0 <= i < rule.head.len() && #[trigger] rule.head[i] == Some(v))
+    ISet::new(|v: nat| (exists|i: int| 0 <= i < rule.head.len() && #[trigger] head_operand(rule.head[i]) == Some(v))
         || exists|c: Component| #[trigger] regex_mentions(rule.tail, c, v))
 }
 
@@ -208,6 +228,7 @@ pub open spec fn test_mentions(t: model::Test, c: Component, v: nat) -> bool
 {
     match t {
         model::Test::Atom(model::Primitive::Eq(field, model::GTerm::Constant(k)), _) => field == c && k == v,
+        model::Test::Atom(model::Primitive::Eq(field, model::GTerm::Absent), _) => field == c && v == 0,
         model::Test::And(cs) | model::Test::Or(cs) => exists|i: int| #![trigger test_mention_child(t, i)] 0 <= i < cs.len() && test_mentions(cs[i], c, v),
         _ => false,
     }
@@ -383,35 +404,28 @@ pub proof fn theorem_source_regex_local()
 }
 
 /// One instance of `stmt_front_end_denies`.
-pub proof fn lemma_front_end_denies<E: Event>(
-    rule: Rule<E>, flat: FlatRule<E::Component>, template: FlatPair<u64>,
-    maps: enc::Codebook<E::Component>, later: enc::Codebook<E::Component>,
-    domain: enc::Domain<E::Component>, n: NRule,
-    candidate: Seq<E::Component>,
-    history: Seq<Seq<E::Component>>,
-    request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>,
-)
-    requires
-        front_end_ok(rule, flat, template, maps, domain), represents(n, rule.mode, template),
-        candidate.len() == rule.head@.len(),
-        enc::extends(maps, later, fl::component_equality::<E>()),
-        enc::maps_wf(later, fl::component_equality::<E>(), domain),
-        enc::event_encoded(later, fl::component_equality::<E>(), domain, candidate, request),
-        enc::word_encoded(later, fl::component_equality::<E>(), domain, history, word),
-        enc::event_representation(request, theta), enc::word_representation(word, w),
-    ensures rule_violated_view(rule_view(rule), candidate, history) == n_rule_denies(n, theta, w),
+pub proof fn lemma_front_end_denies(rule: Rule, template: FlatPair<u64>, old_fields: RegistryView, maps: enc::Codebook<Value>,
+        fields: RegistryView, later: enc::Codebook<Value>, n: NRule, candidate: RecordView,
+        history: Seq<RecordView>, request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>)
+    requires record::compiled(rule, template, old_fields, maps) && represents(n, rule.mode, template)
+        && registry_extends(old_fields, fields) && registry_wf(old_fields, template.head@.len())
+        && registry_wf(fields, template.head@.len()) && later.len() == template.head@.len()
+        && enc::extends(maps, later, record::value_equality()) && enc::maps_wf(later, record::value_equality(), record::value_domain())
+        && record::record_encoded(fields, later, candidate, request) && record::word_encoded(fields, later, history, word)
+        && enc::event_representation(request, theta) && enc::word_representation(word, w),
+    ensures (rule_violated_view(rule@, candidate, history) == n_rule_denies(n, theta, w)),
 {
-    enc::lemma_dsl_later_maps_preservation::<E>(rule, flat, template, maps, later, domain,
-        candidate, history, request, word);
-    enc::lemma_topology_wf(flat.source, template);
+    record::flattening_preserves_semantics(rule, template, old_fields, maps, fields, later, candidate, request, history, word);
     assert(template.head@.len() == request.len() && theta.len() == request.len());
     assert(n.head.len() == template.head@.len());
-    let flat_head = portable::head_matches(template.head@, request, enc::numeric_equality());
+    let flat_head = portable::head_matches(template.head@, request, enc::numeric_equality(), Some(0u64));
     assert forall|i: int| #![trigger template.head@[i]] 0 <= i < template.head@.len() implies
         (match template.head@[i] {
             FlatHead::Constant(expected) => (enc::numeric_equality())(Component(i as u8), request[i], expected),
-            _ => true,
-        }) == (n.head[i] matches Some(v) ==> theta[i] == v) by {
+            FlatHead::Bind => request[i] != 0,
+            FlatHead::Any => true,
+        }) == (match n.head[i] { language::HeadField::Constant(v) => theta[i] == v,
+            language::HeadField::Bind => theta[i] != 0, language::HeadField::Any => true }) by {
         assert(n.head[i] == head_code(template.head@[i]));
         assert(theta[i] == request[i] as nat);
     }
@@ -425,7 +439,7 @@ pub proof fn lemma_front_end_denies<E: Event>(
         }
         assert(language::head_match(head, theta, bound));
         assert forall|i: int| 0 <= i < word.len() implies word[i].len() == request.len() by {
-            assert(enc::event_encoded(later, fl::component_equality::<E>(), domain, history[i], word[i]));
+            assert(record::record_encoded(fields, later, history[i], word[i]));
         }
         numeric::lemma_flat_regex(template, template.root as nat, request, theta, word, w, bound);
         assert forall|i: int| 0 <= i < head.len() && #[trigger] head[i] is Bind implies bound[i] == theta[i] by {}
@@ -440,30 +454,22 @@ pub proof fn lemma_front_end_denies<E: Event>(
     }
 }
 
-pub proof fn theorem_front_end_denies<E: Event>()
-    ensures stmt_front_end_denies::<E>(),
+pub proof fn theorem_front_end_denies()
+    ensures stmt_front_end_denies(),
 {
-    assert forall|rule: Rule<E>, flat: FlatRule<E::Component>, template: FlatPair<u64>,
-        maps: enc::Codebook<E::Component>, later: enc::Codebook<E::Component>,
-        domain: enc::Domain<E::Component>, n: NRule,
-        candidate: Seq<E::Component>,
-        history: Seq<Seq<E::Component>>,
-        request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>|
-        #![trigger front_end_ok(rule, flat, template, maps, domain), represents(n, rule.mode, template),
-            enc::extends(maps, later, fl::component_equality::<E>()),
-            enc::event_encoded(later, fl::component_equality::<E>(), domain, candidate, request),
-            enc::word_encoded(later, fl::component_equality::<E>(), domain, history, word),
+    assert forall|rule: Rule, template: FlatPair<u64>, old_fields: RegistryView, maps: enc::Codebook<Value>,
+        fields: RegistryView, later: enc::Codebook<Value>, n: NRule, candidate: RecordView,
+        history: Seq<RecordView>, request: Seq<u64>, word: Seq<Seq<u64>>, theta: Subst, w: Seq<EventView>|
+        #![trigger record::compiled(rule, template, old_fields, maps), represents(n, rule.mode, template),
+            record::record_encoded(fields, later, candidate, request), record::word_encoded(fields, later, history, word),
             enc::event_representation(request, theta), enc::word_representation(word, w)]
-        front_end_ok(rule, flat, template, maps, domain) && represents(n, rule.mode, template)
-            && candidate.len() == rule.head@.len()
-            && enc::extends(maps, later, fl::component_equality::<E>())
-            && enc::maps_wf(later, fl::component_equality::<E>(), domain)
-            && enc::event_encoded(later, fl::component_equality::<E>(), domain, candidate, request)
-            && enc::word_encoded(later, fl::component_equality::<E>(), domain, history, word)
-            && enc::event_representation(request, theta) && enc::word_representation(word, w)
-        implies (rule_violated_view(rule_view(rule), candidate, history) == n_rule_denies(n, theta, w)) by {
-        lemma_front_end_denies::<E>(rule, flat, template, maps, later, domain, n, candidate, history,
-            request, word, theta, w);
+        record::compiled(rule, template, old_fields, maps) && represents(n, rule.mode, template)
+        && registry_extends(old_fields, fields) && registry_wf(old_fields, template.head@.len())
+        && registry_wf(fields, template.head@.len()) && later.len() == template.head@.len()
+        && enc::extends(maps, later, record::value_equality()) && enc::maps_wf(later, record::value_equality(), record::value_domain())
+        && record::record_encoded(fields, later, candidate, request) && record::word_encoded(fields, later, history, word)
+        && enc::event_representation(request, theta) && enc::word_representation(word, w) implies (rule_violated_view(rule@, candidate, history) == n_rule_denies(n, theta, w)) by {
+        lemma_front_end_denies(rule, template, old_fields, maps, fields, later, n, candidate, history, request, word, theta, w);
     }
 }
 
@@ -513,6 +519,11 @@ pub proof fn lemma_test_rename(t: model::Test, theta: Subst, f: spec_fn(nat) -> 
                         assert(test_mentions(t, field, k));
                         assert(fixed.contains(k));
                         assert(f(x) == k <==> x == k);
+                    },
+                    model::GTerm::Absent => {
+                        assert(test_mentions(t, field, 0));
+                        assert(fixed.contains(0));
+                        assert(f(x) == 0 <==> x == 0);
                     },
                     model::GTerm::Variable(v) => {
                         if (v.0 as nat) < theta.len() {
@@ -677,13 +688,17 @@ pub proof fn lemma_numeric_genericity(rule: NRule, theta: Subst, w: Seq<EventVie
     }
     lemma_lang_rename(rule.tail, theta, f, fixed, values, w, fw);
     if rule.head.len() == theta.len() {
-        assert forall|i: int| 0 <= i < rule.head.len() && #[trigger] rule.head[i] is Some implies
-            (theta[i] == rule.head[i]->Some_0 <==> ftheta[i] == rule.head[i]->Some_0) by {
-            let k = rule.head[i]->Some_0;
-            assert(exists|j: int| 0 <= j < rule.head.len() && #[trigger] rule.head[j] == Some(k));
-            assert(fixed.contains(k));
-            assert(values.contains(theta[i]));
-            assert(ftheta[i] == f(theta[i]));
+        assert forall|i: int| 0 <= i < rule.head.len() implies match #[trigger] rule.head[i] {
+            language::HeadField::Any => true,
+            language::HeadField::Bind => (theta[i] != 0) == (ftheta[i] != 0),
+            language::HeadField::Constant(k) => (theta[i] == k) == (ftheta[i] == k),
+        } by {
+            if let Some(k) = head_operand(rule.head[i]) {
+                assert(exists|j: int| 0 <= j < rule.head.len() && #[trigger] head_operand(rule.head[j]) == Some(k));
+                assert(fixed.contains(k));
+                assert(values.contains(theta[i]));
+                assert(ftheta[i] == f(theta[i]));
+            }
         }
     }
     assert(n_head_matches(rule.head, theta) == n_head_matches(rule.head, ftheta));

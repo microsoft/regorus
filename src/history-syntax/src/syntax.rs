@@ -1,15 +1,14 @@
-//! Owned source language for declarative policy rules over one [`Event`] type.
-//!
-//! Constants retain the event's tagged component type. Variables are local names;
-//! source expressions contain no arena references, compiler identities or store backreferences.
+//! Owned source language for declarative policy rules over records.
 
-use crate::event::{Event, MAX_ARITY};
+use crate::record::{Value, sorted_fields};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter::FromIterator;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::spec::records::{convert_fields, field_input, fields_sorted, stable_fields};
 #[cfg(verus_keep_ghost)]
 use crate::verify::dsl::{
     lemma_regex_forest_append, lemma_test_forest_append, regex_forest_nodes, regex_nodes,
@@ -20,25 +19,30 @@ use vstd::std_specs::convert::IntoSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::into_iter_remaining;
 
-/// Constant-or-variable pattern for one statically selected product component.
+verus! {
+/// Maximum number of distinct fields per store.
+pub const MAX_ARITY: usize = 8;
+}
+
+/// Constant or named variable on a record field.
 #[verus_verify]
 #[verus_verify(external_derive)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ComponentPattern<T, Variable = String> {
-    /// Match one equal component value, using the component's equality relation.
-    Constant(T),
-    /// Bind or resolve a named component value.
-    Variable(Variable),
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Pattern {
+    /// Match this value.
+    Constant(Value),
+    /// Bind or resolve a value by name.
+    Variable(String),
 }
 
 #[verus_verify]
-impl<T> ComponentPattern<T, String> {
-    /// Creates a constant pattern from a value convertible to `T`.
+impl Pattern {
+    /// Creates a constant pattern from a record value.
     #[verus_spec(result => ensures
         result is Constant,
         I::obeys_into_spec() ==> result == Self::Constant(value.into_spec()),
     )]
-    pub fn constant<I: Into<T>>(value: I) -> Self {
+    pub fn constant<I: Into<Value>>(value: I) -> Self {
         Self::Constant(value.into())
     }
 
@@ -52,30 +56,32 @@ impl<T> ComponentPattern<T, String> {
     }
 }
 
-/// Candidate-only pattern over the event coordinates.
-/// Variables declared here may be resolved only in the same tail coordinate.
-/// The compiler checks that the number of slots equals the event type's arity.
+/// Candidate fields a rule requires. A head variable binds only on its own field.
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Head<E: Event>(pub Vec<ComponentPattern<E::Component>>);
+pub struct Head(pub Vec<(String, Pattern)>);
 
 #[verus_verify]
-impl<E: Event> Head<E> {
-    /// Creates a head in coordinate order.
-    #[verus_spec(result => ensures result.0@ == into_iter_remaining(slots))]
-    pub fn new<I: IntoIterator<Item = ComponentPattern<E::Component>>>(slots: I) -> Self {
-        Self(Vec::from_iter(slots))
+impl Head {
+    /// Sorts by field name, retaining duplicate fields for the compiler to diagnose.
+    #[verus_spec(result => ensures
+        fields_sorted(result.0@),
+        forall|items: Seq<(F, Pattern)>| F::obeys_into_spec() && #[trigger] field_input(fields, items)
+            ==> stable_fields(convert_fields(items), result.0@),
+    )]
+    pub fn new<F: Into<String>, I: IntoIterator<Item = (F, Pattern)>>(fields: I) -> Self {
+        Self(sorted_fields(fields))
     }
 
-    /// Patterns in coordinate order.
+    /// Named patterns in stored order.
     #[verus_spec(result => ensures result@ == self.0@)]
-    pub fn slots(&self) -> &[ComponentPattern<E::Component>] {
+    pub fn fields(&self) -> &[(String, Pattern)] {
         self.0.as_slice()
     }
 }
 
-/// Coordinate of the event tuple; order is part of the portable format.
+/// Numeric coordinate of a registered field; order is part of the portable format.
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[cfg_attr(verus_keep_ghost, derive(Structural))]
@@ -105,9 +111,9 @@ impl Component {
 #[cfg_attr(verus_keep_ghost, derive(Structural))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Comparison {
-    /// Accept equal component values.
+    /// Accept equal field values.
     Eq,
-    /// Accept unequal component values.
+    /// Accept unequal field values.
     Neq,
 }
 
@@ -126,56 +132,56 @@ impl core::ops::Not for Comparison {
     }
 }
 
-/// Owned one-event component pattern.
+/// Predicate operand for a named field of one history record.
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AtomPattern<E: Event> {
-    /// Coordinate selected by this atom.
-    pub component: Component,
+pub struct AtomPattern {
+    /// Field selected by this atom.
+    pub field: String,
     /// Constant or head-bound variable to compare.
-    pub pattern: ComponentPattern<E::Component>,
+    pub pattern: Pattern,
 }
 
 #[verus_verify]
-impl<E: Event> AtomPattern<E> {
-    /// Creates a pattern over a selected coordinate.
-    #[verus_spec(result => ensures result.component == component, result.pattern == pattern)]
-    pub fn new(component: Component, pattern: ComponentPattern<E::Component>) -> Self {
-        Self { component, pattern }
-    }
-
-    /// Returns the coordinate selected by this atom.
-    #[verus_spec(result => ensures result == self.component)]
-    pub fn component(&self) -> Component {
-        self.component
+impl AtomPattern {
+    /// Creates a pattern over a named field.
+    #[verus_spec(result => ensures
+        result.pattern == pattern,
+        F::obeys_into_spec() ==> result.field == field.into_spec(),
+    )]
+    pub fn new<F: Into<String>>(field: F, pattern: Pattern) -> Self {
+        Self {
+            field: field.into(),
+            pattern,
+        }
     }
 }
 
-/// Owned boolean expression over one history event.
+/// Owned boolean expression over one history record.
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum TestExpr<E: Event> {
+pub enum TestExpr {
     /// Predicate accepting every event.
     True,
     /// Predicate accepting no event.
     False,
-    /// Component equality or disequality predicate.
+    /// Field equality or disequality predicate.
     Atom {
-        /// Comparison applied after resolving the component pattern.
+        /// Comparison applied after resolving the pattern.
         comparison: Comparison,
-        /// Typed component pattern.
-        pattern: AtomPattern<E>,
+        /// Field and pattern to compare.
+        pattern: AtomPattern,
     },
     /// Conjunction. Empty input is true.
-    And(Vec<TestExpr<E>>),
+    And(Vec<TestExpr>),
     /// Disjunction. Empty input is false.
-    Or(Vec<TestExpr<E>>),
+    Or(Vec<TestExpr>),
 }
 
 #[verus_verify]
-impl<E: Event> TestExpr<E> {
+impl TestExpr {
     /// Returns the predicate accepting every event.
     #[verus_spec(result => ensures result is True)]
     pub const fn true_test() -> Self {
@@ -188,9 +194,9 @@ impl<E: Event> TestExpr<E> {
         Self::False
     }
 
-    /// Creates a component equality or disequality predicate.
+    /// Creates a field equality or disequality predicate.
     #[verus_spec(result => ensures result == (Self::Atom { comparison, pattern }))]
-    pub fn atom(comparison: Comparison, pattern: AtomPattern<E>) -> Self {
+    pub fn atom(comparison: Comparison, pattern: AtomPattern) -> Self {
         Self::Atom {
             comparison,
             pattern,
@@ -201,7 +207,7 @@ impl<E: Event> TestExpr<E> {
     #[verus_spec(result => ensures match result {
         Self::And(children) => children@ == into_iter_remaining(tests), _ => false,
     })]
-    pub fn and<I: IntoIterator<Item = TestExpr<E>>>(tests: I) -> Self {
+    pub fn and<I: IntoIterator<Item = TestExpr>>(tests: I) -> Self {
         Self::And(Vec::from_iter(tests))
     }
 
@@ -209,7 +215,7 @@ impl<E: Event> TestExpr<E> {
     #[verus_spec(result => ensures match result {
         Self::Or(children) => children@ == into_iter_remaining(tests), _ => false,
     })]
-    pub fn or<I: IntoIterator<Item = TestExpr<E>>>(tests: I) -> Self {
+    pub fn or<I: IntoIterator<Item = TestExpr>>(tests: I) -> Self {
         Self::Or(Vec::from_iter(tests))
     }
 }
@@ -218,7 +224,7 @@ impl<E: Event> TestExpr<E> {
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum RegexExpr<E: Event> {
+pub enum RegexExpr {
     /// Empty language.
     Empty,
     /// Universal language over complete histories.
@@ -226,21 +232,21 @@ pub enum RegexExpr<E: Event> {
     /// Language containing only the empty history.
     Epsilon,
     /// One-event language selected by a boolean source expression.
-    Test(TestExpr<E>),
+    Test(TestExpr),
     /// Set union. Empty input is the empty language.
-    Union(Vec<RegexExpr<E>>),
+    Union(Vec<RegexExpr>),
     /// Ordered language concatenation. Empty input is epsilon.
-    Concat(Vec<RegexExpr<E>>),
+    Concat(Vec<RegexExpr>),
     /// Kleene star.
-    Star(Box<RegexExpr<E>>),
+    Star(Box<RegexExpr>),
     /// Set intersection. Empty input is the universal language.
-    Intersect(Vec<RegexExpr<E>>),
+    Intersect(Vec<RegexExpr>),
     /// Whole-language complement, not a one-event negation.
-    Not(Box<RegexExpr<E>>),
+    Not(Box<RegexExpr>),
 }
 
 #[verus_verify]
-impl<E: Event> RegexExpr<E> {
+impl RegexExpr {
     /// Returns the empty language.
     #[verus_spec(result => ensures result is Empty)]
     pub const fn empty() -> Self {
@@ -261,7 +267,7 @@ impl<E: Event> RegexExpr<E> {
 
     /// Lifts a one-event predicate into a one-event language.
     #[verus_spec(result => ensures result == Self::Test(test))]
-    pub fn test(test: TestExpr<E>) -> Self {
+    pub fn test(test: TestExpr) -> Self {
         Self::Test(test)
     }
 
@@ -269,7 +275,7 @@ impl<E: Event> RegexExpr<E> {
     #[verus_spec(result => ensures match result {
         Self::Union(children) => children@ == into_iter_remaining(regexes), _ => false,
     })]
-    pub fn union<I: IntoIterator<Item = RegexExpr<E>>>(regexes: I) -> Self {
+    pub fn union<I: IntoIterator<Item = RegexExpr>>(regexes: I) -> Self {
         Self::Union(Vec::from_iter(regexes))
     }
 
@@ -277,13 +283,13 @@ impl<E: Event> RegexExpr<E> {
     #[verus_spec(result => ensures match result {
         Self::Concat(children) => children@ == into_iter_remaining(regexes), _ => false,
     })]
-    pub fn concat<I: IntoIterator<Item = RegexExpr<E>>>(regexes: I) -> Self {
+    pub fn concat<I: IntoIterator<Item = RegexExpr>>(regexes: I) -> Self {
         Self::Concat(Vec::from_iter(regexes))
     }
 
     /// Constructs Kleene star.
     #[verus_spec(result => ensures result == Self::Star(Box::new(regex)))]
-    pub fn star(regex: RegexExpr<E>) -> Self {
+    pub fn star(regex: RegexExpr) -> Self {
         Self::Star(Box::new(regex))
     }
 
@@ -291,13 +297,13 @@ impl<E: Event> RegexExpr<E> {
     #[verus_spec(result => ensures match result {
         Self::Intersect(children) => children@ == into_iter_remaining(regexes), _ => false,
     })]
-    pub fn intersect<I: IntoIterator<Item = RegexExpr<E>>>(regexes: I) -> Self {
+    pub fn intersect<I: IntoIterator<Item = RegexExpr>>(regexes: I) -> Self {
         Self::Intersect(Vec::from_iter(regexes))
     }
 
     /// Constructs whole-language complement.
     #[verus_spec(result => ensures result == Self::Not(Box::new(regex)))]
-    pub fn complement(regex: RegexExpr<E>) -> Self {
+    pub fn complement(regex: RegexExpr) -> Self {
         Self::Not(Box::new(regex))
     }
 }
@@ -319,20 +325,20 @@ pub enum RuleMode {
 #[verus_verify]
 #[verus_verify(external_derive)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Rule<E: Event> {
+pub struct Rule {
     /// Required or forbidden relationship to the tail language.
     pub mode: RuleMode,
     /// Candidate-only pattern declaring the rule's variables.
-    pub head: Head<E>,
+    pub head: Head,
     /// Complete-history language evaluated under candidate bindings.
-    pub tail: RegexExpr<E>,
+    pub tail: RegexExpr,
 }
 
 #[verus_verify]
-impl<E: Event> Rule<E> {
+impl Rule {
     /// Creates a declarative rule with no compiler or validator backreferences.
     #[verus_spec(result => ensures result.mode == mode, result.head == head, result.tail == tail)]
-    pub fn new(mode: RuleMode, head: Head<E>, tail: RegexExpr<E>) -> Self {
+    pub fn new(mode: RuleMode, head: Head, tail: RegexExpr) -> Self {
         Self { mode, head, tail }
     }
 

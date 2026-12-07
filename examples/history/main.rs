@@ -4,7 +4,7 @@
 //! Decide requests against a committed event history with `history.require` and
 //! `history.forbid`. Run with `cargo run --example history --features history`.
 
-use regorus::languages::history_table::{HistoryStore, ACTION, PRINCIPAL, RESOURCE};
+use regorus::languages::history_table::{HistoryStore, Record, Value};
 use regorus::languages::rego::compiler::Compiler;
 use regorus::rvm::vm::RegoVM;
 use regorus::Engine;
@@ -40,18 +40,18 @@ fn main() -> anyhow::Result<()> {
     let policy = engine.compile_with_entrypoint(&"data.example.allow".into())?;
     let program = Compiler::compile_from_policy(&policy, &["data.example.allow"])?;
 
-    // Paths are interned once per coordinate; events are triples of their IDs.
+    // Events are named records; each field's first value fixes its type store-wide.
     let store = Arc::new(HistoryStore::new());
-    let event = |principal: &str, action: &str, resource: &str| -> anyhow::Result<_> {
-        Ok(store.event(&[
-            store.intern(PRINCIPAL, principal)?,
-            store.intern(ACTION, action)?,
-            store.intern(RESOURCE, resource)?,
-        ])?)
+    let event = |principal: &str, action: &str, resource: &str| {
+        Record::new([
+            ("principal", Value::str(principal)),
+            ("action", Value::str(action)),
+            ("resource", Value::str(resource)),
+        ])
     };
 
     let history = store.new_history()?;
-    store.append(&history, &[event("alice", "edit", "doc")?])?;
+    store.append(&history, &[event("alice", "edit", "doc")])?;
 
     let mut vm = RegoVM::new();
     vm.load_program(program);
@@ -66,17 +66,17 @@ fn main() -> anyhow::Result<()> {
     };
     decide(
         "alice releases doc after editing it",
-        event("alice", "release", "doc")?,
+        event("alice", "release", "doc"),
     )?;
     decide(
         "bob releases doc without editing it",
-        event("bob", "release", "doc")?,
+        event("bob", "release", "doc"),
     )?;
 
-    store.append(&history, &[event("carol", "remove", "doc")?])?;
+    store.append(&history, &[event("carol", "remove", "doc")])?;
     decide(
         "alice releases doc after it was removed",
-        event("alice", "release", "doc")?,
+        event("alice", "release", "doc"),
     )?;
     Ok(())
 }

@@ -231,7 +231,7 @@ impl Program {
                 return Err(format!("History table {t} has too many rules"));
             }
             for (i, rule) in table.rules.iter().enumerate() {
-                rule.source.validate().map_err(|error| {
+                rule.validate().map_err(|error| {
                     format!("History table {t} rule {i} has invalid source: {error}")
                 })?;
             }

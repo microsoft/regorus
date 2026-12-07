@@ -98,13 +98,7 @@ impl SymbolicLanguage {
                 == numeric::source_regex(*template, template.root as nat, theta, word))]
     pub fn compile(template: &FlatPair<u64>, budget: usize) -> Result<Self, HistoryError> {
         proof! { reveal(language_wf); reveal(graph); reveal(root); }
-        let pair = CompiledPair::compile(
-            template,
-            budget,
-            None,
-            &mut Unmetered,
-            &mut ObservationWorld,
-        )?;
+        let pair = CompiledPair::compile(template, budget, &mut Unmetered, &mut ObservationWorld)?;
         Ok(Self { pair })
     }
 
@@ -434,6 +428,7 @@ pub mod verify {
         forall|p: model::Primitive| #[trigger] ps.contains(p) ==> match p {
             model::Primitive::Eq(_, model::GTerm::Constant(code)) => code <= u32::MAX,
             model::Primitive::Eq(field, model::GTerm::Variable(variable)) => field == variable,
+            model::Primitive::Eq(_, model::GTerm::Absent) => false, // Compiled as Constant(0).
         }
     }
 
@@ -449,6 +444,7 @@ pub mod verify {
                     junco_core::flat::FlatTest::Atom { field, term, .. } => match term {
                         junco_core::flat::FlatTerm::Constant(code) => code <= u32::MAX,
                         junco_core::flat::FlatTerm::Variable(variable) => field == variable,
+                        junco_core::flat::FlatTerm::Absent => true,
                     },
                     _ => true,
                 },
@@ -458,6 +454,7 @@ pub mod verify {
             implies match p {
                 model::Primitive::Eq(_, model::GTerm::Constant(code)) => code <= u32::MAX,
                 model::Primitive::Eq(field, model::GTerm::Variable(variable)) => field == variable,
+                model::Primitive::Eq(_, model::GTerm::Absent) => false,
             } by {
             numeric::lemma_source_primitive_prefix(template, template.tests@.len(), p);
             let i = choose|i: int| #![trigger template.tests@[i]] 0 <= i < template.tests@.len()
@@ -471,7 +468,7 @@ pub mod verify {
 
     pub open spec fn primitive_codes(ps: Set<model::Primitive>, c: Component) -> Set<nat> {
         ps.filter(|p: model::Primitive| match p {
-            model::Primitive::Eq(field, model::GTerm::Constant(_)) => field == c,
+            model::Primitive::Eq(field, model::GTerm::Constant(_) | model::GTerm::Absent) => field == c,
             _ => false,
         }).map(|p: model::Primitive| match p {
             model::Primitive::Eq(_, model::GTerm::Constant(v)) => v,
@@ -494,11 +491,11 @@ pub mod verify {
 
     pub proof fn lemma_primitive_codes_contains(ps: Set<model::Primitive>, c: Component, v: nat)
         ensures primitive_codes(ps, c).contains(v)
-            == ps.contains(model::Primitive::Eq(c, model::GTerm::Constant(v))),
+            == enc::atom_has_code(ps, c, v),
     {
         broadcast use vstd::set::group_set_lemmas;
         let selected = ps.filter(|p: model::Primitive| match p {
-            model::Primitive::Eq(field, model::GTerm::Constant(_)) => field == c,
+            model::Primitive::Eq(field, model::GTerm::Constant(_) | model::GTerm::Absent) => field == c,
             _ => false,
         });
         let code = |p: model::Primitive| match p {
@@ -508,9 +505,14 @@ pub mod verify {
         selected.lemma_map_contains(code, v);
         if primitive_codes(ps, c).contains(v) {
             let p = choose|p: model::Primitive| selected.contains(p) && code(p) == v;
-            assert(p == model::Primitive::Eq(c, model::GTerm::Constant(v)));
-        } else if ps.contains(model::Primitive::Eq(c, model::GTerm::Constant(v))) {
-            assert(selected.contains(model::Primitive::Eq(c, model::GTerm::Constant(v))));
+            assert(p == model::Primitive::Eq(c, model::GTerm::Constant(v))
+                || (v == 0 && p == model::Primitive::Eq(c, model::GTerm::Absent)));
+        } else if enc::atom_has_code(ps, c, v) {
+            let p = if ps.contains(model::Primitive::Eq(c, model::GTerm::Constant(v))) {
+                model::Primitive::Eq(c, model::GTerm::Constant(v))
+            } else { model::Primitive::Eq(c, model::GTerm::Absent) };
+            assert(selected.contains(p));
+            assert(code(p) == v);
         }
     }
 

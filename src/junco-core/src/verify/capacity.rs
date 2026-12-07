@@ -1,258 +1,314 @@
-//! Real instances of symbolic counterexamples (`junco_core::spec::questions`): fresh-value capacity gives an
-//! admissible choice of fresh values, `views_surjective` turns the chosen tuples into events,
-//! and integer coordinates have capacity whenever the type is large enough.
+//! Fresh capacity gives a well-typed instance of a sparse symbolic counterexample;
+//! all witnesses use actual strings and values rather than a surjectivity hypothesis.
 
-use crate::spec::hypotheses::{eq_equivalence, event_obligations};
 use crate::spec::questions::*;
-use crate::spec::semantics::history_view;
-use history_syntax::Event;
-use history_syntax::event::specs::EventSpec;
-use history_syntax::spec::events::{arity, event_view, well_tagged};
+use alloc::{string::String, vec::Vec};
+use history_syntax::spec::records::*;
+use history_syntax::{MAX_ARITY, Record, Ty, Value};
 use vstd::prelude::*;
-use vstd::std_specs::cmp::PartialEqSpec;
 
 verus! {
 
-broadcast use {vstd::seq::group_seq_lemmas, vstd::iset::group_iset_lemmas};
+broadcast use {vstd::seq::group_seq_lemmas, vstd::map::group_map_lemmas,
+    vstd::set::group_set_lemmas, vstd::iset::group_iset_lemmas};
 
-/// Every constant of the counterexample at coordinate `i` is tagged `i` (the reconstruction
-/// bridge establishes it from the analyzer's constant book).
-pub open spec fn cex_constants_tagged<E: Event>(cex: CexView<E::Component>) -> bool {
-    &&& forall|i: int| 0 <= i < cex.candidate.len() ==> match #[trigger] cex.candidate[i] {
-        ValueView::Constant(c) => E::coordinate_spec(c) == i,
-        ValueView::Fresh(_) => true,
-    }
-    &&& forall|j: int, i: int| 0 <= j < cex.history.len() && 0 <= i < cex.history[j].len()
-        ==> match #[trigger] cex.history[j][i] {
-            ValueView::Constant(c) => E::coordinate_spec(c) == i,
-            ValueView::Fresh(_) => true,
-        }
-}
-
-/// A finite candidate and history contain finitely many fresh numbers per coordinate.
-pub proof fn lemma_fresh_used_finite<C>(cex: CexView<C>, coordinate: int)
-    ensures fresh_used(cex, coordinate).finite(),
+pub proof fn lemma_fresh_used_finite(cex: CexView, field: FieldView)
+    ensures fresh_used(cex, field).finite(),
 {
     broadcast use vstd::set::lemma_to_iset_finite, vstd::prelude::Seq::to_set_ensures;
-    let events = cex.history.to_set().insert(cex.candidate).to_iset();
-    let number = |c: ComponentsView<C>| if 0 <= coordinate < c.len() {
-        match c[coordinate] { ValueView::Fresh(n) => n, ValueView::Constant(_) => 0nat }
-    } else { 0nat };
-    events.lemma_map_finite(number);
-    assert forall|n: nat| fresh_used(cex, coordinate).contains(n)
-        implies events.map(number).contains(n) by {
-        let c = if 0 <= coordinate < cex.candidate.len()
-            && cex.candidate[coordinate] == ValueView::Fresh(n) {
-            cex.candidate
-        } else {
-            let i = choose|i: int| 0 <= i < cex.history.len() && 0 <= coordinate < cex.history[i].len()
-                && #[trigger] cex.history[i][coordinate] == ValueView::Fresh(n);
-            assert(cex.history.to_set().contains(cex.history[i]));
-            cex.history[i]
+    let rows = cex.history.to_set().insert(cex.candidate).to_iset();
+    let number = |r: SymbolicRecordView| match symbol_at(r, field) {
+        Some(SymbolicView::Fresh(n)) => n, _ => 0nat,
+    };
+    rows.lemma_map_finite(number);
+    assert forall|n: nat| fresh_used(cex, field).contains(n) implies rows.map(number).contains(n) by {
+        let r = if uses(cex.candidate, field, n) { cex.candidate } else {
+            let j = choose|j: int| 0 <= j < cex.history.len() && #[trigger] uses(cex.history[j], field, n);
+            assert(cex.history.to_set().contains(cex.history[j]));
+            cex.history[j]
         };
-        assert(events.contains(c));
-        assert(number(c) == n);
-        assert(events.map(number).contains(n));
+        assert(rows.contains(r) && number(r) == n);
     }
-    vstd::iset_lib::lemma_iset_subset_finite(events.map(number), fresh_used(cex, coordinate));
+    vstd::iset_lib::lemma_iset_subset_finite(rows.map(number), fresh_used(cex, field));
 }
 
-/// An injection of a finite set of numbers into `0..len`.
-proof fn lemma_enumerate(used: ISet<nat>) -> (g: spec_fn(nat) -> nat)
-    requires used.finite(),
-    ensures
-        forall|n: nat| used.contains(n) ==> #[trigger] g(n) < used.len(),
-        forall|m: nat, n: nat| used.contains(m) && used.contains(n) && m != n ==> #[trigger] g(m) != #[trigger] g(n),
-    decreases used.len(),
+/// The index in a finite enumeration supplies the injection needed for a fresh choice.
+proof fn lemma_choice_from_capacity(d: DomainsView, known: KnownView, cex: CexView, k: FieldView)
+    -> (f: spec_fn(nat) -> Value)
+    requires fresh_capacity(d, known, k, fresh_used(cex, k).len()),
+    ensures field_choice_ok(d, known, cex, k, f),
 {
-    if used.len() == 0 {
-        used.lemma_len0_is_empty();
-        |n: nat| 0nat
-    } else {
-        let a = used.choose();
-        assert(used.contains(a));
-        let rest = used.remove(a);
-        let g0 = lemma_enumerate(rest);
-        let g = |n: nat| if n == a { rest.len() } else { g0(n) };
-        assert forall|m: nat, n: nat| used.contains(m) && used.contains(n) && m != n
-            implies #[trigger] g(m) != #[trigger] g(n) by {
-            if m == a { assert(rest.contains(n)); }
-            else if n == a { assert(rest.contains(m)); }
-            else { assert(rest.contains(m) && rest.contains(n)); }
-        }
-        g
+    let used = fresh_used(cex, k);
+    lemma_fresh_used_finite(cex, k);
+    let keys = used.to_seq();
+    used.lemma_to_seq_len();
+    used.lemma_to_seq_to_set_id();
+    keys.to_set_ensures();
+    let (t, pool) = choose|t: Ty, vs: Seq<Value>| #[trigger] fresh_pool(vs, used.len(), t, known[k], domain_at(d, k));
+    let f = |n: nat| pool[keys.index_of(n)];
+    assert forall|n: nat| #[trigger] used.contains(n) implies fresh_value(f(n), t, known[k], domain_at(d, k)) by {
+        assert(keys.to_set().contains(n));
+        assert(0 <= keys.index_of(n) < keys.len());
     }
-}
-
-/// Capacity at one coordinate yields an admissible choice for the fresh numbers used there.
-proof fn lemma_choice_from_capacity<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>, i: int,
-) -> (f: spec_fn(nat) -> E::Component)
-    requires
-        eq_equivalence::<E::Component>(),
-        fresh_capacity::<E>(domains, known, i, fresh_used(cex, i).len()),
-    ensures choice_ok::<E>(f, fresh_used(cex, i), known[i], domains[i], i),
-{
-    let used = fresh_used(cex, i);
-    lemma_fresh_used_finite(cex, i);
-    let vs = choose|vs: Seq<E::Component>| #[trigger] vs.len() == used.len()
-        && (forall|a: int, b: int| 0 <= a < b < vs.len() ==> !vs[a].eq_spec(&vs[b]))
-        && forall|a: int| 0 <= a < vs.len() ==> E::coordinate_spec(#[trigger] vs[a]) == i
-            && in_domain(domains[i], vs[a]) && misses(known[i], vs[a]);
-    let g = lemma_enumerate(used);
-    let f = |n: nat| vs[g(n) as int];
     assert forall|m: nat, n: nat| #![trigger used.contains(m), used.contains(n)]
-        used.contains(m) && used.contains(n) && m != n implies !f(m).eq_spec(&f(n)) by {
-        let a = g(m) as int;
-        let b = g(n) as int;
-        if a < b { assert(!vs[a].eq_spec(&vs[b])); }
-        else { assert(!vs[b].eq_spec(&vs[a])); assert(vs[a].eq_spec(&vs[b]) == vs[b].eq_spec(&vs[a])); }
+        used.contains(m) && used.contains(n) && m != n implies f(m)@ != f(n)@ by {
+        assert(keys.to_set().contains(m) && keys.to_set().contains(n));
+        let a = keys.index_of(m);
+        let b = keys.index_of(n);
+        assert(keys[a] == m && keys[b] == n);
+        if a < b { assert(pool[a]@ != pool[b]@); } else { assert(pool[b]@ != pool[a]@); }
     }
-    assert forall|n: nat, k: E::Component| #![trigger used.contains(n), known[i].contains(k)]
-        used.contains(n) && known[i].contains(k) implies !f(n).eq_spec(&k) by {
-        assert(misses(known[i], vs[g(n) as int]));
-    }
+    assert(choice_ok(f, used, known[k], domain_at(d, k), t));
     f
 }
 
-/// Capacity for the counterexample's own fresh values yields an admissible choice.
-pub proof fn lemma_admissible_from_capacity<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-) -> (f: FreshChoice<E::Component>)
-    requires
-        eq_equivalence::<E::Component>(),
-        domains.len() == arity::<E>(), known.len() == arity::<E>(), cex_arity(cex, arity::<E>()),
-        capacity_for::<E>(domains, known, cex),
-    ensures admissible::<E>(domains, known, cex, f),
+pub proof fn lemma_admissible_from_capacity(d: DomainsView, known: KnownView, cex: CexView) -> (f: FreshChoice)
+    requires cex_wf(d, known, cex), capacity_for(d, known, cex),
+    ensures admissible(d, known, cex, f),
 {
-    assert forall|i: int| 0 <= i < arity::<E>() implies
-        exists|f: spec_fn(nat) -> E::Component| choice_ok::<E>(f, #[trigger] fresh_used(cex, i), known[i], domains[i], i) by {
-        let f = lemma_choice_from_capacity::<E>(domains, known, cex, i);
+    assert forall|k: FieldView| known.contains_key(k) implies
+        exists|g: spec_fn(nat) -> Value| #[trigger] field_choice_ok(d, known, cex, k, g) by {
+        lemma_choice_from_capacity(d, known, cex, k);
     }
-    let f = Seq::new(arity::<E>(), |i: int| choose|f: spec_fn(nat) -> E::Component|
-        choice_ok::<E>(f, fresh_used(cex, i), known[i], domains[i], i));
-    assert forall|i: int| 0 <= i < arity::<E>() implies
-        choice_ok::<E>(#[trigger] f[i], fresh_used(cex, i), known[i], domains[i], i) by {}
-    f
+    |k: FieldView| choose|g: spec_fn(nat) -> Value| field_choice_ok(d, known, cex, k, g)
 }
 
-/// Under an admissible choice every tuple the counterexample denotes is well tagged.
-proof fn lemma_event_of_well_tagged<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-    f: FreshChoice<E::Component>, c: ComponentsView<E::Component>,
-)
-    requires
-        admissible::<E>(domains, known, cex, f),
-        c.len() == arity::<E>(),
-        forall|i: int| 0 <= i < c.len() ==> match #[trigger] c[i] {
-            ValueView::Constant(k) => E::coordinate_spec(k) == i,
-            ValueView::Fresh(n) => fresh_used(cex, i).contains(n),
-        },
-    ensures well_tagged::<E>(event_of(c, f)),
+/// Pointwise reconstruction: including the negative case ensures that neither fresh choices
+/// nor unregistered slots introduce a spurious field.
+pub proof fn lemma_event_of_at(row: SymbolicRecordView, f: FreshChoice, k: FieldView)
+    requires field_names(row).no_duplicates(),
+    ensures match symbol_at(row, k) {
+        None => !event_of(row, f).contains_key(k),
+        Some(s) => event_of(row, f).contains_key(k) && event_of(row, f)[k] == value_of(s, f(k))@,
+    },
 {
-    assert forall|i: int| 0 <= i < c.len() implies E::coordinate_spec(#[trigger] event_of(c, f)[i]) == i by {
-        match c[i] {
-            ValueView::Constant(k) => {},
-            ValueView::Fresh(n) => {
-                assert(choice_ok::<E>(f[i], fresh_used(cex, i), known[i], domains[i], i));
-                assert(fresh_used(cex, i).contains(n));
+    let names = field_names(row);
+    let rows = rows_of(row, f);
+    assert(field_names(rows) =~= names);
+    names.to_set_ensures();
+    if names.contains(k) {
+        let i = names.index_of(k);
+        assert(rows[i].0@ == k);
+        let pred = named::<Value>(k);
+        rows.lemma_filter_contains(pred, i);
+        let hits = rows_at(rows, k);
+        assert(hits.contains(rows[i]));
+        assert(hits.len() > 0);
+        rows.lemma_filter_pred(pred, 0);
+        assert(hits.contains(hits[0]));
+        rows.lemma_filter_contains_rev(pred, hits[0]);
+        let j = rows.index_of(hits[0]);
+        assert(rows[j] == hits[0]);
+        assert(names[j] == names[i]);
+        assert(j == i);
+    }
+}
+
+/// Bounded sequences of concrete pairs have real array representatives. In particular,
+/// this does not assume that an arbitrary sequence is the view of a Rust vector.
+proof fn lemma_row_buffer(rows: Seq<(String, Value)>) -> (buf: RowBuffer)
+    requires rows.len() <= MAX_ARITY,
+    ensures buf@.take(rows.len() as int) == rows,
+    decreases rows.len(),
+{
+    if rows.len() == 0 {
+        let b: RowBuffer = arbitrary();
+        assert(b@.take(0) =~= rows);
+        b
+    } else {
+        let prev = lemma_row_buffer(rows.drop_last());
+        let i = rows.len() - 1;
+        let b = vstd::array::spec_array_update(prev, i, rows[i]);
+        vstd::array::axiom_spec_array_update(prev, i, rows[i]);
+        assert forall|j: int| 0 <= j < rows.len() implies #[trigger] b@[j] == rows[j] by {
+            if j < i { assert(prev@.take(i)[j] == rows.drop_last()[j]); }
+        }
+        assert(b@.take(rows.len() as int) =~= rows);
+        b
+    }
+}
+
+/// A concrete row witness can be materialized by the public constructor, without a
+/// surjectivity axiom about sequences, `String`, or `Record`.
+pub fn materialize_rows(buf: RowBuffer, len: usize) -> (r: Record)
+    requires len <= MAX_ARITY, field_names(buf@.take(len as int)).no_duplicates(),
+    ensures r@ == fields_view(buf@.take(len as int)), record_wf(r),
+{
+    let ghost input = buf@.take(len as int);
+    let mut buf = buf;
+    let mut rows = Vec::with_capacity(len);
+    let mut i = 0;
+    while i < len
+        invariant i <= len <= MAX_ARITY, input.len() == len, field_names(input).no_duplicates(),
+            rows@ == input.take(i as int), forall|j: int| i <= j < len ==> #[trigger] buf@[j] == input[j],
+        decreases len - i,
+    {
+        let mut row = (String::new(), Value::Int(0));
+        core::mem::swap(&mut buf[i], &mut row);
+        rows.push(row);
+        proof { assert(rows@ =~= input.take(i + 1)); }
+        i += 1;
+    }
+    proof {
+        history_syntax::verify::records::lemma_vec_field_input(rows);
+        assert(rows@ =~= input);
+        assert(field_input(rows, input));
+        assert(convert_fields(input) =~= input);
+    }
+    let r = Record::new(rows);
+    proof {
+        field_names(input).unique_seq_to_set();
+        assert(field_names(r.field_seq()).to_set() == r@.dom());
+        field_names(r.field_seq()).lemma_no_dup_set_cardinality();
+    }
+    r
+}
+
+pub open spec fn instance_env(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice) -> TyMap {
+    Map::new(known.dom(), |k: FieldView| choose|t: Ty| #[trigger] choice_ok(f(k), fresh_used(cex, k), known[k], domain_at(d,k), t))
+}
+
+proof fn lemma_row_instance(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice, row: SymbolicRecordView)
+    requires admissible(d, known, cex, f), row == cex.candidate || cex.history.contains(row),
+    ensures realizable(event_of(row, f)), event_in(d, event_of(row, f)),
+        ty_le(record_ty(event_of(row, f)), instance_env(d, known, cex, f)),
+{
+    if row != cex.candidate {
+        let j = cex.history.index_of(row);
+        assert(symbolic_row_wf(d, known, cex.history[j]));
+    }
+    let rows = rows_of(row, f);
+    let names = field_names(row);
+    assert(field_names(rows) =~= names);
+    let buf = lemma_row_buffer(rows);
+    let len = rows.len() as usize;
+    assert(fields_view(buf@.take(len as int)) == event_of(row, f));
+    assert(realizable(event_of(row, f)));
+    let e = event_of(row, f);
+    assert forall|k: FieldView| #[trigger] domain_at(d, k) is Some implies
+        e.contains_key(k) && in_domain(domain_at(d, k), e[k]) by {
+        lemma_event_of_at(row, f, k);
+        assert(symbol_at(row, k) matches Some(SymbolicView::Constant(_)));
+    }
+    let env = instance_env(d, known, cex, f);
+    names.to_set_ensures();
+    assert forall|k: FieldView| #[trigger] record_ty(e).contains_key(k) implies env.contains_key(k) && env[k] == value_ty(e[k]) by {
+        lemma_event_of_at(row, f, k);
+        assert(names.to_set().contains(k));
+        assert(field_choice_ok(d, known, cex, k, f(k)));
+        let t = env[k];
+        assert(choice_ok(f(k), fresh_used(cex, k), known[k], domain_at(d,k), t));
+        match symbol_at(row, k) {
+            Some(SymbolicView::Fresh(n)) => {
+                if row != cex.candidate { assert(uses(cex.history[cex.history.index_of(row)], k, n)); }
+                assert(fresh_used(cex, k).contains(n));
             },
+            _ => {},
         }
     }
 }
 
-/// An admissible choice denotes a real pair of events (`views_surjective` in `history_syntax::spec::events`).
-pub proof fn lemma_instance_from_choice<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-    f: FreshChoice<E::Component>,
-)
-    requires
-        event_obligations::<E>(),
-        cex_constants_tagged::<E>(cex),
-        admissible::<E>(domains, known, cex, f),
-    ensures exists|c: E, h: Seq<E>| #[trigger] instantiates::<E>(cex, f, c, h),
+/// Every admissible interpretation is a domain-respecting, well-typed instance. Its
+/// row witnesses are concrete and contain exactly the fields of the symbolic records.
+pub proof fn lemma_instance_from_choice(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice)
+    requires admissible(d, known, cex, f),
+    ensures ({
+        let c = event_of(cex.candidate, f);
+        let h = history_of(cex, f);
+        &&& instantiates(cex, f, c, h) && in_domains(d, c, h) && realizable(c)
+        &&& forall|i: int| 0 <= i < h.len() ==> #[trigger] realizable(h[i])
+        &&& lub_exists(h.push(c).map_values(|r: RecordView| record_ty(r)))
+    }),
 {
-    assert forall|i: int| 0 <= i < cex.candidate.len() implies match #[trigger] cex.candidate[i] {
-        ValueView::Constant(k) => E::coordinate_spec(k) == i,
-        ValueView::Fresh(n) => fresh_used(cex, i).contains(n),
-    } by {
-        if let ValueView::Fresh(n) = cex.candidate[i] { assert(fresh_used(cex, i).contains(n)); }
+    let c = event_of(cex.candidate, f);
+    let h = history_of(cex, f);
+    let env = instance_env(d, known, cex, f);
+    lemma_row_instance(d, known, cex, f, cex.candidate);
+    assert forall|i: int| 0 <= i < h.len() implies #[trigger] realizable(h[i]) && event_in(d, h[i]) && ty_le(record_ty(h[i]), env) by {
+        assert(cex.history.contains(cex.history[i]));
+        lemma_row_instance(d, known, cex, f, cex.history[i]);
     }
-    lemma_event_of_well_tagged::<E>(domains, known, cex, f, cex.candidate);
-    let c = choose|c: E| event_view(c) == event_of(cex.candidate, f);
-    assert forall|j: int| 0 <= j < cex.history.len() implies
-        exists|e: E| event_view(e) == event_of(#[trigger] cex.history[j], f) by {
-        assert forall|i: int| 0 <= i < cex.history[j].len() implies match #[trigger] cex.history[j][i] {
-            ValueView::Constant(k) => E::coordinate_spec(k) == i,
-            ValueView::Fresh(n) => fresh_used(cex, i).contains(n),
-        } by {
-            if let ValueView::Fresh(n) = cex.history[j][i] { assert(fresh_used(cex, i).contains(n)); }
+    let types = h.push(c).map_values(|r: RecordView| record_ty(r));
+    assert forall|i: int| 0 <= i < types.len() implies ty_le(#[trigger] types[i], env) by {
+        if i < h.len() { assert(realizable(h[i])); }
+    }
+    assert(upper_bound(types, env));
+    assert forall|i: int| 0 <= i < h.len() implies #[trigger] event_in(d, h[i]) by { assert(realizable(h[i])); }
+}
+
+pub proof fn lemma_capacity_gives_instance(d: DomainsView, known: KnownView, cex: CexView)
+    requires cex_wf(d, known, cex), capacity_for(d, known, cex),
+    ensures cex_has_instance(d, known, cex),
+{
+    let f = lemma_admissible_from_capacity(d, known, cex);
+    lemma_instance_from_choice(d, known, cex, f);
+    assert(instantiates(cex, f, event_of(cex.candidate, f), history_of(cex, f)));
+}
+
+/// Changing representatives never changes the candidate case: absence stays absent,
+/// constants stay fixed, and a fresh value never equals any registered constant.
+pub proof fn lemma_choice_profile(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice, g: FreshChoice)
+    requires admissible(d, known, cex, f), admissible(d, known, cex, g),
+    ensures same_profile(known, event_of(cex.candidate, f), event_of(cex.candidate, g)),
+{
+    let row = cex.candidate;
+    let c = event_of(row, f);
+    let c2 = event_of(row, g);
+    assert forall|k: FieldView| #[trigger] known.contains_key(k) implies
+        c.contains_key(k) == c2.contains_key(k) && (c.contains_key(k) ==>
+            forall|v: ValueView| #[trigger] known[k].contains(v) ==> (c[k] == v) == (c2[k] == v)) by {
+        lemma_event_of_at(row, f, k);
+        lemma_event_of_at(row, g, k);
+        if let Some(SymbolicView::Fresh(n)) = symbol_at(row, k) {
+            assert(fresh_used(cex, k).contains(n));
+            assert(field_choice_ok(d, known, cex, k, f(k)) && field_choice_ok(d, known, cex, k, g(k)));
+            let t = choose|t: Ty| #[trigger] choice_ok(f(k), fresh_used(cex, k), known[k], domain_at(d,k), t);
+            let u = choose|u: Ty| #[trigger] choice_ok(g(k), fresh_used(cex, k), known[k], domain_at(d,k), u);
         }
-        lemma_event_of_well_tagged::<E>(domains, known, cex, f, cex.history[j]);
     }
-    let h = Seq::new(cex.history.len(), |j: int| choose|e: E| event_view(e) == event_of(cex.history[j], f));
-    assert(history_view(h) =~= history_of(cex, f));
-    assert(instantiates::<E>(cex, f, c, h));
 }
 
-/// Decision 2: capacity for the counterexample's own fresh values gives a real instance.
-pub proof fn lemma_capacity_gives_instance<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, cex: CexView<E::Component>,
-)
-    requires
-        event_obligations::<E>(),
-        domains.len() == arity::<E>(), known.len() == arity::<E>(), cex_arity(cex, arity::<E>()),
-        cex_constants_tagged::<E>(cex),
-        capacity_for::<E>(domains, known, cex),
-    ensures cex_has_instance::<E>(domains, known, cex),
+/// A minimum history length established for one representative holds for every
+/// admissible instance of that candidate case.
+pub proof fn lemma_minimum_for_all_choices(d: DomainsView, known: KnownView, cex: CexView, f: FreshChoice, fails: Question)
+    requires admissible(d, known, cex, f), shortest_in_case(d, known, event_of(cex.candidate,f), cex.history.len(), fails),
+    ensures minimal_in_case(d, known, cex, fails),
 {
-    let f = lemma_admissible_from_capacity::<E>(domains, known, cex);
-    lemma_instance_from_choice::<E>(domains, known, cex, f);
-    let (c, h) = choose|c: E, h: Seq<E>| #[trigger] instantiates::<E>(cex, f, c, h);
-    assert(admissible::<E>(domains, known, cex, f) && instantiates::<E>(cex, f, c, h));
+    let first = event_of(cex.candidate, f);
+    assert forall|g: FreshChoice, c: RecordView, h: Seq<RecordView>| admissible(d, known, cex, g)
+        && #[trigger] instantiates(cex, g, c, h) implies shortest_in_case(d, known, c, cex.history.len(), fails) by {
+        lemma_choice_profile(d, known, cex, f, g);
+        assert forall|c2: RecordView, h2: Seq<RecordView>| in_domains(d, c2, h2) && h2.len() < cex.history.len()
+            && same_profile(known, c, c2) implies !#[trigger] fails(c2,h2) by {
+            assert(same_profile(known, first, c2));
+        }
+    }
 }
 
-// ----- capacity of integer coordinates -----
-
-/// `size` values `embed(0), …, embed(size-1)`, pairwise distinct up to `eq_spec` and tagged `i`,
-/// give capacity `k` at an undeclared coordinate whenever `known[i].len() + k <= size`: each
-/// known constant blocks at most one of them.
-pub proof fn lemma_fresh_capacity_range<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-    embed: spec_fn(int) -> E::Component, size: nat,
-)
-    requires
-        eq_equivalence::<E::Component>(),
-        0 <= i < domains.len(), 0 <= i < known.len(), domains[i] is None,
-        known[i].len() + k <= size,
-        forall|a: int, b: int| 0 <= a < size && 0 <= b < size ==> (#[trigger] embed(a).eq_spec(&embed(b)) <==> a == b),
-        forall|a: int| 0 <= a < size ==> E::coordinate_spec(#[trigger] embed(a)) == i,
-    ensures fresh_capacity::<E>(domains, known, i, k),
+/// Every known present constant can block at most one element of an injective range.
+/// Absence is always known but cannot block any present value.
+pub proof fn lemma_fresh_capacity_range(d: DomainsView, known: KnownView, field: FieldView,
+    k: nat, t: Ty, embed: spec_fn(int) -> Value, size: nat)
+    requires known.contains_key(field), domain_at(d, field) is None, all_of_type(known[field], t),
+        known[field].len() + k <= size,
+        forall|a: int, b: int| 0 <= a < size && 0 <= b < size ==> ((#[trigger] embed(a))@ == (#[trigger] embed(b))@ <==> a == b),
+        forall|a: int| 0 <= a < size ==> value_ty((#[trigger] embed(a))@) == t,
+    ensures fresh_capacity(d, known, field, k),
 {
     broadcast use {vstd::set::lemma_to_iset_len, vstd::set::lemma_to_iset_finite,
         vstd::iset_lib::group_iset_properties, vstd::prelude::Seq::to_set_ensures};
-    let fixed = known[i];
+    let fixed = known[field];
     let codes = vstd::iset_lib::set_int_range(0, size as int);
     vstd::iset_lib::lemma_int_range(0, size as int);
-    let blocked = codes.filter(|n: int| !misses(fixed, embed(n)));
-    codes.lemma_len_filter(|n: int| !misses(fixed, embed(n)));
-    let pick = |n: int| choose|w: E::Component| fixed.contains(w) && embed(n).eq_spec(&w);
-    assert forall|m: int, n: int| blocked.contains(m) && blocked.contains(n) && #[trigger] pick(m) == #[trigger] pick(n)
-        implies m == n by {
-        let w = pick(m);
-        assert(fixed.contains(w) && embed(m).eq_spec(&w));
-        assert(embed(n).eq_spec(&w));
-        assert(w.eq_spec(&embed(n)));
-        assert(embed(m).eq_spec(&embed(n)));
+    let blocked = codes.filter(|n: int| fixed.contains(embed(n)@));
+    codes.lemma_len_filter(|n: int| fixed.contains(embed(n)@));
+    let view = |n: int| embed(n)@;
+    assert(blocked.injective_on(view));
+    vstd::iset_lib::lemma_map_size(blocked, blocked.map(view), view);
+    assert forall|v: ValueView| #[trigger] blocked.map(view).contains(v) implies fixed.to_iset().contains(v) by {
+        let n = choose|n: int| blocked.contains(n) && view(n) == v;
     }
-    assert(blocked.injective_on(pick));
-    vstd::iset_lib::lemma_map_size(blocked, blocked.map(pick), pick);
-    assert forall|w: E::Component| blocked.map(pick).contains(w) implies fixed.to_iset().contains(w) by {
-        let n = choose|n: int| blocked.contains(n) && pick(n) == w;
-        assert(fixed.contains(pick(n)));
-    }
-    vstd::iset_lib::lemma_len_subset(blocked.map(pick), fixed.to_iset());
-    assert(blocked.len() <= fixed.len());
+    vstd::iset_lib::lemma_len_subset(blocked.map(view), fixed.to_iset());
     let free = codes.difference(blocked);
     assert(codes.intersect(blocked) =~= blocked);
     assert(free.len() == size - blocked.len());
@@ -261,88 +317,27 @@ pub proof fn lemma_fresh_capacity_range<E: Event>(
     free.lemma_to_seq_len();
     free.lemma_to_seq_no_duplicates();
     free.lemma_to_seq_to_set_id();
-    let picked = all.take(k as int);
-    let vs = picked.map(|j: int, n: int| embed(n));
-    assert(vs.len() == k);
-    assert forall|a: int| 0 <= a < k implies free.contains(#[trigger] picked[a]) by {
+    let vs = Seq::new(k, |a: int| embed(all[a]));
+    assert forall|a: int| 0 <= a < k implies free.contains(#[trigger] all[a]) by {
         assert(all.to_set().contains(all[a]));
-        assert(all.to_set().to_iset().contains(all[a]));
     }
-    assert forall|a: int, b: int| 0 <= a < b < vs.len() implies !vs[a].eq_spec(&vs[b]) by {
-        assert(picked[a] != picked[b]);
-        assert(codes.contains(picked[a]) && codes.contains(picked[b]));
+    assert forall|a: int, b: int| 0 <= a < b < k implies (#[trigger] vs[a])@ != (#[trigger] vs[b])@ by {
+        assert(all[a] != all[b] && codes.contains(all[a]) && codes.contains(all[b]));
     }
-    assert forall|a: int| 0 <= a < vs.len() implies E::coordinate_spec(#[trigger] vs[a]) == i
-        && in_domain(domains[i], vs[a]) && misses(fixed, vs[a]) by {
-        assert(codes.contains(picked[a]));
-        assert(!blocked.contains(picked[a]));
+    assert forall|a: int| 0 <= a < k implies fresh_value(#[trigger] vs[a], t, fixed, domain_at(d, field)) by {
+        assert(codes.contains(all[a]) && !blocked.contains(all[a]));
     }
-    assert(exists|vs: Seq<E::Component>| #[trigger] vs.len() == k
-        && (forall|a: int, b: int| 0 <= a < b < vs.len() ==> !vs[a].eq_spec(&vs[b]))
-        && forall|a: int| 0 <= a < vs.len() ==> E::coordinate_spec(#[trigger] vs[a]) == i
-            && in_domain(domains[i], vs[a]) && misses(known[i], vs[a]));
+    assert(fresh_pool(vs, k, t, fixed, domain_at(d, field)));
 }
 
-/// Capacity `k` at an undeclared `u8` coordinate `i`, embedded by `embed` (injective up to
-/// `eq_spec`, tagged `i`), whenever `known[i].len() + k <= 256`.
-pub proof fn lemma_fresh_capacity_u8<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-    embed: spec_fn(u8) -> E::Component,
-)
-    requires
-        eq_equivalence::<E::Component>(),
-        0 <= i < domains.len(), 0 <= i < known.len(), domains[i] is None,
-        known[i].len() + k <= 0x100,
-        forall|a: u8, b: u8| #[trigger] embed(a).eq_spec(&embed(b)) <==> a == b,
-        forall|a: u8| E::coordinate_spec(#[trigger] embed(a)) == i,
-    ensures fresh_capacity::<E>(domains, known, i, k),
+/// All 2^64 `i64` values are representable by `Value::Int`, including both endpoints.
+/// This single bound covers the former 8-, 16-, 32-, and 64-bit coordinate capacities.
+pub proof fn lemma_fresh_capacity_int(d: DomainsView, known: KnownView, field: FieldView, k: nat)
+    requires known.contains_key(field), domain_at(d, field) is None, all_of_type(known[field], Ty::Int),
+        known[field].len() + k <= 0x1_0000_0000_0000_0000,
+    ensures fresh_capacity(d, known, field, k),
 {
-    lemma_fresh_capacity_range::<E>(domains, known, i, k, |n: int| embed(n as u8), 0x100);
-}
-
-pub proof fn lemma_fresh_capacity_u16<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-    embed: spec_fn(u16) -> E::Component,
-)
-    requires
-        eq_equivalence::<E::Component>(),
-        0 <= i < domains.len(), 0 <= i < known.len(), domains[i] is None,
-        known[i].len() + k <= 0x1_0000,
-        forall|a: u16, b: u16| #[trigger] embed(a).eq_spec(&embed(b)) <==> a == b,
-        forall|a: u16| E::coordinate_spec(#[trigger] embed(a)) == i,
-    ensures fresh_capacity::<E>(domains, known, i, k),
-{
-    lemma_fresh_capacity_range::<E>(domains, known, i, k, |n: int| embed(n as u16), 0x1_0000);
-}
-
-pub proof fn lemma_fresh_capacity_u32<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-    embed: spec_fn(u32) -> E::Component,
-)
-    requires
-        eq_equivalence::<E::Component>(),
-        0 <= i < domains.len(), 0 <= i < known.len(), domains[i] is None,
-        known[i].len() + k <= 0x1_0000_0000,
-        forall|a: u32, b: u32| #[trigger] embed(a).eq_spec(&embed(b)) <==> a == b,
-        forall|a: u32| E::coordinate_spec(#[trigger] embed(a)) == i,
-    ensures fresh_capacity::<E>(domains, known, i, k),
-{
-    lemma_fresh_capacity_range::<E>(domains, known, i, k, |n: int| embed(n as u32), 0x1_0000_0000);
-}
-
-pub proof fn lemma_fresh_capacity_u64<E: Event>(
-    domains: DomainsView<E::Component>, known: Seq<Set<E::Component>>, i: int, k: nat,
-    embed: spec_fn(u64) -> E::Component,
-)
-    requires
-        eq_equivalence::<E::Component>(),
-        0 <= i < domains.len(), 0 <= i < known.len(), domains[i] is None,
-        known[i].len() + k <= 0x1_0000_0000_0000_0000,
-        forall|a: u64, b: u64| #[trigger] embed(a).eq_spec(&embed(b)) <==> a == b,
-        forall|a: u64| E::coordinate_spec(#[trigger] embed(a)) == i,
-    ensures fresh_capacity::<E>(domains, known, i, k),
-{
-    lemma_fresh_capacity_range::<E>(domains, known, i, k, |n: int| embed(n as u64), 0x1_0000_0000_0000_0000);
+    lemma_fresh_capacity_range(d, known, field, k, Ty::Int, |a: int| Value::Int((a + i64::MIN) as i64), 0x1_0000_0000_0000_0000);
 }
 
 } // verus!

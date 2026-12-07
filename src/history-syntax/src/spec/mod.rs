@@ -1,3 +1,4 @@
-//! Reviewer-facing specifications of this crate: what an event is and how the owned DSL is viewed.
+//! Record views, ghost field types, and the owned policy language.
 
-pub mod events;
+pub(crate) mod dsl;
+pub mod records;

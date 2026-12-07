@@ -1,31 +1,29 @@
-//! Reviewer theorems for the monitor (Theorem `thm:matcher` at the level of `Validator`).
-//!
-//! Every statement here uses only public items: the event interface, the semantics, the analysis questions, the hypotheses, the monitor specification, `Validator` and `Store`. The generic
-//! theorems take the hypotheses' `event_obligations::<E>()`; the concrete `(u32, u64)` instances
-//! are premise-free (`junco_core::verify::hypotheses` proves every conjunct).
+//! Reviewer theorems for the ordered record monitor, using only public contracts.
 #![cfg(all(verus_keep_ghost, feature = "runtime"))]
 
 extern crate alloc;
 
 use alloc::sync::Arc;
 use history_semantics::spec::monitor::{
-    ValidatorView, check_frame, check_step, permits_result, rollback_step, trace_safe,
+    ValidatorView, check_frame, check_step, check_total, input_valid, permits_result,
+    rollback_step, trace_safe,
 };
 use history_semantics::validator::verify::{
     lemma_check_preserves_trace_safe, lemma_rollback_preserves_trace_safe,
 };
 use history_semantics::validator::{Decision, Validator};
-use history_store::typed::Store;
-use history_syntax::event::Component2;
-use history_syntax::spec::events::event_view;
-use history_syntax::{Event, Head, RegexExpr, Rule, RuleMode};
+use history_store::record::{
+    Store,
+    verify::{Transaction, encode_result},
+};
+use history_syntax::spec::records::*;
+use history_syntax::{Head, MAX_ARITY, Pattern, Record, RegexExpr, Rule, RuleMode, Value};
 use junco_core::event::Request;
-use junco_core::spec::hypotheses::event_obligations;
 use junco_core::spec::questions::{DomainsView, in_domains, refines};
 use junco_core::spec::semantics::{
-    head_matches, least_violation, policy_denies, policy_permits, rule_violated,
+    head_matches, history_view, input_error, least_violation, policy_denies, policy_permits,
+    resource_error, rule_violated,
 };
-use junco_core::verify::hypotheses::lemma_u32_u64_event_hypotheses;
 use junco_core::{CompileError, HistoryError};
 use vstd::prelude::*;
 
@@ -37,9 +35,9 @@ broadcast use vstd::seq::group_seq_lemmas;
 
 /// The three readable cases of `check_step`: a grant means no rule is violated; a denial
 /// names the first violated rule, in source order, by index and mode; errors are operational
-/// resource failures. Spelled out with `rule_violated` without further unfolding.
-pub open spec fn stmt_monitor_check<E: Event, M>(
-    before: ValidatorView<E>, request: Request<E, M>, result: Result<Decision<E, M>, HistoryError>,
+/// resource failures or the encoder's exact input conflict. Spelled out with `rule_violated` without further unfolding.
+pub open spec fn stmt_monitor_check<M>(
+    before: ValidatorView, tx: Transaction, request: Request<M>, result: Result<Decision<M>, HistoryError>,
 ) -> bool {
     match result {
         Ok(Decision::Grant(grant)) => grant.event == request.event
@@ -51,18 +49,18 @@ pub open spec fn stmt_monitor_check<E: Event, M>(
             && denial.mode == before.rules[i].mode
             && i == denial.index as int
             && forall|j: int| 0 <= j < i ==> !rule_violated(#[trigger] before.rules[j], request.event, before.history),
-        Err(error) => junco_core::spec::semantics::resource_error(error),
+        Err(e) => resource_error(e) || (input_error(e) && encode_result(tx, request.event, Err(e))),
     }
 }
 
 /// `thm:matcher` for `Validator::check`: the contract's `check_step` and `check_frame` give the
 /// readable statement.
-pub proof fn theorem_monitor_check<E: Event, M>(
-    before: ValidatorView<E>, after: ValidatorView<E>, request: Request<E, M>,
-    result: Result<Decision<E, M>, HistoryError>,
+pub proof fn theorem_monitor_check<M>(
+    before: ValidatorView, after: ValidatorView, tx: Transaction, request: Request<M>,
+    result: Result<Decision<M>, HistoryError>,
 )
-    requires check_frame(before, after, request, result), check_step(before, request, result),
-    ensures stmt_monitor_check(before, request, result),
+    requires check_frame(before, after, request, result), check_step(before, tx, request, result),
+    ensures stmt_monitor_check(before, tx, request, result),
 {
     match result {
         Ok(Decision::Grant(_)) => {
@@ -81,40 +79,55 @@ pub proof fn theorem_monitor_check<E: Event, M>(
     }
 }
 
-/// Both monitor entry points reserve errors for operational resource failures.
-pub proof fn theorem_monitor_resource_errors<E: Event, M>(
-    before: ValidatorView<E>, request: Request<E, M>,
-    checked: Result<Decision<E, M>, HistoryError>, permitted: Result<bool, HistoryError>,
-)
-    requires check_step(before, request, checked),
-        history_semantics::spec::monitor::permits_result(before, request.event, permitted),
-    ensures checked matches Err(error) ==> junco_core::spec::semantics::resource_error(error),
-        permitted matches Err(error) ==> junco_core::spec::semantics::resource_error(error),
-        !(checked matches Err(HistoryError::UnknownId { .. })),
-        !(permitted matches Err(HistoryError::UnknownId { .. })),
-{
-}
+/// Valid inputs cannot produce input errors, even when both entry points have to race other
+/// users of the store. Each call checks validity at its own actual acquisition.
+pub proof fn theorem_monitor_resource_errors<M>(before: ValidatorView, checked_tx: Transaction,
+    permitted_tx: Transaction, request: Request<M>, checked: Result<Decision<M>, HistoryError>,
+    permitted: Result<bool, HistoryError>)
+    requires check_step(before, checked_tx, request, checked), check_total(before, checked_tx, request, checked),
+        permits_result(before, permitted_tx, request.event, permitted),
+        input_valid(checked_tx, request.event), input_valid(permitted_tx, request.event),
+    ensures checked matches Err(e) ==> resource_error(e), permitted matches Err(e) ==> resource_error(e),
+        !(checked matches Err(HistoryError::UnknownId { .. })), !(permitted matches Err(HistoryError::UnknownId { .. })),
+{}
 
-/// A well-formed, correctly tagged rule of the event arity has no input-error exit.
-fn valid_rule_registration<E: Event>(
-    builder: &mut history_semantics::validator::ValidatorBuilder<E>, rule: Rule<E>,
-) -> (result: Result<(), CompileError>)
-    requires old(builder).wf(), event_obligations::<E>(),
-        junco_core::spec::semantics::rule_wf(rule@),
-        rule@.head.len() == history_syntax::spec::events::arity::<E>(),
-        junco_core::spec::semantics::rule_constants_tagged::<E>(rule@),
-    ensures result is Ok || (result matches Err(CompileError::Runtime(error))
-        && junco_core::spec::semantics::resource_error(error)),
-{
-    builder.add_rule(rule)?;
-    Ok(())
-}
+/// A rejection names the conflicting field in the acquired store and the actual candidate.
+/// When several faults coexist, this does not assert that a later conflicting field was visited.
+pub proof fn theorem_monitor_checked_conflicts<M>(before: ValidatorView, tx: Transaction,
+    request: Request<M>, error: HistoryError)
+    requires check_step(before, tx, request, Err(error)), input_error(error),
+    ensures encode_result(tx, request.event, Err(error)), match error {
+        HistoryError::FieldType { field, expected, found } => {
+            let g = junco_core::compile::registry_ty(tx.before.fields);
+            let t = record_ty(request.event@);
+            g.contains_key(field@) && t.contains_key(field@) && g[field@] == expected && t[field@] == found && expected != found
+        },
+        HistoryError::FieldCapacity { field,capacity } => capacity == tx.before.book.len() && request.event@.contains_key(field@)
+            && (junco_core::compile::registry_names(tx.before.fields) + request.event@.dom()).len() > capacity,
+        HistoryError::DuplicateField { field } => request.event@.contains_key(field@) && !record_wf(request.event),
+        _ => false,
+    },
+{}
+
+/// First-use tags include prior additions by other store users; structural correctness alone
+/// cannot exclude a capacity or type conflict at registration.
+fn valid_rule_registration(builder: &mut history_semantics::validator::ValidatorBuilder, rule: Rule)
+    -> (result: Result<(), CompileError>)
+    requires old(builder).wf(), junco_core::spec::semantics::rule_wf(rule@),
+    ensures if let Err(e) = result {
+        let tx = final(builder).transaction();
+        let fields = tx.before.fields;
+        let valid = compatible(junco_core::compile::registry_ty(fields),junco_core::spec::semantics::rule_ty(rule@))
+            && (junco_core::compile::registry_names(fields) + junco_core::spec::semantics::rule_fields(rule@)).len() <= tx.before.book.len();
+        valid ==> (e matches CompileError::Runtime(h) && resource_error(h))
+    } else { true },
+{ builder.add_rule(rule)?; Ok(()) }
 
 /// `permits` answers exactly whether every rule accepts the candidate after the committed history.
-pub proof fn theorem_monitor_permits<E: Event>(
-    v: ValidatorView<E>, candidate: E, result: Result<bool, HistoryError>,
+pub proof fn theorem_monitor_permits(
+    v: ValidatorView, tx: Transaction, candidate: Record, result: Result<bool, HistoryError>,
 )
-    requires permits_result(v, candidate, result),
+    requires permits_result(v, tx, candidate, result),
     ensures result matches Ok(permitted) ==> permitted == forall|i: int| 0 <= i < v.rules.len()
         ==> !rule_violated(#[trigger] v.rules[i], candidate, v.history),
 {
@@ -133,32 +146,31 @@ pub proof fn theorem_monitor_permits<E: Event>(
 // ----- trace safety before the first eviction -----
 
 /// One observable step of a `Validator`: a `check` with its result, or a `rollback` with its result.
-pub enum Step<E: Event, M> {
-    Check(Request<E, M>, Result<Decision<E, M>, HistoryError>),
+pub enum Step<M> {
+    Check(Transaction, Request<M>, Result<Decision<M>, HistoryError>),
     Rollback(Result<(), HistoryError>),
 }
 
-/// What `Validator::check`/`rollback` guarantee about one step (their contracts, under
-/// `event_obligations::<E>()` for `check_step`).
-pub open spec fn step_ok<E: Event, M>(before: ValidatorView<E>, after: ValidatorView<E>, step: Step<E, M>) -> bool {
+/// What the public `check` and `rollback` contracts guarantee about one step.
+pub open spec fn step_ok<M>(before: ValidatorView, after: ValidatorView, step: Step<M>) -> bool {
     match step {
-        Step::Check(request, result) => check_frame(before, after, request, result)
-            && check_step(before, request, result),
+        Step::Check(tx, request, result) => check_frame(before, after, request, result)
+            && check_step(before, tx, request, result),
         Step::Rollback(result) => rollback_step(before, after, result),
     }
 }
 
 /// A run: `states[0]` is a freshly finished validator (empty history) and every step is one
 /// `check` or `rollback`.
-pub open spec fn run_ok<E: Event, M>(states: Seq<ValidatorView<E>>, steps: Seq<Step<E, M>>) -> bool {
+pub open spec fn run_ok<M>(states: Seq<ValidatorView>, steps: Seq<Step<M>>) -> bool {
     &&& states.len() == steps.len() + 1
-    &&& states[0].history == Seq::<E>::empty() && states[0].evicted == 0
+    &&& states[0].history == Seq::<Record>::empty() && states[0].evicted == 0
     &&& forall|k: int| 0 <= k < steps.len() ==> step_ok(states[k], states[k + 1], #[trigger] steps[k])
 }
 
-/// Before the first eviction, each event was permitted against its preceding prefix.
-/// On an unlimited store this covers the whole run.
-pub proof fn theorem_trace_safe<E: Event, M>(states: Seq<ValidatorView<E>>, steps: Seq<Step<E, M>>, k: int)
+/// Until the first eviction, each committed event was permitted against its preceding
+/// prefix. On an unlimited store the conclusion holds for the entire run.
+pub proof fn theorem_trace_safe<M>(states: Seq<ValidatorView>, steps: Seq<Step<M>>, k: int)
     requires run_ok(states, steps), 0 <= k < states.len(),
     ensures (states[k].evicted == 0 || states[k].mlimit is None) ==> trace_safe(states[k]),
     decreases k,
@@ -169,7 +181,7 @@ pub proof fn theorem_trace_safe<E: Event, M>(states: Seq<ValidatorView<E>>, step
         assert(step_ok(states[k - 1], states[k], steps[k - 1]));
         theorem_trace_safe(states, steps, k - 1);
         match steps[k - 1] {
-            Step::Check(request, result) => lemma_check_preserves_trace_safe(states[k - 1], states[k], request, result),
+            Step::Check(tx, request, result) => lemma_check_preserves_trace_safe(states[k - 1], states[k], tx, request, result),
             Step::Rollback(result) => lemma_rollback_preserves_trace_safe(states[k - 1], states[k], result),
         }
     }
@@ -180,21 +192,23 @@ pub proof fn theorem_trace_safe<E: Event, M>(states: Seq<ValidatorView<E>>, step
 /// If `p` refines `q` on the declared domains (`at_least_as_strict(p, q)` returned `Holds`),
 /// then whenever a validator over `p` grants a request inside the domains, the validator over `q`
 /// with the same history permits it, so it cannot deny it.
-pub proof fn theorem_analyzer_to_monitor<E: Event, M>(
-    domains: DomainsView<E::Component>, p: ValidatorView<E>, q: ValidatorView<E>,
-    request: Request<E, M>, result_p: Result<Decision<E, M>, HistoryError>,
-    result_q: Result<Decision<E, M>, HistoryError>,
+pub proof fn theorem_analyzer_to_monitor<M>(
+    domains: DomainsView, p: ValidatorView, q: ValidatorView, p_tx: Transaction, q_tx: Transaction,
+    request: Request<M>, result_p: Result<Decision<M>, HistoryError>,
+    result_q: Result<Decision<M>, HistoryError>,
 )
     requires
-        refines::<E>(domains, p.rules, q.rules),
+        refines(domains, p.rules, q.rules),
         q.history == p.history,
-        in_domains::<E>(domains, request.event, p.history),
-        check_step(p, request, result_p), check_step(q, request, result_q),
+        in_domains(domains, request.event@, history_view(p.history)),
+        check_step(p, p_tx, request, result_p), check_step(q, q_tx, request, result_q),
         result_p is Ok && result_p->Ok_0 is Grant,
     ensures
         policy_permits(q.rules, request.event, q.history),
         !(result_q matches Ok(Decision::Denied(_))),
 {
+    junco_core::spec::questions::lemma_concrete_denial(p.rules, request.event, p.history);
+    junco_core::spec::questions::lemma_concrete_denial(q.rules, request.event, q.history);
     assert(policy_permits(p.rules, request.event, p.history));
     if let Ok(Decision::Denied(denial)) = result_q {
         let i = choose|i: int| #[trigger] least_violation(q.rules, request.event, q.history, i)
@@ -203,34 +217,24 @@ pub proof fn theorem_analyzer_to_monitor<E: Event, M>(
     }
 }
 
-// ----- the concrete event type (u32, u64) -----
-
-/// `(u32, u64)` events satisfy every hypothesis; no premise.
-pub proof fn theorem_event_obligations_u32_u64()
-    ensures event_obligations::<(u32, u64)>(),
-{
-    lemma_u32_u64_event_hypotheses();
-}
+// ----- executable clients over the record interface -----
 
 /// Exec client: builds a validator with one rule over `head` and checks one request; the result
 /// satisfies `thm:matcher` and the state is trace safe, discharged from the public contracts only.
-fn monitor_client<E: Event, M>(head: Head<E>, request: Request<E, M>)
-    -> (result: Result<(Validator<E>, Result<Decision<E, M>, HistoryError>), CompileError>)
-    requires event_obligations::<E>(),
+fn monitor_client<M>(head: Head, request: Request<M>)
+    -> (result: Result<(Validator, Result<Decision<M>, HistoryError>), CompileError>)
     ensures result matches Ok((state, answer)) ==> {
-        let before = ValidatorView { rules: state@.rules, history: Seq::<E>::empty(), evicted: 0, mlimit: state@.mlimit };
+        let before = ValidatorView { history: Seq::<Record>::empty(), ..state@ };
         &&& state.wf()
         &&& state@.rules == seq![Rule { mode: RuleMode::Forbid, head, tail: RegexExpr::All }@]
         &&& junco_core::spec::semantics::rule_wf(state@.rules[0])
-        &&& head@.len() == history_syntax::spec::events::arity::<E>()
-        &&& junco_core::verify::flatten::head_coordinates_wf::<E>(head@)
         &&& check_frame(before, state@, request, answer)
-        &&& stmt_monitor_check(before, request, answer)
+        &&& stmt_monitor_check(before, state.transaction(), request, answer)
         &&& trace_safe(state@)
-        &&& head_matches(head@, event_view(request.event)) ==> !(answer matches Ok(Decision::Grant(_)))
+        &&& head_matches(head@, request.event@) ==> !(answer matches Ok(Decision::Grant(_)))
     },
 {
-    let store = Arc::new(Store::<E>::new()?);
+    let store = Arc::new(Store::new(MAX_ARITY)?);
     let mut builder = Validator::builder(store);
     let rule = Rule::new(RuleMode::Forbid, head, RegexExpr::All);
     let ghost source = rule;
@@ -240,26 +244,25 @@ fn monitor_client<E: Event, M>(head: Head<E>, request: Request<E, M>)
     let ghost before = state@;
     let answer = state.check(request);
     proof {
-        theorem_monitor_check(before, state@, request, answer);
+        theorem_monitor_check(before, state@, state.transaction(), request, answer);
         assert(trace_safe(before));
-        lemma_check_preserves_trace_safe(before, state@, request, answer);
-        if head_matches(head@, event_view(request.event)) {
+        lemma_check_preserves_trace_safe(before, state@, state.transaction(), request, answer);
+        if head_matches(head@, request.event@) {
             assert(rule_violated(before.rules[0], request.event, before.history));
         }
     }
     Ok((state, answer))
 }
 
-/// The same client for `(u32, u64)` events, premise-free.
-fn monitor_client_u32_u64<M>(head: Head<(u32, u64)>, request: Request<(u32, u64), M>)
-    -> (result: Result<(Validator<(u32, u64)>, Result<Decision<(u32, u64), M>, HistoryError>), CompileError>)
-    ensures result matches Ok((state, answer)) ==> state.wf()
-        && stmt_monitor_check(ValidatorView { rules: state@.rules, history: Seq::<(u32, u64)>::empty(),
-            evicted: 0, mlimit: state@.mlimit }, request, answer)
-        && trace_safe(state@),
+/// A concrete two-field record needs no projection, hashing, or event-law hypothesis.
+fn monitor_client_two_fields<M>(principal: i64, size: i64, metadata: M)
+    -> (result: Result<(Validator, Result<Decision<M>, HistoryError>), CompileError>)
+    ensures result matches Ok((state, answer)) ==> state.wf() && trace_safe(state@)
+        && (answer matches Ok(Decision::Grant(g)) ==> g.metadata == metadata),
 {
-    proof { theorem_event_obligations_u32_u64(); }
-    monitor_client(head, request)
+    let event = Record::new([("principal",Value::int(principal)), ("size",Value::int(size))]);
+    let head = Head::new([("principal",Pattern::variable("p")), ("size",Pattern::variable("s"))]);
+    monitor_client(head, Request::new(event, metadata))
 }
 
 } // verus!

@@ -339,6 +339,9 @@ pub open spec fn test_rule_valid(rule: TestRule) -> bool {
                 && match (cs[i], cs[j]) {
                     (SrcTest::Eq(p, Term::Constant(c)), SrcTest::Eq(q, Term::Constant(d))) =>
                         p == q && c != d,
+                    (SrcTest::Eq(p, Term::Absent), SrcTest::Eq(q, Term::Constant(c)))
+                    | (SrcTest::Eq(p, Term::Constant(c)), SrcTest::Eq(q, Term::Absent)) =>
+                        p == q && c != 0,
                     _ => false,
                 }
         },
@@ -720,13 +723,11 @@ pub proof fn lemma_test_rule_sound(theta: Subst, rule: TestRule, e: EventView)
                 assert(language::src_test_holds(theta, cs[i], e));
                 assert(language::src_test_holds(theta, cs[j], e));
                 let path = cs[i]->Eq_0;
-                let c = (cs[i]->Eq_1)->Constant_0;
-                let d = (cs[j]->Eq_1)->Constant_0;
-                assert(c != d);
-                assert(cs[i] == SrcTest::Eq(path, Term::Constant(c)));
-                assert(cs[j] == SrcTest::Eq(path, Term::Constant(d)));
-                assert(language::field_value(e, path) == c);
-                assert(language::field_value(e, path) == d);
+                let a = cs[i]->Eq_1;
+                let b = cs[j]->Eq_1;
+                assert(cs[i] == SrcTest::Eq(path, a));
+                assert(cs[j] == SrcTest::Eq(path, b));
+                assert(language::term_value(theta, a) != language::term_value(theta, b));
             }
         },
     }

@@ -4,8 +4,8 @@
 use alloc::boxed::Box;
 use alloc::vec;
 #[cfg(verus_keep_ghost)]
-use history_syntax::spec::events::RegexView;
-use history_syntax::{Event, RegexExpr, TestExpr};
+use history_syntax::spec::records::RegexView;
+use history_syntax::{RegexExpr, TestExpr};
 use vstd::prelude::*;
 
 /// A setter event followed only by stable events, with any preceding history.
@@ -16,7 +16,7 @@ use vstd::prelude::*;
     RegexView::All, RegexView::Test(setter@),
     RegexView::Star(Box::new(RegexView::Test(stable@))),
 ]))]
-pub fn last_state_change<E: Event>(setter: TestExpr<E>, stable: TestExpr<E>) -> RegexExpr<E> {
+pub fn last_state_change(setter: TestExpr, stable: TestExpr) -> RegexExpr {
     proof_decl! { let ghost expected = seq![RegexView::All, RegexView::Test(setter@),
     RegexView::Star(Box::new(RegexView::Test(stable@)))]; }
     let result = RegexExpr::Concat(vec![
@@ -25,7 +25,7 @@ pub fn last_state_change<E: Event>(setter: TestExpr<E>, stable: TestExpr<E>) -> 
         RegexExpr::star(RegexExpr::test(stable)),
     ]);
     proof! {
-        reveal_with_fuel(history_syntax::spec::events::regex_view, 3);
+        reveal_with_fuel(history_syntax::spec::records::regex_view, 3);
         broadcast use {vstd::std_specs::vec::group_vec_axioms, vstd::seq::group_seq_lemmas};
         assert(match result@ { RegexView::Concat(parts) => parts =~= expected, _ => false });
     }

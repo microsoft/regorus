@@ -1,13 +1,43 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #![allow(clippy::panic_in_result_fn)]
-use crate::normalize::{RegexNormalize, TransitionNormalize};
+use crate::normalize::{RegexNormalize, TestNormalize, TransitionNormalize};
 use crate::progress::CompiledPair;
 use crate::symbolic::{RegexDerivative, TransitionInterpret};
 use alloc::vec::Vec;
 use history_store::graph::{CanonicalStore, RuntimeKernel};
 use junco_core::kernel::*;
 use junco_core::observation::ObservationWorld;
+
+#[test]
+fn absence_is_a_fixed_zero_during_normalization() -> KernelResult<()> {
+    let mut graph = CanonicalStore::new()?;
+    let mut store = RuntimeKernel {
+        store: &mut graph,
+        limits: &mut junco_core::limits::Unmetered,
+        world: &mut ObservationWorld,
+    };
+    let atom = |term| TestView::Atom {
+        primitive: Primitive::Eq {
+            field: history_syntax::Component(0),
+            term,
+        },
+        positive: true,
+    };
+    let absent = store.intern_test(atom(Term::Absent))?;
+    let positive = store.intern_test(atom(Term::Constant(1)))?;
+    let present = TestId::not(absent, &mut store)?;
+    assert_eq!(
+        TestId::connective(&mut store, &[absent, positive], true)?,
+        store.constants().test_false
+    );
+    assert_eq!(
+        TestId::connective(&mut store, &[positive, present], true)?,
+        positive
+    );
+    Ok(())
+}
+
 #[test]
 fn interned_nodes_keep_ids_bytes_and_derivative_semantics() -> KernelResult<()> {
     let mut world = ObservationWorld;

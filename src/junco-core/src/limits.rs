@@ -116,6 +116,10 @@ impl core::error::Error for LimitError {}
 #[verus_verify]
 pub const MAX_GRAPH_BYTES: usize = 100 * 1024;
 
+/// Byte arena capacity per coordinate of a shared numeric store.
+#[verus_verify]
+pub const MAX_DOMAIN_BYTES: usize = 8 * 1024 * 1024;
+
 /// Host resource observations used by the shared history engine.
 #[verus_verify]
 pub trait Limits {

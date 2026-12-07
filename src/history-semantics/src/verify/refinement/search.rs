@@ -63,7 +63,7 @@ pub open spec fn finite_of<A>(s: ISet<A>) -> Set<A> {
 /// `Π_q`: `(x_c, v)` such that `π_c = x_c` and `π_c = v` are both atoms.
 pub open spec fn atom_pairs(atoms: Set<model::Primitive>) -> Pairs {
     finite_set(|p: (Component, nat)| atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Variable(p.0)))
-        && atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Constant(p.1))))
+        && atom_has_code(atoms, p.0, p.1))
 }
 
 /// `next` is the right quotient of `q` by `e` whenever `(θ, e)` realizes `α`
@@ -124,7 +124,7 @@ pub open spec fn atoms_local(atoms: Set<model::Primitive>) -> bool {
 /// Every field and register read by an atom belongs to the event's arity.
 pub open spec fn atoms_bounded(atoms: Set<model::Primitive>, arity: nat) -> bool {
     forall|p: model::Primitive| #[trigger] atoms.contains(p) ==> match p {
-        model::Primitive::Eq(c, model::GTerm::Constant(_)) => c.0 < arity,
+        model::Primitive::Eq(c, model::GTerm::Constant(_) | model::GTerm::Absent) => c.0 < arity,
         model::Primitive::Eq(c, model::GTerm::Variable(v)) => c.0 < arity && v.0 < arity,
     }
 }
@@ -439,23 +439,25 @@ pub proof fn theorem_search_terminates()
 pub open spec fn atom_pair_image(p: model::Primitive) -> (Component, nat) {
     match p {
         model::Primitive::Eq(c, model::GTerm::Constant(v)) => (c, v),
-        model::Primitive::Eq(c, model::GTerm::Variable(_)) => (c, 0),
+        model::Primitive::Eq(c, model::GTerm::Variable(_) | model::GTerm::Absent) => (c, 0),
     }
 }
 
 pub proof fn lemma_atom_pairs_members(atoms: Set<model::Primitive>)
     ensures forall|p: (Component, nat)| #[trigger] atom_pairs(atoms).contains(p)
         <==> (atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Variable(p.0)))
-            && atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Constant(p.1)))),
+            && atom_has_code(atoms, p.0, p.1)),
 {
     let image = |p: model::Primitive| atom_pair_image(p);
     let bound = atoms.to_iset().map(image);
     atoms.to_iset().lemma_map_finite(image);
     let f = |p: (Component, nat)|
         atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Variable(p.0)))
-        && atoms.contains(model::Primitive::Eq(p.0, model::GTerm::Constant(p.1)));
+        && atom_has_code(atoms, p.0, p.1);
     assert forall|p: (Component, nat)| f(p) implies bound.contains(p) by {
-        let a = model::Primitive::Eq(p.0, model::GTerm::Constant(p.1));
+        let k = model::Primitive::Eq(p.0, model::GTerm::Constant(p.1));
+        let a = if atoms.contains(k) { k } else { model::Primitive::Eq(p.0, model::GTerm::Absent) };
+        assert(atoms.contains(a));
         assert(atom_pair_image(a) == p);
     }
     lemma_set_new_bounded(f, bound);
@@ -595,17 +597,13 @@ pub proof fn lemma_transport_field(d: NDomains, atoms: Set<model::Primitive>, pi
         v = old;
     } else if atoms.contains(reg) && alpha[reg] {
         v = x;
-    } else if exists|c: nat| atoms.contains(model::Primitive::Eq(k, model::GTerm::Constant(c)))
-        && alpha[model::Primitive::Eq(k, model::GTerm::Constant(c))] {
-        let c = choose|c: nat| atoms.contains(model::Primitive::Eq(k, model::GTerm::Constant(c)))
-            && alpha[model::Primitive::Eq(k, model::GTerm::Constant(c))];
-        assert(old == c);
+    } else if atom_has_code(atoms, k, old) {
         if atoms.contains(reg) {
-            assert(pi.contains((k, c)));
-            lemma_decided_agreement(d, g, k, c, theta0, theta);
-            assert(x != c);
+            assert(pi.contains((k, old)));
+            lemma_decided_agreement(d, g, k, old, theta0, theta);
+            assert(x != old);
         }
-        v = c;
+        v = old;
     } else {
         let codes = atoms.map(|p: model::Primitive| atom_pair_image(p).1).insert(x);
         let bound = lemma_finite_nat_bound(codes);
@@ -613,8 +611,11 @@ pub proof fn lemma_transport_field(d: NDomains, atoms: Set<model::Primitive>, pi
         assert(x < bound);
         v = bound;
         assert(v != x);
-        assert forall|c: nat| atoms.contains(model::Primitive::Eq(k, model::GTerm::Constant(c)))
-            implies v != c by {
+        assert forall|c: nat| atom_has_code(atoms, k, c) implies v != c by {
+            let p = model::Primitive::Eq(k, model::GTerm::Constant(c));
+            let a = if atoms.contains(p) { p } else { model::Primitive::Eq(k, model::GTerm::Absent) };
+            assert(atoms.contains(a));
+            assert(atom_pair_image(a).1 == c);
             assert(codes.contains(c));
         }
     }
@@ -628,7 +629,9 @@ pub proof fn lemma_transport_field(d: NDomains, atoms: Set<model::Primitive>, pi
                 assert(c == k && c2 == k);
                 assert(p == reg);
             },
-            model::Primitive::Eq(c, model::GTerm::Constant(code)) => {
+            model::Primitive::Eq(_, model::GTerm::Constant(_) | model::GTerm::Absent) => {
+                let code = atom_pair_image(p).1;
+                assert(atom_has_code(atoms, k, code));
                 assert(alpha[p] == (old == code));
                 if n_domain(d, k) is None && atoms.contains(reg) && alpha[reg] {
                     assert(old == x0);

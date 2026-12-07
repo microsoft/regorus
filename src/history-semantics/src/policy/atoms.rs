@@ -1,92 +1,67 @@
-//! One-event [`TestExpr`] building blocks over policy-selected coordinates.
-//!
-//! The named principal/action/resource helpers use the three-coordinate convention of
-//! `LockPolicy` and `AgentPolicy`. Other event layouts use the indexed helpers.
+//! One-event comparisons over named record fields.
 
 use alloc::string::String;
 #[cfg(verus_keep_ghost)]
-use history_syntax::spec::events::{AtomView, PatternView, TestView};
-use history_syntax::{AtomPattern, Comparison, Component, ComponentPattern, Event, TestExpr};
+use history_syntax::spec::records::{AtomView, PatternView, TestView};
+use history_syntax::{AtomPattern, Comparison, Pattern, TestExpr, Value};
 use vstd::prelude::*;
 
 /// Name of a head variable.
 pub type HeadVariable = &'static str;
 
 verus! {
-/// Head variable bound to the acting principal (`"p"`), coordinate 0 in the three-coordinate
-/// convention.
+/// Head variable bound to the acting principal.
 pub const PRINCIPAL_VAR: HeadVariable = "p";
-/// Head variable bound to the candidate's resource (`"r"`), coordinate 2 in the three-coordinate
-/// convention.
+/// Head variable bound to the candidate's resource.
 pub const RESOURCE_VAR: HeadVariable = "r";
 }
 
-/// Compares a coordinate with its head-bound variable.
+/// Compares the value at `field` against a constant or a head-bound variable.
 #[verus_verify]
 #[verus_spec(result => ensures result@ == (TestView::Atom {
-    comparison, pattern: AtomView {
-        component: component.0 as nat, pattern: PatternView::Variable(variable@),
-    },
+    comparison, pattern: AtomView { field: field@, pattern: pattern@ },
 }))]
-pub fn component_is<E: Event>(
-    component: Component,
-    variable: &'static str,
-    comparison: Comparison,
-) -> TestExpr<E> {
+pub fn field_is(field: &str, comparison: Comparison, pattern: Pattern) -> TestExpr {
     TestExpr::atom(
         comparison,
-        AtomPattern::new(
-            component,
-            ComponentPattern::Variable(String::from_str(variable)),
-        ),
+        AtomPattern {
+            field: String::from_str(field),
+            pattern,
+        },
     )
 }
 
-/// Compares a coordinate with a tagged constant from that coordinate.
+/// Compares `principal` with `p` from the candidate.
 #[verus_verify]
 #[verus_spec(result => ensures result@ == (TestView::Atom {
-    comparison, pattern: AtomView {
-        component: component.0 as nat, pattern: PatternView::Constant(constant),
-    },
+    comparison, pattern: AtomView { field: "principal"@, pattern: PatternView::Variable(PRINCIPAL_VAR@) },
 }))]
-pub fn component_equals<E: Event>(
-    component: Component,
-    constant: E::Component,
-    comparison: Comparison,
-) -> TestExpr<E> {
-    TestExpr::atom(
+pub fn principal_is(comparison: Comparison) -> TestExpr {
+    field_is(
+        "principal",
         comparison,
-        AtomPattern::new(component, ComponentPattern::Constant(constant)),
+        Pattern::Variable(String::from_str(PRINCIPAL_VAR)),
     )
 }
 
-/// Compares coordinate 0 with `p` in the three-ary `(principal, action, resource)` convention.
-#[verus_verify]
-#[verus_spec(result => requires history_syntax::spec::events::arity::<E>() == 3,
-    ensures result@ == (TestView::Atom {
-    comparison, pattern: AtomView { component: 0, pattern: PatternView::Variable(seq!['p']) },
-}))]
-pub fn principal_is<E: Event>(comparison: Comparison) -> TestExpr<E> {
-    proof! { reveal_strlit("p"); assert(PRINCIPAL_VAR@ == seq!['p']); }
-    component_is(Component(0), PRINCIPAL_VAR, comparison)
-}
-
-/// Compares coordinate 2 with `r` in the three-ary `(principal, action, resource)` convention.
-#[verus_verify]
-#[verus_spec(result => requires history_syntax::spec::events::arity::<E>() == 3,
-    ensures result@ == (TestView::Atom {
-    comparison, pattern: AtomView { component: 2, pattern: PatternView::Variable(seq!['r']) },
-}))]
-pub fn resource_is<E: Event>(comparison: Comparison) -> TestExpr<E> {
-    proof! { reveal_strlit("r"); assert(RESOURCE_VAR@ == seq!['r']); }
-    component_is(Component(2), RESOURCE_VAR, comparison)
-}
-
-/// Compares coordinate 1 with a tagged action in the three-ary `(principal, action, resource)` convention.
+/// Compares `resource` with `r` from the candidate.
 #[verus_verify]
 #[verus_spec(result => ensures result@ == (TestView::Atom {
-    comparison, pattern: AtomView { component: 1, pattern: PatternView::Constant(action) },
+    comparison, pattern: AtomView { field: "resource"@, pattern: PatternView::Variable(RESOURCE_VAR@) },
 }))]
-pub fn action_is<E: Event>(action: E::Component, comparison: Comparison) -> TestExpr<E> {
-    component_equals(Component(1), action, comparison)
+pub fn resource_is(comparison: Comparison) -> TestExpr {
+    field_is(
+        "resource",
+        comparison,
+        Pattern::Variable(String::from_str(RESOURCE_VAR)),
+    )
+}
+
+/// Compares `action` with a constant.
+#[verus_verify]
+#[verus_spec(result => ensures result@ == (TestView::Atom {
+    comparison, pattern: AtomView { field: "action"@, pattern: PatternView::Constant(action@) },
+}))]
+pub fn action_is(action: Value, comparison: Comparison) -> TestExpr {
+    field_is("action", comparison, Pattern::Constant(action))
 }

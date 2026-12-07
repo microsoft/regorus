@@ -1,10 +1,10 @@
-//! Node counters and constructor/disposal proofs for the owned DSL; the views live in
-//! `crate::spec::events`.
+//! Termination of iterative rule disposal and a client of the source constructors.
 
-use crate::Event;
-use crate::spec::events::{RegexView, regex_view};
-use crate::syntax::{ComponentPattern, Head, RegexExpr, Rule, RuleMode, TestExpr};
+use crate::spec::records::{RegexView, convert_fields, fields_sorted, regex_view, stable_fields};
+use crate::syntax::{Head, Pattern, RegexExpr, Rule, RuleMode, TestExpr};
 use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -13,7 +13,7 @@ broadcast use {vstd::std_specs::vec::group_vec_axioms, vstd::seq::group_seq_lemm
 
 
 /// Remaining source nodes, used to prove that iterative disposal terminates.
-pub open spec fn test_nodes<E: Event>(test: TestExpr<E>) -> nat
+pub open spec fn test_nodes(test: TestExpr) -> nat
     decreases test,
 {
     1 + match test {
@@ -22,14 +22,14 @@ pub open spec fn test_nodes<E: Event>(test: TestExpr<E>) -> nat
     }
 }
 
-pub open spec fn test_forest_nodes<E: Event>(tests: Seq<TestExpr<E>>) -> nat
+pub open spec fn test_forest_nodes(tests: Seq<TestExpr>) -> nat
     decreases tests,
 {
     if tests.len() == 0 { 0 }
     else { test_forest_nodes(tests.drop_last()) + test_nodes(tests.last()) }
 }
 
-pub open spec fn regex_nodes<E: Event>(regex: RegexExpr<E>) -> nat
+pub open spec fn regex_nodes(regex: RegexExpr) -> nat
     decreases regex,
 {
     1 + match regex {
@@ -40,14 +40,14 @@ pub open spec fn regex_nodes<E: Event>(regex: RegexExpr<E>) -> nat
     }
 }
 
-pub open spec fn regex_forest_nodes<E: Event>(regexes: Seq<RegexExpr<E>>) -> nat
+pub open spec fn regex_forest_nodes(regexes: Seq<RegexExpr>) -> nat
     decreases regexes,
 {
     if regexes.len() == 0 { 0 }
     else { regex_forest_nodes(regexes.drop_last()) + regex_nodes(regexes.last()) }
 }
 
-pub proof fn lemma_test_forest_append<E: Event>(left: Seq<TestExpr<E>>, right: Seq<TestExpr<E>>)
+pub proof fn lemma_test_forest_append(left: Seq<TestExpr>, right: Seq<TestExpr>)
     ensures test_forest_nodes(left + right) == test_forest_nodes(left) + test_forest_nodes(right),
     decreases right.len(),
 {
@@ -60,7 +60,7 @@ pub proof fn lemma_test_forest_append<E: Event>(left: Seq<TestExpr<E>>, right: S
     }
 }
 
-pub proof fn lemma_regex_forest_append<E: Event>(left: Seq<RegexExpr<E>>, right: Seq<RegexExpr<E>>)
+pub proof fn lemma_regex_forest_append(left: Seq<RegexExpr>, right: Seq<RegexExpr>)
     ensures regex_forest_nodes(left + right) == regex_forest_nodes(left) + regex_forest_nodes(right),
     decreases right.len(),
 {
@@ -73,18 +73,19 @@ pub proof fn lemma_regex_forest_append<E: Event>(left: Seq<RegexExpr<E>>, right:
     }
 }
 
-/// A real constructor/projection proof client, without a projection-obedience assumption.
-pub fn constructor_client<E: Event>(slots: alloc::vec::Vec<ComponentPattern<E::Component>>)
-    -> (rule: Rule<E>)
+/// Rule construction preserves its named patterns and its tail.
+pub fn constructor_client(fields: Vec<(String, Pattern)>) -> (rule: Rule)
     ensures
         rule@.mode == RuleMode::Require,
-        rule@.head == slots@.map(|i: int, pattern: ComponentPattern<E::Component>| pattern@),
+        fields_sorted(rule.head.0@),
+        stable_fields(convert_fields(fields@), rule.head.0@),
         rule@.tail == RegexView::Not(Box::new(RegexView::Epsilon)),
 {
-    proof! { reveal_with_fuel(regex_view, 2); }
-    let iter = slots.into_iter();
-    proof! { vstd::std_specs::iter::axiom_from_iterator_ensures(iter); }
-    let head = Head::new(iter);
+    proof! {
+        reveal_with_fuel(regex_view, 2);
+        crate::verify::records::lemma_vec_field_input(fields);
+    }
+    let head = Head::new(fields);
     let tail = RegexExpr::complement(RegexExpr::epsilon());
     Rule::new(RuleMode::Require, head, tail)
 }

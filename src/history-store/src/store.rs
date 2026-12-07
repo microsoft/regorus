@@ -6,11 +6,13 @@
 //! Const/static installation, reference identity, and lock/guard mechanics remain
 //! narrow native leaves; concurrent observations use retained lifecycle snapshots.
 
-use crate::graph::allocation;
+mod byte_interner;
+
 use crate::history::StoredHistory;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use byte_interner::ByteInterner;
 use history_syntax::{Component, MAX_ARITY};
 use junco_core::errors::HistoryError;
 use junco_core::limits::Limits;
@@ -41,7 +43,7 @@ verus! {
 impl View for Domain {
     type V = DomainView;
     closed spec fn view(&self) -> DomainView {
-        DomainView { paths: path_map(self.paths), ids: self.ids@ }
+        DomainView { paths: self.paths@, ids: self.ids@ }
     }
 }
 
@@ -152,7 +154,7 @@ impl core::hash::Hash for Event {
 #[verus_verify(external_derive)]
 #[derive(Debug)]
 struct Domain {
-    paths: BTreeMap<Vec<u8>, u64>,
+    paths: ByteInterner,
     ids: BTreeSet<u64>,
     #[cfg(verus_keep_ghost)]
     issued: Tracked<Option<ComponentReceipts>>,
@@ -164,10 +166,10 @@ struct Domain {
 impl Default for Domain {
     #[verus_spec(result => ensures domain_wf(result@), domain_unissued(result), domain_bindings_wf(result))]
     fn default() -> Self {
-        proof! { reveal(path_map); reveal(<Domain as View>::view); }
+        proof! { reveal(<Domain as View>::view); }
         proof_decl! { let tracked bindings = ByteBindings::empty(); }
         let result = Self {
-            paths: BTreeMap::new(),
+            paths: ByteInterner::new(),
             ids: BTreeSet::new(),
             #[cfg(verus_keep_ghost)]
             issued: verus_exec_expr! { Tracked(None) },
@@ -176,7 +178,6 @@ impl Default for Domain {
         };
         proof! {
             reveal(domain_bindings_wf);
-            assert(path_map(result.paths) =~= Map::<Seq<u8>, nat>::empty());
             assert(result@.paths == Map::<Seq<u8>, nat>::empty());
             assert(result@.ids == Set::<u64>::empty());
             assert(domain_bindings_wf(result));
@@ -210,34 +211,6 @@ impl Domain {
         Ok(id)
     }
 
-    // Borrowed byte-slice keys and native BTree ordering are outside the pinned vstd model.
-    #[verus_verify(external_body)]
-    #[verus_spec(result => ensures match result {
-        Some(id) => path_map(*paths).contains_key(path@)
-            && path_map(*paths)[path@] == id as nat,
-        None => !path_map(*paths).contains_key(path@),
-    })]
-    #[inline]
-    fn path_lookup(paths: &BTreeMap<Vec<u8>, u64>, path: &[u8]) -> Option<u64> {
-        paths.get(path).copied()
-    }
-
-    #[verus_verify(external_body)]
-    #[verus_spec(ensures path_map(*final(paths)) == path_map(*old(paths)).insert(
-        path@, id as nat))]
-    #[inline]
-    fn path_insert(paths: &mut BTreeMap<Vec<u8>, u64>, path: Vec<u8>, id: u64) {
-        paths.insert(path, id);
-    }
-
-    #[verus_verify(external_body)]
-    #[verus_spec(ensures path_map(*final(paths)) == path_map(*old(paths)).remove(
-        path@))]
-    #[inline]
-    fn path_remove(paths: &mut BTreeMap<Vec<u8>, u64>, path: &[u8]) {
-        paths.remove(path);
-    }
-
     #[verus_spec(result =>
         requires domain_wf(old(self)@), domain_provenance(*old(self), index as int), index < MAX_ARITY,
             domain_bindings_wf(*old(self)),
@@ -247,6 +220,7 @@ impl Domain {
             domain_forward_authority(*final(self)) == domain_forward_authority(*old(self)),
             domain_reverse_authority(*final(self)) == domain_reverse_authority(*old(self)),
             result is Err ==> final(self)@ == old(self)@,
+            result matches Err(error) ==> junco_core::spec::semantics::resource_error(error),
             result is Err ==> final(self).issued@ == old(self).issued@,
             result is Err ==> final(self).bindings@ == old(self).bindings@,
             result matches Ok((id, receipt)) ==> receipt@.valid()
@@ -270,12 +244,14 @@ impl Domain {
         index: usize,
         domain: &'static str,
         limits: &mut L,
+        world: &mut ObservationWorld,
         numeric_store: &HistoryStore,
     ) -> Result<(u64, Tracked<ByteBindingReceipt>), HistoryError> {
-        proof! { reveal(<Domain as View>::view); reveal(domain_wf); }
+        proof! { reveal(<Domain as View>::view); reveal(domain_wf); reveal(domain_bindings_wf); }
         proof_decl! { let ghost entry = self@; }
         proof_decl! { let ghost entry_bindings = self.bindings@; }
-        if let Some(id) = Self::path_lookup(&self.paths, path) {
+        let hash = ByteInterner::hash(path);
+        if let Some(id) = self.paths.lookup(path, hash) {
             proof_decl! { let tracked binding; }
             proof! {
                 reveal(domain_bindings_wf);
@@ -308,11 +284,9 @@ impl Domain {
             }
             return Ok((id, verus_exec_expr! { Tracked(binding) }));
         }
-        let mut owned = Vec::new();
-        allocation(owned.try_reserve(path.len()))?;
-        owned.extend_from_slice(path);
         limits.enforce_memory()?;
-        // A hit is free, even if a different wrapper paid for the insertion.
+        // Account for the payload plus 24 bytes per slice descriptor and numeric ID.
+        // shortcut: reservation is retained on issuance/allocation failure until charges support refunds.
         limits.charge(path.len().saturating_add(24))?;
         proof_decl! { let tracked prior = match self.issued.borrow() { Some(previous) => Some(previous), None => None }; }
         proof_decl! { let ghost prior_view = prior; }
@@ -324,7 +298,6 @@ impl Domain {
             verus_exec_expr! { Tracked(prior) },
         )?;
         proof! {
-            assert(owned@ == path@);
             assert(entry.ids == self.ids@);
             assert forall|old_path: Seq<u8>| entry.paths.contains_key(old_path)
                 implies 0 < entry.paths[old_path] < id as nat by {
@@ -344,18 +317,8 @@ impl Domain {
             junco_core::verify::history_specs::lemma_interner_fresh_nonreuse(entry.paths, id as nat,
                 path@, id as nat);
         }
-        Self::path_insert(&mut self.paths, owned, id);
+        self.paths.insert(path, hash, id, world)?;
         self.ids.insert(id);
-        if let Err(error) = limits.enforce_memory() {
-            // Roll back the mapping, never the allocator: an issued ID must never be reused.
-            Self::path_remove(&mut self.paths, path);
-            self.ids.remove(&id);
-            proof! {
-                assert(self@.paths =~= entry.paths);
-                assert(self@.ids =~= entry.ids);
-            }
-            return Err(error.into());
-        }
         proof_decl! { let tracked binding; }
         proof! {
             junco_core::verify::history_specs::lemma_interner_raise_frontier(self@.paths,
@@ -479,14 +442,12 @@ verus! {
 pub(crate) enum ComponentIssuer {
     #[cfg(verus_keep_ghost)]
     Byte,
-    #[cfg(verus_keep_ghost)]
-    Typed(vstd::resource::Loc),
 }
 pub(crate) enum HistoryIssuer {
     #[cfg(verus_keep_ghost)]
     Byte,
     #[cfg(verus_keep_ghost)]
-    Typed { store: vstd::resource::Loc, lifecycle: vstd::resource::Loc },
+    Record { store: vstd::resource::Loc, lifecycle: vstd::resource::Loc },
 }
 
 #[cfg(verus_keep_ghost)]
@@ -531,14 +492,6 @@ impl ByteBindingReceipt {
     pub closed spec fn coordinate_authority(self) -> vstd::resource::Loc { self.issuer.id() }
     pub closed spec fn forward_authority(self) -> vstd::resource::Loc { self.forward.id() }
     pub closed spec fn reverse_authority(self) -> vstd::resource::Loc { self.reverse.id() }
-
-    pub(crate) proof fn issuer_receipt(tracked &self) -> (tracked result: ComponentIdReceipt)
-        ensures result.id() == self.coordinate_authority(), result@ == (self.id(), ComponentIssuer::Byte),
-            result.key() == self.id(), result.value() == ComponentIssuer::Byte,
-    {
-        use_type_invariant(self);
-        self.issuer.duplicate()
-    }
 }
 
 pub proof fn lemma_byte_binding_reuse(tracked left: &ByteBindingReceipt, tracked right: &ByteBindingReceipt)
@@ -830,7 +783,7 @@ impl RecordCell {
             crate::history::lemma_stored_history_view(before);
             crate::history::lemma_stored_history_view(self.stored);
             if let Ok(()) = result {
-                self.lifecycle.borrow_mut().advance_append(before, self.stored, events@);
+                self.lifecycle.borrow_mut().advance(self.stored@);
             } else {
                 assert(self.stored@ == before@);
             }
@@ -873,12 +826,10 @@ impl NativeRecord {
     verus! {
         pub(crate) uninterp spec fn record_id(self) -> usize;
         pub(crate) uninterp spec fn lifecycle_id(self) -> vstd::resource::Loc;
-        pub(crate) uninterp spec fn memory_limit(self) -> Option<usize>;
     }
 
     #[verus_spec(result => ensures record_valid(result),
-        result.record_id() == stored.spec_id(), result.memory_limit() == stored.memory_limit(),
-        record_installed(result, stored))]
+        result.record_id() == stored.spec_id(), record_installed(result, stored))]
     fn new(stored: StoredHistory) -> Self {
         proof! { crate::history::lemma_stored_history_view(stored); }
         proof_decl! { let tracked lifecycle = crate::history::verify::Lifecycle::new(stored@); }
@@ -893,7 +844,6 @@ impl NativeRecord {
     #[verus_verify(external_body)]
     #[verus_spec(result => requires cell.lifecycle@.wf(), cell.lifecycle@.state() == cell.stored@,
         ensures record_valid(result), result.record_id() == cell.stored.spec_id(),
-            result.memory_limit() == cell.stored.memory_limit(),
             result.lifecycle_id() == cell.lifecycle@.id(), record_installed(result, cell.stored))]
     fn place_cell(cell: RecordCell) -> Self {
         Self {
@@ -950,7 +900,6 @@ pub mod verify {
     pub open(crate) spec fn record_acquired(cell: RecordCell, record: NativeRecord) -> bool {
         cell.lifecycle@.wf() && cell.lifecycle@.state() == cell.stored@
             && cell.stored.spec_id() == record.record_id()
-            && cell.stored.memory_limit() == record.memory_limit()
             && cell.lifecycle@.id() == record.lifecycle_id()
     }
     pub(crate) closed spec fn record_installed(record: NativeRecord, stored: StoredHistory) -> bool {
@@ -1042,7 +991,7 @@ pub mod verify {
                 Ok(id) => 0 < id < u64::MAX
                     && after.paths == before.paths.insert(path, id as nat)
                     && after.ids == before.ids.insert(id),
-                Err(_) => after == before,
+                Err(error) => after == before && junco_core::spec::semantics::resource_error(error),
             }
             && (before.paths.contains_key(path)
                 ==> result == Ok(before.paths[path] as u64) && after == before)
@@ -1103,17 +1052,18 @@ pub mod verify {
         }
     }
 
-    /// Validation reads coordinates in increasing index order, stopping at the first absent ID.
+    /// Only nonzero slots require a domain read, up to and including the first unknown ID.
     #[verifier::prophetic]
     pub open spec fn event_validation_result(store: &HistoryStore, event: Event,
         result: Result<(), HistoryError>) -> bool {
         if event@.len() != store.arity_spec() {
             match result { Err(error) => event_arity_error(error), Ok(_) => false }
         } else {
-            (result == Ok(()) && forall|i: int| 0 <= i < event@.len()
+            (result == Ok(()) && forall|i: int| 0 <= i < event@.len() && event@[i] != 0
                 ==> byte_validation_observed(store, i, event@[i] as u64, true))
-            || (exists|i: int| 0 <= i < event@.len()
-                && (forall|j: int| 0 <= j < i ==> byte_validation_observed(store, j, event@[j] as u64, true))
+            || (exists|i: int| 0 <= i < event@.len() && event@[i] != 0
+                && (forall|j: int| 0 <= j < i && event@[j] != 0
+                    ==> byte_validation_observed(store, j, event@[j] as u64, true))
                 && byte_validation_observed(store, i, event@[i] as u64, false)
                 && result == Err(HistoryError::UnknownId { domain: "component", id: event@[i] as u64 }))
         }
@@ -1130,19 +1080,20 @@ pub mod verify {
         requires event_validation_result(store, event, result),
         ensures result matches Err(error) ==> event_validation_error(event, error),
             result is Ok ==> event@.len() == store.arity_spec()
-                && (forall|i: int| 0 <= i < event@.len()
+                && (forall|i: int| 0 <= i < event@.len() && event@[i] != 0
                     ==> byte_validation_observed(store, i, event@[i] as u64, true)),
             result matches Err(HistoryError::UnknownId { domain, id }) ==>
-                domain == "component" && event@.len() == store.arity_spec()
+                domain == "component" && id != 0 && event@.len() == store.arity_spec()
                 && (exists|i: int| 0 <= i < event@.len() && id == event@[i]
                     && byte_validation_observed(store, i, id, false)
-                    && (forall|j: int| 0 <= j < i
+                    && (forall|j: int| 0 <= j < i && event@[j] != 0
                         ==> byte_validation_observed(store, j, event@[j] as u64, true))),
             result matches Err(HistoryError::InvalidPolicy { .. }) ==> event@.len() != store.arity_spec(),
     {
         if let Err(HistoryError::UnknownId { domain, id }) = result {
-            let i = choose|i: int| 0 <= i < event@.len()
-                && (forall|j: int| 0 <= j < i ==> byte_validation_observed(store, j, event@[j] as u64, true))
+            let i = choose|i: int| 0 <= i < event@.len() && event@[i] != 0
+                && (forall|j: int| 0 <= j < i && event@[j] != 0
+                    ==> byte_validation_observed(store, j, event@[j] as u64, true))
                 && byte_validation_observed(store, i, event@[i] as u64, false)
                 && result == Err(HistoryError::UnknownId { domain: "component", id: event@[i] as u64 });
             assert(event@[i] <= u64::MAX);
@@ -1150,9 +1101,9 @@ pub mod verify {
         }
     }
 
-    /// Errors retain the absent numeric coordinate or report an event/store arity mismatch.
+    /// Errors retain the unknown nonzero ID or report an event/store arity mismatch.
     pub open spec fn event_validation_error(event: Event, error: HistoryError) -> bool {
-        event_arity_error(error) || exists|i: int| 0 <= i < event@.len()
+        event_arity_error(error) || exists|i: int| 0 <= i < event@.len() && event@[i] != 0
             && error == (HistoryError::UnknownId { domain: "component", id: event@[i] as u64 })
     }
 
@@ -1207,7 +1158,6 @@ pub mod verify {
         before: StoredHistory, after: StoredHistory)
         requires handle_wf(history), record_transaction(history, before, after),
         ensures before.spec_id() == handle_index(history), after.spec_id() == handle_index(history),
-            before.memory_limit() == history.memory_limit(), after.memory_limit() == history.memory_limit(),
     {}
 
     pub proof fn lemma_record_append_observed(history: HistoryHandle, events: Seq<Event>,
@@ -1532,19 +1482,6 @@ pub mod verify {
         pub ids: Set<u64>,
     }
 
-    #[verifier::opaque]
-    pub(super) open spec fn path_map(paths: BTreeMap<Vec<u8>, u64>) -> Map<Seq<u8>, nat> {
-        Map::new(
-            paths@.dom().map(|path: Vec<u8>| path@),
-            |bytes: Seq<u8>| {
-                let path = choose|path: Vec<u8>| paths@.contains_key(path)
-                    && path@ == bytes;
-                paths@[path] as nat
-            },
-        )
-    }
-
-
     pub open spec fn domain_wf(domain: DomainView) -> bool {
         language::interner_wf(domain.paths, u64::MAX as nat)
             && (forall|id: u64| domain.ids.contains(id)
@@ -1569,7 +1506,8 @@ pub mod verify {
     }
     pub open(super) spec fn domain_bindings_wf(domain: Domain) -> bool {
         let bindings = domain.bindings@;
-        bindings.paths.id() == bindings.forward.id() && bindings.ids.id() == bindings.reverse.id()
+        domain.paths.wf()
+            && bindings.paths.id() == bindings.forward.id() && bindings.ids.id() == bindings.reverse.id()
             && bindings.paths@ == bindings.forward@ && bindings.ids@ == bindings.reverse@
             && bindings.forward@.dom() == domain@.paths.dom()
             && (forall|path: Seq<u8>| domain@.paths.contains_key(path)
@@ -1688,7 +1626,6 @@ impl Clone for HistoryHandle {
 #[cfg(verus_keep_ghost)]
 verus! {
 impl HistoryHandle {
-    pub closed spec fn memory_limit(&self) -> Option<usize> { self.record.memory_limit() }
     pub(crate) proof fn history_key_receipt_ref(tracked &self) -> (tracked result: &HistoryKeyReceipt)
         requires handle_wf(*self),
         ensures result.id() == history_authority(), result@ == (handle_index(*self), HistoryIssuer::Byte),
@@ -1935,8 +1872,7 @@ impl HistoryStore {
         self.domains.len()
     }
 
-    /// Issue a component ID above `last` from the counters shared by byte and typed views,
-    /// so a numeric event from one view can never name another view's identity.
+    /// Issue a never-recycled component ID above the supplied frontier.
     #[verus_spec(result =>
         requires numeric_store_wf(*self),
             match prior@ { None => true, Some(previous) => index < MAX_ARITY && previous.id() == coordinate_authority(index as int) },
@@ -2038,6 +1974,9 @@ impl HistoryStore {
     #[verus_spec(result => requires numeric_store_wf(*self),
         ensures byte_intern_result(self, component.0 as int, bytes@,
             match result { Ok((id, _)) => Ok(id), Err(error) => Err(error) }),
+            result matches Err(error) ==> if component.0 < self.arity_spec() {
+                junco_core::spec::semantics::resource_error(error)
+            } else { component_index_error(error) },
             result matches Ok((id, receipt)) ==> 0 < id < u64::MAX
                 && component.0 < self.arity_spec()
                 && byte_binding_result(self, component.0 as int, bytes@, id, receipt@)
@@ -2047,7 +1986,7 @@ impl HistoryStore {
         component: Component,
         bytes: &[u8],
         limits: &mut L,
-        _world: &mut ObservationWorld,
+        world: &mut ObservationWorld,
     ) -> Result<(u64, Tracked<ByteBindingReceipt>), HistoryError> {
         let index = component.index();
         if index >= self.arity() {
@@ -2057,10 +1996,10 @@ impl HistoryStore {
             ));
         }
         let native = &self.domains[index];
-        let context = (bytes, limits);
+        let context = (bytes, limits, world);
         proof_decl! { let ghost input = context; }
         let operation = verus_exec_expr! {
-            |domain: &mut Domain, context: (&[u8], &mut L)|
+            |domain: &mut Domain, context: (&[u8], &mut L, &mut ObservationWorld)|
                 -> (result: Result<(u64, Tracked<ByteBindingReceipt>), HistoryError>)
                 requires domain_acquired(*old(domain), *native),
                     native_domain_index(*native) == index, numeric_store_wf(*self),
@@ -2072,7 +2011,7 @@ impl HistoryStore {
                     result matches Ok((id, receipt)) ==> byte_binding_result(self, index as int, context.0@, id, receipt@)
                         && 0 < id < u64::MAX
                         && receipt@.coordinate_authority() == coordinate_authority(index as int),
-            { domain.intern(context.0, index, "component", context.1, self) }
+            { domain.intern(context.0, index, "component", context.1, context.2, self) }
         };
         let result = native.with_domain(context, operation);
         proof! {
@@ -2094,39 +2033,9 @@ impl HistoryStore {
     #[verus_verify]
     #[verus_spec(result => requires numeric_store_wf(**self),
         ensures result matches Ok(handle) ==> handle_wf(handle)
-            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
-            && handle.memory_limit() is None)]
+            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle))]
     pub fn new_history<L: Limits>(
         self: &Arc<Self>,
-        limits: &mut L,
-        world: &mut ObservationWorld,
-    ) -> Result<HistoryHandle, HistoryError> {
-        self.create_history(None, limits, world)
-    }
-
-    /// Create a record whose retained rows are charged to `meter` until its last owner drops.
-    #[verus_verify]
-    #[verus_spec(result => requires numeric_store_wf(**self),
-        ensures result matches Ok(handle) ==> handle_wf(handle)
-            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
-            && handle.memory_limit() == meter.config().mlimit)]
-    pub fn new_history_accounted<L: Limits>(
-        self: &Arc<Self>,
-        meter: &crate::Metered,
-        limits: &mut L,
-        world: &mut ObservationWorld,
-    ) -> Result<HistoryHandle, HistoryError> {
-        self.create_history(Some(meter), limits, world)
-    }
-
-    #[verus_verify]
-    #[verus_spec(result => requires numeric_store_wf(**self),
-        ensures result matches Ok(handle) ==> handle_wf(handle)
-            && handle_owner_identity(handle) == arc_identity(*self) && history_created(handle)
-            && handle.memory_limit() == (match meter { Some(m) => m.config().mlimit, None => None }))]
-    fn create_history<L: Limits>(
-        self: &Arc<Self>,
-        meter: Option<&crate::Metered>,
         limits: &mut L,
         _world: &mut ObservationWorld,
     ) -> Result<HistoryHandle, HistoryError> {
@@ -2136,10 +2045,7 @@ impl HistoryStore {
             verus_exec_expr! { Tracked(None) },
         )?;
         limits.enforce_memory()?;
-        let mut stored = StoredHistory::new(index);
-        if let Some(meter) = meter {
-            stored.account_to(meter.clone(), core::mem::size_of::<Event>());
-        }
+        let stored = StoredHistory::new(index);
         proof! { crate::history::lemma_stored_history_view(stored); }
         let record = NativeRecord::new(stored);
         limits.enforce_memory()?;
@@ -2162,7 +2068,7 @@ impl HistoryStore {
         Ok(handle)
     }
 
-    /// Build an inline event from IDs belonging to this store's byte domains.
+    /// Build an inline event from byte-domain IDs; zero denotes an absent field.
     /// Wrong arity and unknown IDs are rejected before the event is returned.
     #[verus_verify]
     #[verus_spec(result => requires numeric_store_wf(*self),
@@ -2192,7 +2098,7 @@ impl HistoryStore {
         Ok(event)
     }
 
-    /// Validate arity, then coordinates in index order at separate read linearizations.
+    /// Validate arity, then nonzero IDs in index order at separate read linearizations.
     #[verus_verify]
     #[verus_spec(result => requires numeric_store_wf(*self),
         ensures event_validation_result(self, *event, result),
@@ -2209,12 +2115,17 @@ impl HistoryStore {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant numeric_store_wf(*self),
                 index <= arity == self.arity_spec(), event@.len() == arity,
-                forall|i: int| 0 <= i < index ==> byte_validation_observed(self, i, event@[i] as u64, true),
+                forall|i: int| 0 <= i < index && event@[i] != 0
+                    ==> byte_validation_observed(self, i, event@[i] as u64, true),
             decreases arity - index,
         ))]
         while index < arity {
-            let native = &self.domains[index];
             let id = event.component(index);
+            if id == 0 {
+                index += 1;
+                continue;
+            }
+            let native = &self.domains[index];
             let operation = verus_exec_expr! {
                 |domain: &mut Domain, id: u64| -> (result: Result<(), HistoryError>)
                     requires domain_acquired(*old(domain), *native),
@@ -2277,7 +2188,7 @@ impl HistoryStore {
         Ok(history.record.clone())
     }
 
-    /// Atomically append validated events; shedding any prefix advances the revision once.
+    /// Atomically append validated events, preserving the history revision.
     /// The postcondition describes only this operation's lock-local transaction;
     /// ownership and validation errors, and empty input, need no record lock.
     #[verus_verify]
@@ -2415,14 +2326,6 @@ mod tests {
         ])
     }
 
-    fn typed_event() -> Event {
-        // A fresh typed view issues IDs that are never members of a byte domain.
-        crate::typed::Store::<((), (), ())>::new()
-            .unwrap()
-            .encode_event(&((), (), ()))
-            .unwrap()
-    }
-
     #[test]
     fn global_owners_share_identities_and_handles() {
         let first = HistoryStore::new(3);
@@ -2535,13 +2438,8 @@ mod tests {
                 store.event(&[1; MAX_ARITY + 1]),
                 Err(HistoryError::InvalidPolicy { .. })
             ));
-            assert!(matches!(
-                store.event(&[0; MAX_ARITY][..arity]),
-                Err(HistoryError::UnknownId {
-                    domain: "component",
-                    id: 0
-                })
-            ));
+            let absent = &[0; MAX_ARITY][..arity];
+            assert_eq!(store.event(absent).unwrap(), Event::from_encoded(absent));
             assert!(matches!(
                 store.validate_event(&malformed),
                 Err(HistoryError::InvalidPolicy { .. })
@@ -2648,43 +2546,6 @@ mod tests {
     }
 
     #[test]
-    fn byte_key_charge_belongs_to_the_first_inserting_wrapper() {
-        let owner = HistoryStore::new(1);
-        let a = b"store-limit/exact-a";
-        let b = b"store-limit/exact-b";
-        let graph = a.len() + 24;
-        let mut payer = crate::Metered::new(crate::StoreLimits {
-            mlimit: Some(2 * graph),
-            rlimit: None,
-        });
-        let mut peer = crate::Metered::new(crate::StoreLimits {
-            mlimit: Some(0),
-            rlimit: None,
-        });
-        let id = owner
-            .intern(Component(0), a, &mut payer, &mut ObservationWorld)
-            .unwrap();
-        assert_eq!(
-            owner
-                .intern(Component(0), a, &mut peer, &mut ObservationWorld)
-                .unwrap(),
-            id
-        );
-        assert_eq!(peer.graph_bytes(), 0);
-        assert_eq!(payer.graph_bytes(), graph);
-        assert_eq!(
-            owner.intern(Component(0), b, &mut payer, &mut ObservationWorld),
-            Err(HistoryError::Limit(
-                junco_core::limits::LimitError::MemoryLimitExceeded {
-                    usage: (2 * graph) as u64,
-                    limit: graph as u64,
-                }
-            ))
-        );
-        assert_eq!(payer.graph_bytes(), graph);
-    }
-
-    #[test]
     fn exact_identities_and_large_domain() {
         let store = HistoryStore::new(3);
         let paths = ["a", "A", "/a", "a/", "a\0", "é", "e\u{301}"];
@@ -2777,6 +2638,41 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn interner_charges_each_new_value_once_and_rejects_oversized_paths() {
+        let store = crate::Store::new(MAX_ARITY).unwrap();
+        let mut limits = store.limiter();
+        let mut intern = |bytes: &[u8]| {
+            store.numeric_store().intern(
+                Component((MAX_ARITY - 1) as u8),
+                bytes,
+                &mut limits,
+                &mut ObservationWorld,
+            )
+        };
+        let ids: Vec<_> = (0..2000)
+            .map(|i| intern(&(u64::MAX - i).to_le_bytes()).unwrap())
+            .collect();
+        assert_eq!(store.graph_bytes(), 2000 * (8 + 24));
+        for (i, id) in ids.into_iter().enumerate() {
+            assert_eq!(intern(&(u64::MAX - i as u64).to_le_bytes()).unwrap(), id);
+        }
+        assert_eq!(store.graph_bytes(), 2000 * (8 + 24));
+
+        let oversized = alloc::vec![0; junco_core::limits::MAX_DOMAIN_BYTES + 1];
+        assert!(matches!(
+            intern(&oversized),
+            Err(HistoryError::ArenaExhausted)
+        ));
+        let retry = b"after failed arena insert";
+        {
+            let _failure = junco_core::observation::fail_reservations_after(0);
+            assert!(matches!(intern(retry), Err(HistoryError::AllocationFailed)));
+        }
+        let id = intern(retry).unwrap();
+        assert_eq!(intern(retry).unwrap(), id);
     }
 
     #[test]
@@ -2874,103 +2770,21 @@ mod tests {
     }
 
     #[test]
-    fn accounted_batches_keep_the_same_suffix_as_single_rows() {
-        let owner = HistoryStore::new(1);
-        let weight = core::mem::size_of::<Event>();
-        let new_meter = || {
-            crate::Metered::new(crate::StoreLimits {
-                mlimit: Some(16 * weight),
-                rlimit: Some(0),
-            })
-        };
-        let meter = new_meter();
-        let mut peer = new_meter();
-        let rows: Vec<_> = (1..=9)
-            .map(|i| {
-                let id = owner
-                    .intern(Component(0), &[0, i], &mut Unmetered, &mut ObservationWorld)
-                    .unwrap();
-                owner.event(&[id]).unwrap()
-            })
-            .collect();
-        {
-            let all = owner
-                .new_history_accounted(&meter, &mut peer, &mut ObservationWorld)
-                .unwrap();
-            owner
-                .append(&all, &rows, &mut peer, &mut ObservationWorld)
-                .unwrap();
-            let record = owner.history_record(&all).unwrap();
-            assert_eq!(record.read().as_slice(), &rows[2..]);
-            assert_eq!(record.read().revision(), 1);
-            assert_eq!(meter.history_bytes(), 7 * weight);
-        }
-        assert_eq!(meter.history_bytes(), 0);
-        let batch = owner
-            .new_history_accounted(&meter, &mut peer, &mut ObservationWorld)
-            .unwrap();
-        owner
-            .append(&batch, &rows[..4], &mut peer, &mut ObservationWorld)
-            .unwrap();
-        let record = owner.history_record(&batch).unwrap();
-        let mut bad = rows[4..].to_vec();
-        bad.push(Event::from_encoded(&[0]));
-        assert!(matches!(
-            owner.append(&batch, &bad, &mut peer, &mut ObservationWorld),
-            Err(HistoryError::UnknownId { .. })
-        ));
-        assert_eq!(record.read().as_slice(), &rows[..4]);
-        assert_eq!(record.read().revision(), 0);
-        assert_eq!(meter.history_bytes(), 4 * weight);
-        owner
-            .append(&batch, &rows[4..], &mut peer, &mut ObservationWorld)
-            .unwrap();
-        assert_eq!(record.read().as_slice(), &rows[2..]);
-        assert_eq!(record.read().revision(), 1);
-        assert_eq!(meter.history_bytes(), 7 * weight);
-        assert_eq!(peer.history_bytes(), 0);
-        let singles = owner
-            .new_history_accounted(&peer, &mut Unmetered, &mut ObservationWorld)
-            .unwrap();
-        for row in &rows {
-            owner
-                .append(
-                    &singles,
-                    core::slice::from_ref(row),
-                    &mut Unmetered,
-                    &mut ObservationWorld,
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            owner.history_record(&singles).unwrap().read().as_slice(),
-            &rows[2..]
-        );
-        assert_eq!(peer.history_bytes(), 7 * weight);
-        let shared = batch.clone();
-        drop(batch);
-        owner.truncate(&shared, 2).unwrap();
-        drop(shared);
-        assert_eq!(meter.history_bytes(), 2 * weight);
-        drop(record);
-        assert_eq!(meter.history_bytes(), 0);
-    }
-
-    #[test]
     fn atomic_append_and_revisions() {
         let store = HistoryStore::new(3);
         let history = store
             .new_history(&mut Unmetered, &mut ObservationWorld)
             .unwrap();
         let valid = event(&store);
-        let typed = typed_event();
+        // The byte allocator never issues u64::MAX, even in a shared domain.
+        let unknown = Event::from_encoded(&[u64::MAX; 3]);
         store
             .append(&history, &[valid], &mut Unmetered, &mut ObservationWorld)
             .unwrap();
         assert!(matches!(
             store.append(
                 &history,
-                &[valid, typed],
+                &[valid, unknown],
                 &mut Unmetered,
                 &mut ObservationWorld
             ),
@@ -2985,7 +2799,7 @@ mod tests {
         assert!(matches!(
             store.validate_event(&Event::from_encoded(&[
                 valid.component(0),
-                typed.component(1),
+                unknown.component(1),
                 valid.component(2),
             ])),
             Err(HistoryError::UnknownId {
@@ -2995,19 +2809,19 @@ mod tests {
         ));
         assert!(matches!(
             store.validate_event(&Event::from_encoded(&[
-                valid.component(0),
+                0,
                 valid.component(1),
-                typed.component(2),
+                unknown.component(2),
             ])),
             Err(HistoryError::UnknownId {
                 domain: "component",
-                ..
-            })
+                id,
+            }) if id == unknown.component(2)
         ));
         store
             .append(
                 &history,
-                &[valid, valid],
+                &[valid, Event::from_encoded(&[0, valid.component(1), 0])],
                 &mut Unmetered,
                 &mut ObservationWorld,
             )
@@ -3068,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn interning_and_history_creation_roll_back_memory_failures() {
+    fn memory_failures_do_not_publish_interned_values_or_histories() {
         struct FailMemory {
             calls: usize,
             fail_at: usize,
@@ -3087,6 +2901,9 @@ mod tests {
                 } else {
                     Ok(())
                 }
+            }
+            fn charge(&mut self, _bytes: usize) -> Result<(), junco_core::limits::LimitError> {
+                self.enforce_memory()
             }
         }
         let store = HistoryStore::new(3);
@@ -3110,11 +2927,9 @@ mod tests {
                 Err(HistoryError::Limit(_))
             ));
             let domain = store.domains[0].inner.lock();
-            assert_eq!(
-                domain.paths.get(b"rollback-test/known".as_slice()),
-                Some(&known)
-            );
-            assert!(!domain.paths.contains_key(b"rollback-test/new".as_slice()));
+            let lookup = |path| domain.paths.lookup(path, ByteInterner::hash(path));
+            assert_eq!(lookup(b"rollback-test/known"), Some(known));
+            assert_eq!(lookup(b"rollback-test/new"), None);
             drop(domain);
 
             let mut limits = FailMemory { calls: 0, fail_at };

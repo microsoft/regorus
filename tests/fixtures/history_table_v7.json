@@ -7,14 +7,26 @@
     {
       "rules": [
         {
+          "fields": [
+            "action",
+            "principal",
+            "resource"
+          ],
           "mode": "Require",
           "source": {
             "head": [
-              "Bind",
               {
-                "Constant": "release"
+                "Constant": {
+                  "Str": "release"
+                }
               },
-              "Bind"
+              "Bind",
+              "Bind",
+              "Any",
+              "Any",
+              "Any",
+              "Any",
+              "Any"
             ],
             "regexes": [
               "All",
@@ -34,19 +46,21 @@
             "tests": [
               {
                 "Atom": {
-                  "field": 0,
+                  "field": 1,
                   "positive": true,
                   "term": {
-                    "Variable": 0
+                    "Variable": 1
                   }
                 }
               },
               {
                 "Atom": {
-                  "field": 1,
+                  "field": 0,
                   "positive": true,
                   "term": {
-                    "Constant": "edit"
+                    "Constant": {
+                      "Str": "edit"
+                    }
                   }
                 }
               },

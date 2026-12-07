@@ -8,20 +8,17 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
-pub mod event;
 pub mod key_hash;
+pub mod record;
 #[cfg(verus_keep_ghost)]
 pub mod spec;
 pub mod syntax;
 #[cfg(verus_keep_ghost)]
 pub mod verify;
 
-pub use event::{
-    Arity, Component2, Component3, Component4, Event, MAX_ARITY, N1, N2, N3, N4, N5, N6, N7, N8,
-};
-pub use frunk_core::Coprod;
-pub use frunk_core::coproduct::{CNil, Coproduct};
 pub use key_hash::KeyHash;
+pub use record::{Record, Ty, Value};
 pub use syntax::{
-    AtomPattern, Comparison, Component, ComponentPattern, Head, RegexExpr, Rule, RuleMode, TestExpr,
+    AtomPattern, Comparison, Component, Head, MAX_ARITY, Pattern, RegexExpr, Rule, RuleMode,
+    TestExpr,
 };
