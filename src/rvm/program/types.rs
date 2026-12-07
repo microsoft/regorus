@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 use alloc::string::String;
 use alloc::vec::Vec;
+use history_syntax::{RuleMode, Value as RecordValue};
+use junco_core::flat::{FlatHead, FlatPair, FlatTest};
 use serde::{Deserialize, Serialize};
 
 /// Builtin function information stored in program's builtin info table
@@ -186,4 +188,58 @@ impl SourceFile {
     pub const fn new(name: String, content: String) -> Self {
         Self { name, content }
     }
+}
+
+/// One ordered history rule and its portable, store-independent source.
+///
+/// Coordinate `i < fields.len()` of `source` names record field `fields[i]`; later head
+/// slots are unconstrained. Attaching a store maps each name to that store's coordinate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryTableRule {
+    pub mode: RuleMode,
+    pub fields: Vec<String>,
+    pub source: FlatPair<RecordValue>,
+}
+
+impl HistoryTableRule {
+    /// Check table structure and that every coordinate the source uses has a unique name.
+    pub fn validate(&self) -> Result<(), String> {
+        self.source.validate()?;
+        let named = self.fields.len();
+        if named > self.source.head.len() {
+            return Err("history rule names more fields than head coordinates".into());
+        }
+        if self
+            .fields
+            .iter()
+            .enumerate()
+            .any(|(i, field)| self.fields.iter().take(i).any(|prior| prior == field))
+        {
+            return Err("history rule names a field twice".into());
+        }
+        if self
+            .source
+            .head
+            .iter()
+            .skip(named)
+            .any(|slot| !matches!(slot, FlatHead::Any))
+        {
+            return Err("history head constrains an unnamed field".into());
+        }
+        if self
+            .source
+            .tests
+            .iter()
+            .any(|test| matches!(test, FlatTest::Atom { field, .. } if field.index() >= named))
+        {
+            return Err("history test compares an unnamed field".into());
+        }
+        Ok(())
+    }
+}
+
+/// Ordered rules judged by `HistoryStep`; the first violated rule wins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryTable {
+    pub rules: Vec<HistoryTableRule>,
 }

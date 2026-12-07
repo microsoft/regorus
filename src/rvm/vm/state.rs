@@ -28,6 +28,8 @@ impl RegoVM {
     pub(super) fn release_previous_execution_state(&mut self) {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         self.evaluated = Value::Undefined;
         self.execution_state = ExecutionState::Ready;
         self.execution_stack.clear();
@@ -84,11 +86,15 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        // A failed execution never leaves a history decision for a later run to publish.
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
                 | VmError::SerializationDepthExceeded { .. }
                 | VmError::TimeLimitExceeded { .. }
+                | VmError::ResourceLimitExceeded { .. }
                 | VmError::MemoryLimitExceeded { .. }
         ) {
             return self.fail_run_to_completion(error);
@@ -109,11 +115,15 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        // A failed execution never leaves a history decision for a later run to publish.
+        #[cfg(feature = "history")]
+        self.clear_history_execution();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
                 | VmError::SerializationDepthExceeded { .. }
                 | VmError::TimeLimitExceeded { .. }
+                | VmError::ResourceLimitExceeded { .. }
         ) {
             return self.fail_run_to_completion(error);
         }
@@ -348,28 +358,9 @@ impl RegoVM {
                     pc: self.pc,
                 })
             }
-            Some(crate::utils::depth::DepthCheckError::Limit(error)) => Err(match error {
-                crate::LimitError::MemoryLimitExceeded { usage, limit } => {
-                    VmError::MemoryLimitExceeded {
-                        usage,
-                        limit,
-                        pc: self.pc,
-                    }
-                }
-                crate::LimitError::TimeLimitExceeded { elapsed, limit } => {
-                    VmError::TimeLimitExceeded {
-                        elapsed,
-                        limit,
-                        pc: self.pc,
-                    }
-                }
-                crate::LimitError::RegexSizeLimitExceeded { limit } => {
-                    VmError::RegexSizeLimitExceeded { limit, pc: self.pc }
-                }
-                crate::LimitError::SerializationDepthExceeded { limit } => {
-                    VmError::SerializationDepthExceeded { limit, pc: self.pc }
-                }
-            }),
+            Some(crate::utils::depth::DepthCheckError::Limit(error)) => {
+                Err(VmError::from_limit(error, self.pc))
+            }
         }
     }
 }
