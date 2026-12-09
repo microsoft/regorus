@@ -228,3 +228,25 @@ cases:
         }
     query: data.test.main
     want_result: 9
+
+  - note: function_head_without_body_v0
+    rego_v0: true
+    data: {}
+    modules:
+      - |
+        package test
+        is_scratch("scratch")
+        hit { is_scratch("scratch") }
+    query: data.test.hit
+    want_result: true
+
+  - note: function_head_without_body_hit_only
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        is_scratch("scratch")
+        hit if is_scratch("scratch")
+    query: data.test.hit
+    want_result: true
