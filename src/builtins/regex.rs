@@ -417,7 +417,7 @@ const GLOB_MAX_TOKENS: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct GlobLimitExceeded(String);
+pub struct GlobLimitExceeded(String);
 
 /// Work allowed for one `regex.globs_match` call. The search backtracks and
 /// can take exponential time on adversarial globs, so it is cut off here.
@@ -787,7 +787,7 @@ fn regex_template_match(
 #[cfg(test)]
 mod sets_overlap_tests {
     use super::GlobToken;
-    use crate::alloc::string::ToString;
+    use crate::alloc::string::ToString as _;
     use crate::{format, vec, Vec};
 
     #[test]
@@ -799,7 +799,7 @@ mod sets_overlap_tests {
                 "{error}"
             );
         }
-        assert!(super::parse_glob("[é-ê]+\\界").is_ok());
+        super::parse_glob("[é-ê]+\\界").unwrap();
     }
 
     #[test]
