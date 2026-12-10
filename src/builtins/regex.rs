@@ -169,29 +169,31 @@ impl GlobToken {
     }
 }
 
-fn glob_error(input: &[char], pos: usize, msg: &str) -> anyhow::Error {
-    let input: String = input.iter().collect();
+fn glob_error(input: &str, pos: usize, msg: &str) -> anyhow::Error {
+    // The parser uses byte offsets, but the public error position counts characters.
+    let pos = input[..pos].chars().count();
     anyhow::anyhow!("input:{input}, pos:{pos}, {msg}: the input provided is invalid")
 }
 
 enum GlobRune {
     End,
-    /// Index after the rune, the rune, and whether it was escaped.
+    /// Byte offset after the rune, the rune, and whether it was escaped.
     Rune(usize, char, bool),
 }
 
-fn glob_next_rune(index: usize, input: &[char]) -> Result<GlobRune> {
-    match input.get(index) {
+fn glob_next_rune(index: usize, input: &str) -> Result<GlobRune> {
+    let mut chars = input[index..].chars();
+    match chars.next() {
         None => Ok(GlobRune::End),
-        Some(&'\\') => match input.get(index + 1) {
-            Some(&r) => Ok(GlobRune::Rune(index + 2, r, true)),
+        Some('\\') => match chars.next() {
+            Some(r) => Ok(GlobRune::Rune(index + 1 + r.len_utf8(), r, true)),
             None => Err(glob_error(
                 input,
                 index,
                 "input ends with a \\ (escape) character",
             )),
         },
-        Some(&r) => Ok(GlobRune::Rune(index + 1, r, false)),
+        Some(r) => Ok(GlobRune::Rune(index + r.len_utf8(), r, false)),
     }
 }
 
@@ -208,7 +210,7 @@ fn glob_normalize(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 }
 
 /// Parses a set whose `[` is already consumed; returns the index after `]`.
-fn glob_next_set(index: usize, input: &[char]) -> Result<(usize, GlobKind)> {
+fn glob_next_set(index: usize, input: &str) -> Result<(usize, GlobKind)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut prev: Option<char> = None;
     let mut cur = index;
@@ -241,7 +243,7 @@ fn glob_next_set(index: usize, input: &[char]) -> Result<(usize, GlobKind)> {
                         "range character '-' must be preceded by a Unicode character",
                     ));
                 };
-                if cur + 1 >= input.len() {
+                if input[cur..].chars().nth(1).is_none() {
                     return Err(glob_error(
                         input,
                         cur,
@@ -284,11 +286,10 @@ fn glob_next_set(index: usize, input: &[char]) -> Result<(usize, GlobKind)> {
 }
 
 fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
-    let input: Vec<char> = input.chars().collect();
     let mut tokens: Vec<GlobToken> = Vec::new();
     let mut index = 0;
     loop {
-        let (mut next, r, escaped) = match glob_next_rune(index, &input)? {
+        let (mut next, r, escaped) = match glob_next_rune(index, input)? {
             GlobRune::End => break,
             GlobRune::Rune(n, r, e) => (n, r, e),
         };
@@ -298,20 +299,20 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
             match r {
                 '.' => GlobKind::Dot,
                 '[' => {
-                    let (n, set) = glob_next_set(next, &input)?;
+                    let (n, set) = glob_next_set(next, input)?;
                     next = n;
                     set
                 }
                 ']' => {
                     return Err(glob_error(
-                        &input,
+                        input,
                         next,
                         "set-close ']' with no preceding '['",
                     ))
                 }
                 '+' | '*' => {
                     return Err(glob_error(
-                        &input,
+                        input,
                         next,
                         &format!("flag '{r}' must be preceded by a non-flag"),
                     ))
@@ -320,7 +321,7 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
             }
         };
         let mut flag = GlobFlag::None;
-        if let GlobRune::Rune(n, f, false) = glob_next_rune(next, &input)? {
+        if let GlobRune::Rune(n, f, false) = glob_next_rune(next, input)? {
             match f {
                 '+' => {
                     flag = GlobFlag::Plus;
@@ -786,7 +787,20 @@ fn regex_template_match(
 #[cfg(test)]
 mod sets_overlap_tests {
     use super::GlobToken;
-    use crate::{vec, Vec};
+    use crate::alloc::string::ToString;
+    use crate::{format, vec, Vec};
+
+    #[test]
+    fn glob_error_positions_count_unicode_characters() {
+        for (pattern, position) in [("é]", 2), ("é\\", 1), ("[é-]", 3)] {
+            let error = super::parse_glob(pattern).err().expect("invalid glob");
+            assert!(
+                error.to_string().contains(&format!("pos:{position},")),
+                "{error}"
+            );
+        }
+        assert!(super::parse_glob("[é-ê]+\\界").is_ok());
+    }
 
     #[test]
     fn sets_overlap_matches_brute_force() {
