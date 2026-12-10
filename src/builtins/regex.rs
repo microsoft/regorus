@@ -424,11 +424,12 @@ pub struct GlobLimitExceeded(String);
 const GLOB_STEP_LIMIT: usize = 1_000_000;
 
 /// Work counter shared by the recursive intersection routines.
-struct GlobBudget {
+struct GlobBudget<'a> {
     steps: usize,
+    check_time: &'a mut dyn FnMut(u32) -> Result<()>,
 }
 
-impl GlobBudget {
+impl GlobBudget<'_> {
     fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > GLOB_STEP_LIMIT {
@@ -439,6 +440,7 @@ impl GlobBudget {
         }
         if self.steps & 1023 == 0 {
             enforce_limit()?;
+            (self.check_time)(1024)?;
         }
         Ok(())
     }
@@ -538,14 +540,35 @@ fn glob_intersect_star(
     Ok(next.is_none())
 }
 
-fn globs_non_empty(g1: &[GlobToken], g2: &[GlobToken]) -> Result<bool> {
+fn globs_non_empty(
+    g1: &[GlobToken],
+    g2: &[GlobToken],
+    check_time: &mut dyn FnMut(u32) -> Result<()>,
+) -> Result<bool> {
     match glob_trim(g1, g2) {
-        Some((a, b)) => glob_intersect_normal(a, b, &mut GlobBudget { steps: 0 }),
+        Some((a, b)) => glob_intersect_normal(
+            a,
+            b,
+            &mut GlobBudget {
+                steps: 0,
+                check_time,
+            },
+        ),
         None => Ok(false),
     }
 }
 
 fn globs_match(span: &Span, params: &[Ref<Expr>], args: &[Value], strict: bool) -> Result<Value> {
+    globs_match_with_time_check(span, params, args, strict, &mut |_| Ok(()))
+}
+
+pub(crate) fn globs_match_with_time_check(
+    span: &Span,
+    params: &[Ref<Expr>],
+    args: &[Value],
+    strict: bool,
+    check_time: &mut dyn FnMut(u32) -> Result<()>,
+) -> Result<Value> {
     let name = "regex.globs_match";
     ensure_args_count(span, name, params, args, 2)?;
     let glob1 = ensure_string(name, &params[0], &args[0])?;
@@ -562,7 +585,7 @@ fn globs_match(span: &Span, params: &[Ref<Expr>], args: &[Value], strict: bool) 
     };
     let a = parse(&params[0], &glob1)?;
     let b = parse(&params[1], &glob2)?;
-    Ok(Value::Bool(globs_non_empty(&a, &b)?))
+    Ok(Value::Bool(globs_non_empty(&a, &b, check_time)?))
 }
 
 fn find_all_string_submatch_n(
