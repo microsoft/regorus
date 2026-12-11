@@ -734,18 +734,18 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "msvc_spectre_libs"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fe6bf855d6fd29a9b0883ec382db63e10e131515b4683815052536781b744df"
+checksum = "1f8044cb1eefe83a20899b039a7701fa7dced2d3e575b91516a4050ea5500256"
 dependencies = [
  "msvc_spectre_libs_build",
 ]
 
 [[package]]
 name = "msvc_spectre_libs_build"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef4b83e1a503a6d5cedd4bb28bf9ecc4d6ef11d6ba62684fc1074d4eb6a7f8be"
+checksum = "e47bfe3ad46246a3f792c0e3d78c5b3a8f5b730a97fc843cb1ea581572da4cf9"
 dependencies = [
  "cc",
  "ohno",
@@ -807,9 +807,9 @@ dependencies = [
 
 [[package]]
 name = "ohno"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de15680512bfe06ac223ea0606d05e4e94c510cb2d07b583ab360ab2c9f4ff4f"
+checksum = "45c4362095a58581a0c4973438bf4ee6965fecd0cbce0acf94f8336a6fdb5ec8"
 dependencies = [
  "ohno_macros",
  "typeid",
@@ -817,18 +817,18 @@ dependencies = [
 
 [[package]]
 name = "ohno_macros"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa50aa8b1350ad075799fc22748c15de2461f99b4d9971b9628f88f4942c61e8"
+checksum = "4f141cd74775968121c8c698d6683ed3d2ae6e110569228ecf784eb728a86583"
 dependencies = [
  "ohno_macros_impl",
 ]
 
 [[package]]
 name = "ohno_macros_impl"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f2658a5fe38fbd21614a65da1c84e90f8357c2b1cd6942af35038718087a8db"
+checksum = "0a9a56ff888ee2f2777cc76ef0f45b59d4ce4308981a12f2a80d6e1aa76ccdfe"
 dependencies = [
  "proc-macro2",
  "quote",
