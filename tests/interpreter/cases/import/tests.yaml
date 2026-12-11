@@ -668,3 +668,36 @@ cases:
         }
     query: data.rules.main
     want_result: 2
+  - note: import alias in a function body after its module is evaluated
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        ok := true
+
+        allowed(x) if x in roles.scope
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading lib.ok evaluates the whole lib module first.
+        p if lib.ok
+
+        q if lib.allowed("a")
+
+        r if not lib.allowed("b")
+
+        s if not lib.allowed("a")
+    query: data.rules
+    want_result:
+      p: true
+      q: true
+      r: true
