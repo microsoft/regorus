@@ -6,9 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compile runtime-evaluated defaults for RVM complete rules and functions. Non-literal defaults run as fallbacks after ordinary definitions and `else` branches do not produce a value, using runtime policy context rather than compile-time evaluation.
+- Support indexed rule defaults as per-key object merges: all indexed defaults contribute their keys, missing keys are filled, and ordinary object values are preserved.
+
 ### Changed
 
 - *(parser)* [**breaking**] Reject direct negated assignment (`not x := value`) and negated unification (`not x = value`), including previously accepted OPA-compatible policies. For negated equality, migrate `not input.kind = "Pod"` to `not input.kind == "Pod"`. Positive bindings inside nested comprehensions and `every` bodies remain supported. See the [grammar restriction](docs/grammar.md).
+- [**breaking**] `RuleInfo` exposes optional `default_entry_point` and `default_is_indexed` metadata for dynamic and per-key defaults. These are public fields, so downstream Rust code constructing `RuleInfo` with struct literals must initialize them; constructors provide defaults. Programs without runtime or indexed defaults retain binary version 6 and flat JSON; programs with either use binary version 7 and a versioned JSON envelope. Current readers accept v6/v7 binaries and legacy flat JSON. Binary versions 1–5 deserialize as partial programs; automatic recompilation from partial artifacts is not implemented, so rebuild from policy sources when recompilation is required.
 
 ### Fixed
 

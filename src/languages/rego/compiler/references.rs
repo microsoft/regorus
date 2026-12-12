@@ -200,6 +200,7 @@ impl<'a> Compiler<'a> {
             .rules
             .keys()
             .chain(self.policy.inner.default_rules.keys())
+            .filter(|rule_path| self.policy.inner.rule_paths.contains(*rule_path))
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
             .collect();
@@ -361,6 +362,28 @@ impl<'a> Compiler<'a> {
                 return Ok(import_reg);
             }
             return self.compile_chain_access(import_reg, &chain.components, span);
+        }
+
+        if let Some(path) = self
+            .policy
+            .inner
+            .rule_path_components
+            .get(&current_pkg_prefix)
+        {
+            let mut components: Vec<_> = path
+                .iter()
+                .skip(1)
+                .cloned()
+                .map(AccessComponent::Field)
+                .collect();
+            components.extend_from_slice(&chain.components);
+            return self.compile_data_chain(
+                &ReferenceChain {
+                    root: ReferenceRoot::Variable("data".to_string()),
+                    components,
+                },
+                span,
+            );
         }
 
         // No rule or import found - undefined variable
