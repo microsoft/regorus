@@ -161,6 +161,13 @@ const MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
 struct NativeEvaluationDepthExceeded;
 
 pub fn is_evaluation_limit_error(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "regex")]
+    if error
+        .downcast_ref::<crate::builtins::regex::GlobLimitExceeded>()
+        .is_some()
+    {
+        return true;
+    }
     error
         .downcast_ref::<NativeEvaluationDepthExceeded>()
         .is_some()
@@ -2782,12 +2789,22 @@ impl Interpreter {
             }
         }
 
-        let v = match builtin.0(
-            span,
-            params,
-            &args[..],
-            self.compiled_policy.strict_builtin_errors,
-        ) {
+        let strict = self.compiled_policy.strict_builtin_errors;
+        #[cfg(feature = "regex")]
+        let builtin_result = if name == "regex.globs_match" {
+            builtins::regex::globs_match_with_time_check(
+                span,
+                params,
+                &args,
+                strict,
+                &mut |units| self.execution_timer_tick(units),
+            )
+        } else {
+            builtin.0(span, params, &args, strict)
+        };
+        #[cfg(not(feature = "regex"))]
+        let builtin_result = builtin.0(span, params, &args, strict);
+        let v = match builtin_result {
             Ok(v) => v,
             // Resource-limit errors must always propagate, even in non-strict
             // mode, to prevent `not builtin(...)` from silently flipping to true.

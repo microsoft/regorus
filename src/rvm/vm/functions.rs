@@ -113,6 +113,8 @@ impl RegoVM {
             }
         };
         let cache_name = builtins::must_cache(builtin_info.name.as_str());
+        #[cfg(feature = "regex")]
+        let is_globs_match = builtin_info.name == "regex.globs_match";
         drop(program);
 
         self.ensure_dummy_exprs(args.len())?;
@@ -136,12 +138,39 @@ impl RegoVM {
             }
         }
 
-        let result = match builtin_fn(
+        let builtin_params = dummy_exprs.get(..args.len()).unwrap_or(&[]);
+        #[cfg(feature = "regex")]
+        let builtin_result = if is_globs_match {
+            builtins::regex::globs_match_with_time_check(
+                &dummy_span,
+                builtin_params,
+                &args,
+                self.strict_builtin_errors,
+                &mut |units| {
+                    if self.execution_timer.accumulate(units) {
+                        if let Some(now) = crate::utils::limits::monotonic_now() {
+                            self.execution_timer.check_now(now)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            builtin_fn(
+                &dummy_span,
+                builtin_params,
+                &args,
+                self.strict_builtin_errors,
+            )
+        };
+        #[cfg(not(feature = "regex"))]
+        let builtin_result = builtin_fn(
             &dummy_span,
-            dummy_exprs.get(..args.len()).unwrap_or(&[]),
+            builtin_params,
             &args,
             self.strict_builtin_errors,
-        ) {
+        );
+        let result = match builtin_result {
             Ok(value) => value,
             // Resource-limit errors must always propagate, even in non-strict
             // mode, to prevent `not builtin(...)` from silently flipping to true.
@@ -149,6 +178,15 @@ impl RegoVM {
                 self.builtin_limit_exceeded = true;
                 self.dummy_exprs = dummy_exprs;
                 self.cached_builtin_args = args;
+                if let Some(crate::LimitError::TimeLimitExceeded { elapsed, limit }) =
+                    e.downcast_ref::<crate::LimitError>()
+                {
+                    return Err(VmError::TimeLimitExceeded {
+                        elapsed: *elapsed,
+                        limit: *limit,
+                        pc: self.pc,
+                    });
+                }
                 return Err(e.into());
             }
             Err(e) if !self.strict_builtin_errors => {
