@@ -916,7 +916,157 @@ fn namespace_entrypoint_roundtrips_and_reuses_vm_state() -> Result<()> {
 }
 
 #[test]
-fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()> {
+fn typed_rule_tree_json_roundtrip_and_direct_entrypoints() -> Result<()> {
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "typed_json.rego".to_string(),
+        r#"
+        package policy
+
+        items[1].v := "num_one"
+        items["1"].v := "str_one"
+        items[true].v := "bool_true"
+        items["true"].v := "str_true"
+        items[null].v := "null_val"
+        items["null"].v := "str_null"
+
+        selected := data.policy.items[input.key].v
+        "#
+        .to_string(),
+    )?;
+
+    let entrypoints = [
+        "data.policy.selected",
+        "data.policy.items[1.0].v",
+        "data.policy.items[true].v",
+        "data.policy.items[null].v",
+    ];
+    let compiled = engine.compile_with_entrypoint(&"data.policy.selected".into())?;
+    let program = Compiler::compile_from_policy(&compiled, &entrypoints)?;
+
+    let json = program.serialize_json().map_err(anyhow::Error::msg)?;
+    let roundtripped = Program::deserialize_json(&json).map_err(anyhow::Error::msg)?;
+    let roundtripped = Arc::new(roundtripped);
+
+    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+        let mut vm = RegoVM::new();
+        vm.load_program(roundtripped.clone());
+        vm.set_data(Value::new_object())?;
+        vm.set_execution_mode(mode);
+
+        for (key_json, expected) in [
+            (r#"{"key": 1}"#, Value::from("num_one")),
+            (r#"{"key": "1"}"#, Value::from("str_one")),
+            (r#"{"key": true}"#, Value::from("bool_true")),
+            (r#"{"key": "true"}"#, Value::from("str_true")),
+            (r#"{"key": null}"#, Value::from("null_val")),
+            (r#"{"key": "null"}"#, Value::from("str_null")),
+        ] {
+            vm.set_input(Value::from_json_str(key_json)?);
+            assert_eq!(
+                vm.execute_entry_point_by_name("data.policy.selected")?,
+                expected,
+                "dynamic lookup after JSON round-trip for {key_json}"
+            );
+        }
+
+        vm.set_input(Value::new_object());
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[1.0].v")?,
+            Value::from("num_one")
+        );
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[true].v")?,
+            Value::from("bool_true")
+        );
+        assert_eq!(
+            vm.execute_entry_point_by_name("data.policy.items[null].v")?,
+            Value::from("null_val")
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn typed_rule_tree_json_roundtrip_bigint_deep_and_validation() -> Result<()> {
+    // 1. BigInt key (> u64::MAX) survives JSON round-trip without f64 rounding.
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "bigint_json.rego".to_string(),
+        r#"
+        package p
+
+        items[18446744073709551617].v := "exact_u128"
+        items[18446744073709551616].v := "adjacent_u128"
+        selected := data.p.items[input.key].v
+        "#
+        .to_string(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&"data.p.selected".into())?;
+    let program = Compiler::compile_from_policy(&compiled, &["data.p.selected"])?;
+    let json = program.serialize_json().map_err(anyhow::Error::msg)?;
+    let roundtripped = Arc::new(Program::deserialize_json(&json).map_err(anyhow::Error::msg)?);
+
+    let mut vm = RegoVM::new();
+    vm.load_program(roundtripped);
+    vm.set_data(Value::new_object())?;
+    let mut input_obj = BTreeMap::new();
+    input_obj.insert(
+        Value::from("key"),
+        Value::from(18_446_744_073_709_551_617_u128),
+    );
+    vm.set_input(Value::from(input_obj));
+    assert_eq!(
+        vm.execute_entry_point_by_name("data.p.selected")?,
+        Value::from("exact_u128")
+    );
+
+    // 2. Deep non-string-keyed rule_tree (20 numeric levels) round-trips through JSON.
+    let mut deep_engine = Engine::new();
+    let selectors = "[1]".repeat(20);
+    deep_engine.add_policy(
+        "deep_json.rego".to_string(),
+        format!("package p\na{selectors}.v := 42\nresult := data.p.a{selectors}.v\n"),
+    )?;
+    let deep_compiled = deep_engine.compile_with_entrypoint(&"data.p.result".into())?;
+    let deep_program = Compiler::compile_from_policy(&deep_compiled, &["data.p.result"])?;
+    let deep_json = deep_program.serialize_json().map_err(anyhow::Error::msg)?;
+    let deep_rt = Arc::new(Program::deserialize_json(&deep_json).map_err(anyhow::Error::msg)?);
+    let mut deep_vm = RegoVM::new();
+    deep_vm.load_program(deep_rt);
+    deep_vm.set_data(Value::new_object())?;
+    deep_vm.set_input(Value::new_object());
+    assert_eq!(
+        deep_vm.execute_entry_point_by_name("data.p.result")?,
+        Value::from(42)
+    );
+
+    // 3. Malformed untrusted JSON rule_tree: compound key, duplicate key, and odd-length array are rejected.
+    let mut parsed_json: serde_json::Value = serde_json::from_str(&json)?;
+    parsed_json["rule_tree"] = serde_json::json!([[1, 2], 0]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "compound array key in rule_tree must be rejected"
+    );
+
+    parsed_json["rule_tree"] = serde_json::json!([1, 0, 1.0, 0]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "duplicate equivalent keys in rule_tree must be rejected"
+    );
+
+    parsed_json["rule_tree"] = serde_json::json!([1]);
+    assert!(
+        Program::deserialize_json(&parsed_json.to_string()).is_err(),
+        "odd-length alternating array in rule_tree must be rejected"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn numeric_namespace_selectors_do_not_alias_string_packages_on_reused_vm() -> Result<()> {
     let entrypoint = "data.consumer.result";
     let mut engine = Engine::new();
     engine.add_data(Value::from_json_str(
@@ -950,22 +1100,33 @@ fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()>
     let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
     let data = engine.get_data();
     let cases = [
-        (r#"{"selector":"1"}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":1}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":1.0}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1.0"}"#, r#"{"extra":90,"value":70}"#),
-        (r#"{"selector":1.0}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1"}"#, r#"{"extra":9,"value":7}"#),
-        (r#"{"selector":"1.0"}"#, r#"{"extra":90,"value":70}"#),
+        (
+            r#"{"selector":"1"}"#,
+            Value::from_json_str(r#"{"extra":9,"value":7}"#)?,
+        ),
+        (r#"{"selector":1}"#, Value::Undefined),
+        (r#"{"selector":1.0}"#, Value::Undefined),
+        (
+            r#"{"selector":"1.0"}"#,
+            Value::from_json_str(r#"{"extra":90,"value":70}"#)?,
+        ),
+        (r#"{"selector":1.0}"#, Value::Undefined),
+        (
+            r#"{"selector":"1"}"#,
+            Value::from_json_str(r#"{"extra":9,"value":7}"#)?,
+        ),
+        (
+            r#"{"selector":"1.0"}"#,
+            Value::from_json_str(r#"{"extra":90,"value":70}"#)?,
+        ),
     ];
 
-    for (input_json, expected_json) in cases {
+    for (input_json, expected) in &cases {
         let input = Value::from_json_str(input_json)?;
-        let expected = Value::from_json_str(expected_json)?;
         engine.set_input(input);
         assert_eq!(
             engine.eval_rule(entrypoint.to_string())?,
-            expected,
+            *expected,
             "interpreter result for input {input_json}"
         );
     }
@@ -976,11 +1137,11 @@ fn numeric_namespace_selectors_keep_string_identity_on_reused_vm() -> Result<()>
         vm.set_data(data.clone())?;
         vm.set_execution_mode(mode);
 
-        for (input_json, expected_json) in cases {
+        for (input_json, expected) in &cases {
             vm.set_input(Value::from_json_str(input_json)?);
             assert_eq!(
                 vm.execute_entry_point_by_name(entrypoint)?,
-                Value::from_json_str(expected_json)?,
+                *expected,
                 "{mode:?} result for input {input_json}"
             );
         }
