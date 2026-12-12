@@ -31,6 +31,8 @@ impl RegoVM {
                     | VmError::SerializationDepthExceeded { .. }
                     | VmError::InstructionLimitExceeded { .. }
                     | VmError::NumericOverflow { .. }
+                    | VmError::FunctionArgumentMismatch { .. }
+                    | VmError::StrictBuiltinError { .. }
             )
     }
 

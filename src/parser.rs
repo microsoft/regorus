@@ -2258,7 +2258,8 @@ impl<'source> Parser<'source> {
         let rule_ref = Ref::new(self.parse_rule_ref()?);
 
         let mut args = vec![];
-        if self.token_text() == "(" {
+        let is_function = self.token_text() == "(";
+        if is_function {
             self.next_token()?;
             if self.token_text() != ")" {
                 loop {
@@ -2296,6 +2297,7 @@ impl<'source> Parser<'source> {
         Ok(Rule::Default {
             span,
             refr: rule_ref,
+            is_function,
             args: args
                 .into_iter()
                 .map(|a| {
