@@ -296,3 +296,41 @@ cases:
         result := lib.a(7)
     query: data.rules.result
     want_error: "Unknown function"
+  - note: import_alias_in_function_body_after_module_evaluation
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        ok := true
+
+        allowed(x) if x in roles.scope
+
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading lib.ok evaluates the whole lib module first.
+        p if lib.ok
+
+        q if {
+          p
+          lib.allowed("a")
+        }
+
+        r if {
+          p
+          not lib.allowed("b")
+        }
+
+        main := [q, r]
+    query: data.rules.main
+    want_result: [true, true]
