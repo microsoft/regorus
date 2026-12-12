@@ -70,6 +70,8 @@ fn contains_checked<E>(
 }
 
 impl RegoVM {
+    // The allocator-enabled path reads non-const global memory limits.
+    #[allow(clippy::missing_const_for_fn)]
     fn needs_checked_comparison(&self) -> bool {
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         if self.active_memory_budget_config.is_some()

@@ -27,7 +27,14 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde::ser::Serializer;
 use serde::Serialize;
 
+#[cfg(feature = "verus")]
 use vstd::prelude::*;
+
+/// Without the `verus` feature, ghost `proof!` blocks are erased, as Verus erases them.
+#[cfg(not(feature = "verus"))]
+macro_rules! proof {
+    ($($t:tt)*) => {};
+}
 
 #[cfg(verus_keep_ghost)]
 use crate::verify::bigint_assumptions::*;
@@ -72,11 +79,11 @@ impl Display for NumericOverflowError {
 
 impl core::error::Error for NumericOverflowError {}
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 const F64_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0; // 2^53
 
-#[verus_verify]
-#[verus_verify(external_derive)]
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(feature = "verus", verus_verify(external_derive))]
 #[derive(Clone)]
 pub enum Number {
     UInt(u64),
@@ -85,12 +92,12 @@ pub enum Number {
     BigInt(Rc<BigInt>),
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value@),
-    )]
+    ))]
     fn from_bigint_owned(value: BigInt) -> Self {
         if value.is_zero() {
             return Number::Int(0);
@@ -109,10 +116,10 @@ impl Number {
         Number::BigInt(Rc::new(value))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from_i128(value: i128) -> Self {
         if value >= 0 {
             if let Ok(u) = u64::try_from(value) {
@@ -127,7 +134,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result matches Some(bi) && bi@ == n,
@@ -139,7 +146,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     fn to_bigint_owned(&self) -> Option<BigInt> {
         match self {
             Number::UInt(v) => Some(BigInt::from(*v)),
@@ -149,13 +156,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Some(bi) => float_to_small_int(value) == Some(bi@),
                 None => float_to_small_int(value) is None,
             },
-    )]
+    ))]
     fn float_to_small_bigint(value: f64) -> Option<BigInt> {
         proof! {
             axiom_f64_obeys_eq_spec();
@@ -187,7 +194,7 @@ impl Number {
         None
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result matches Some(bi) && bi@ == n,
@@ -197,7 +204,7 @@ impl Number {
                         None => result is None,
                     },
             },
-    )]
+    ))]
     fn to_bigint_rc(&self) -> Option<Rc<BigInt>> {
         match self {
             Number::BigInt(v) => Some(v.clone()),
@@ -205,10 +212,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             self@.to_f64_lossy_ensures(result),
-    )]
+    ))]
     fn to_f64_lossy(&self) -> f64 {
         proof! { axiom_f64_ops_deterministic(); }
         match self {
@@ -227,13 +234,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result == (n == 0),
                 NumberView::Float(f) => result == f.eq_spec(&0.0f64),
             },
-    )]
+    ))]
     fn is_zero(&self) -> bool {
         proof! { axiom_f64_obeys_eq_spec(); }
         match self {
@@ -244,10 +251,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == normalize_float(value),
-    )]
+    ))]
     fn normalize_float(value: f64) -> Number {
         if let Some(i) = Self::float_to_small_bigint(value) {
             return Self::from_bigint_owned(i);
@@ -255,13 +262,13 @@ impl Number {
         Number::Float(value)
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(v) => if 0 <= v <= u32::MAX { result == Some(v as u32) } else { result is None },
                 NumberView::Float(_) => result is None,
             },
-    )]
+    ))]
     fn as_u32(&self) -> Option<u32> {
         match self {
             Number::UInt(v) if *v <= u32::MAX as u64 => Some(*v as u32),
@@ -290,45 +297,45 @@ impl Serialize for Number {
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<BigInt> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value@),
-    )]
+    ))]
     fn from(value: BigInt) -> Self {
         Number::from_bigint_owned(value)
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<u64> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from(value: u64) -> Self {
         Number::UInt(value)
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<usize> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from(value: usize) -> Self {
         Number::UInt(value as u64)
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<u128> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from(value: u128) -> Self {
         if let Ok(n) = u64::try_from(value) {
             Number::UInt(n)
@@ -338,34 +345,34 @@ impl From<u128> for Number {
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<i64> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from(value: i64) -> Self {
         Number::Int(value)
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<i128> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Integer(value as int),
-    )]
+    ))]
     fn from(value: i128) -> Self {
         Number::from_i128(value)
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl From<f64> for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result@ == NumberView::Float(value),
-    )]
+    ))]
     fn from(value: f64) -> Self {
         Number::Float(value)
     }
@@ -433,12 +440,12 @@ impl FromStr for Number {
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Float(f).cmp_ensures(NumberView::Integer(n as int), result),
-    )]
+    ))]
     fn cmp_float_uint(f: f64, n: u64) -> Ordering {
         proof! {
             lemma_cmp_float_uint(f, n);
@@ -472,10 +479,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Float(f).cmp_ensures(NumberView::Integer(n as int), result),
-    )]
+    ))]
     fn cmp_float_sint(f: f64, n: i64) -> Ordering {
         proof! {
             lemma_cmp_float_sint(f, n);
@@ -509,10 +516,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
             ensures
             NumberView::Integer(n@).cmp_ensures(NumberView::Integer(value as int), result),
-    )]
+    ))]
     fn cmp_bigint_uint(n: &BigInt, value: u64) -> Ordering {
         proof! {
             crate::verify::number_proofs::lemma_integer_cmp_values(n@, value as int);
@@ -527,10 +534,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Integer(n@).cmp_ensures(NumberView::Integer(value as int), result),
-    )]
+    ))]
     fn cmp_bigint_sint(n: &BigInt, value: i64) -> Ordering {
         proof! {
             crate::verify::number_proofs::lemma_integer_cmp_values(n@, value as int);
@@ -542,11 +549,11 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Integer(lhs as int)
                 .cmp_ensures(NumberView::Integer(rhs as int), result),
-    )]
+    ))]
     fn cmp_uint(lhs: u64, rhs: u64) -> Ordering {
         proof! {
             crate::verify::number_proofs::lemma_integer_cmp_values(lhs as int, rhs as int);
@@ -554,11 +561,11 @@ impl Number {
         lhs.cmp(&rhs)
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Integer(lhs as int)
                 .cmp_ensures(NumberView::Integer(rhs as int), result),
-    )]
+    ))]
     fn cmp_sint(lhs: i64, rhs: i64) -> Ordering {
         proof! {
             crate::verify::number_proofs::lemma_integer_cmp_values(lhs as int, rhs as int);
@@ -566,11 +573,11 @@ impl Number {
         lhs.cmp(&rhs)
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Integer(lhs as int)
                 .cmp_ensures(NumberView::Integer(rhs as int), result),
-    )]
+    ))]
     fn cmp_uint_sint(lhs: u64, rhs: i64) -> Ordering {
         proof! {
             crate::verify::number_proofs::lemma_integer_cmp_values(lhs as int, rhs as int);
@@ -582,10 +589,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Integer(lhs@).cmp_ensures(NumberView::Integer(rhs@), result),
-    )]
+    ))]
     fn cmp_bigint(lhs: &BigInt, rhs: &BigInt) -> Ordering {
         proof! {
             axiom_bigint_obeys_cmp_spec();
@@ -599,10 +606,10 @@ impl Number {
     // mantissa and compare it with the borrowed BigInt; fractional values compare their bounded
     // integer part first and use the fraction only as a tie-break. Neither operand is rounded
     // through f64, and the stored BigInt is never cloned or shifted.
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Float(f).cmp_ensures(NumberView::Integer(n@), result),
-    )]
+    ))]
     fn cmp_float_int(f: f64, n: &BigInt) -> Ordering {
         proof! {
             lemma_cmp_float_int(f, n);
@@ -642,13 +649,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         requires
             !a.is_nan_spec(),
             !b.is_nan_spec(),
         ensures
             NumberView::Float(a).cmp_ensures(NumberView::Float(b), result),
-    )]
+    ))]
     fn cmp_non_nan_float(a: f64, b: f64) -> Ordering {
         proof! {
             lemma_cmp_non_nan_float(a, b);
@@ -662,10 +669,10 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             NumberView::Float(a).cmp_ensures(NumberView::Float(b), result),
-    )]
+    ))]
     fn cmp_float(a: f64, b: f64) -> Ordering {
         if a.is_nan() {
             if b.is_nan() {
@@ -681,12 +688,12 @@ impl Number {
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl PartialEq for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             self@.eq_ensures(other@, result),
-    )]
+    ))]
     fn eq(&self, other: &Self) -> bool {
         proof! {
             crate::verify::number_proofs::lemma_eq_values_iff_cmp_equal(self@, other@);
@@ -700,12 +707,12 @@ impl PartialEq for Number {
 
 impl Eq for Number {}
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Ord for Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             self@.cmp_ensures(other@, result),
-    )]
+    ))]
     fn cmp(&self, other: &Self) -> Ordering {
         proof! {
             axiom_f64_obeys_partial_cmp_spec();
@@ -749,9 +756,9 @@ impl PartialOrd for Number {
     }
 }
 
-#[verus_verify]
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Number {
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => {
@@ -773,7 +780,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn as_u128(&self) -> Option<u128> {
         proof! {
             axiom_f64_obeys_eq_spec();
@@ -798,7 +805,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => {
@@ -819,7 +826,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn as_i128(&self) -> Option<i128> {
         proof! {
             axiom_f64_obeys_eq_spec();
@@ -841,7 +848,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => {
@@ -864,7 +871,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn as_u64(&self) -> Option<u64> {
         proof! {
             axiom_f64_obeys_eq_spec();
@@ -889,7 +896,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => {
@@ -912,7 +919,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn as_i64(&self) -> Option<i64> {
         proof! {
             axiom_f64_obeys_eq_spec();
@@ -941,7 +948,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@, result) {
                 (NumberView::Float(f), Some(value)) => f.is_finite_spec() && value == f,
@@ -956,7 +963,7 @@ impl Number {
                     n <= -9_007_199_254_740_992 || 9_007_199_254_740_992 <= n
                 },
             },
-    )]
+    ))]
     pub fn as_f64(&self) -> Option<f64> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -978,7 +985,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result matches Some(bi) && bi@ == n,
@@ -989,12 +996,12 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn as_big(&self) -> Option<Rc<BigInt>> {
         self.to_bigint_rc()
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result matches Ok(bi) && bi@ == n,
@@ -1005,7 +1012,7 @@ impl Number {
                     }
                 },
             },
-    )]
+    ))]
     pub fn to_big(&self) -> Result<Rc<BigInt>> {
         self.as_big()
             .ok_or_else(|| anyhow!("Number::to_big failed"))
@@ -1016,18 +1023,18 @@ impl Number {
     // so report an error instead of returning a fabricated non-finite value.
     // Verus cannot translate construction of the external anyhow payload; keep that
     // unsupported detail behind a helper while verifying the branch that returns it.
-    #[verus_verify(external_body)]
+    #[cfg_attr(feature = "verus", verus_verify(external_body))]
     fn numeric_overflow_error(operation: &'static str) -> anyhow::Error {
         NumericOverflowError { operation }.into()
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(result) => result == value && value.is_finite_spec(),
                 Err(_) => !value.is_finite_spec(),
             },
-    )]
+    ))]
     fn checked_float(value: f64, operation: &'static str) -> Result<f64> {
         if value.is_finite() {
             Ok(value)
@@ -1038,7 +1045,7 @@ impl Number {
 
     // Non-exact division promotes to f64 like add/sub/mul, but the quotient is not
     // normalized back to an integer.
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         requires
             !rhs@.is_zero(),
             match (self@, rhs@) {
@@ -1051,7 +1058,7 @@ impl Number {
                 Ok(value) => self@.div_ensures(rhs@, value@),
                 Err(_) => self@.div_overflows(rhs@),
             },
-    )]
+    ))]
     fn float_quotient(&self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1061,25 +1068,25 @@ impl Number {
         Ok(Number::Float(quotient))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(()) => old(self)@.add_ensures(rhs@, final(self)@),
                 Err(_) => old(self)@.add_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn add_assign(&mut self, rhs: &Self) -> Result<()> {
         *self = self.add(rhs)?;
         Ok(())
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(value) => self@.add_ensures(rhs@, value@),
                 Err(_) => self@.add_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn add(&self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1125,25 +1132,25 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(()) => old(self)@.sub_ensures(rhs@, final(self)@),
                 Err(_) => old(self)@.sub_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn sub_assign(&mut self, rhs: &Self) -> Result<()> {
         *self = self.sub(rhs)?;
         Ok(())
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(value) => self@.sub_ensures(rhs@, value@),
                 Err(_) => self@.sub_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn sub(&self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1191,25 +1198,25 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(()) => old(self)@.mul_ensures(rhs@, final(self)@),
                 Err(_) => old(self)@.mul_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn mul_assign(&mut self, rhs: &Self) -> Result<()> {
         *self = self.mul(rhs)?;
         Ok(())
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(value) => self@.mul_ensures(rhs@, value@),
                 Err(_) => self@.mul_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn mul(&self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1272,13 +1279,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match result {
                 Ok(value) => self@.div_ensures(rhs@, value@),
                 Err(_) => rhs@.is_zero() || self@.div_overflows(rhs@),
             },
-    )]
+    ))]
     pub fn divide(self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1379,7 +1386,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@.to_int()) {
                 (Some(a), Some(b)) =>
@@ -1393,7 +1400,7 @@ impl Number {
                     },
                 _ => result is Err,
             },
-    )]
+    ))]
     pub fn modulo(self, rhs: &Self) -> Result<Number> {
         proof! {
             axiom_bigint_obeys_div_rem_spec();
@@ -1414,13 +1421,13 @@ impl Number {
         Ok(Number::from_bigint_owned(rem))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result == match self@ {
                 NumberView::Integer(_) => true,
                 NumberView::Float(f) => f.is_finite_spec() && spec_f64_fract(f).eq_spec(&0.0f64),
             },
-    )]
+    ))]
     pub fn is_integer(&self) -> bool {
         proof! { axiom_f64_obeys_eq_spec(); }
         match self {
@@ -1429,13 +1436,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(n) => result == (n >= 0),
                 NumberView::Float(f) => result == spec_f64_is_sign_positive(f),
             },
-    )]
+    ))]
     pub fn is_positive(&self) -> bool {
         match self {
             Number::UInt(_) => true,
@@ -1445,14 +1452,14 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (a@.to_int(), b@.to_int()) {
                 (Some(lhs), Some(rhs)) =>
                     result matches Some((a, b)) && a@ == lhs && b@ == rhs,
                 _ => result is None,
             }
-    )]
+    ))]
     #[allow(clippy::if_then_some_else_none)]
     fn ensure_integers(a: &Number, b: &Number) -> Option<(BigInt, BigInt)> {
         if a.is_integer() && b.is_integer() {
@@ -1462,13 +1469,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@.to_int() {
                 Some(value) => result matches Some(big) && big@ == value,
                 None => result is None,
             },
-    )]
+    ))]
     fn ensure_integer(&self) -> Option<BigInt> {
         if self.is_integer() {
             self.to_bigint_owned()
@@ -1477,7 +1484,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@.to_int()) {
                 (Some(a), Some(b)) =>
@@ -1485,14 +1492,14 @@ impl Number {
                     value@ == NumberView::Integer(spec_bigint_bitand(a, b)),
                 _ => result is None,
             },
-    )]
+    ))]
     pub fn and(&self, rhs: &Self) -> Option<Number> {
         proof! { axiom_bigint_obeys_bitand_spec(); }
         let (a, b) = Self::ensure_integers(self, rhs)?;
         Some(Number::from_bigint_owned(a & b))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@.to_int()) {
                 (Some(a), Some(b)) =>
@@ -1500,14 +1507,14 @@ impl Number {
                     && value@ == NumberView::Integer(spec_bigint_bitor(a, b)),
                 _ => result is None,
             },
-    )]
+    ))]
     pub fn or(&self, rhs: &Self) -> Option<Number> {
         proof! { axiom_bigint_obeys_bitor_spec(); }
         let (a, b) = Self::ensure_integers(self, rhs)?;
         Some(Number::from_bigint_owned(a | b))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@.to_int()) {
                 (Some(a), Some(b)) =>
@@ -1515,14 +1522,14 @@ impl Number {
                     && value@ == NumberView::Integer(spec_bigint_bitxor(a, b)),
                 _ => result is None,
             },
-    )]
+    ))]
     pub fn xor(&self, rhs: &Self) -> Option<Number> {
         proof! { axiom_bigint_obeys_bitxor_spec(); }
         let (a, b) = Self::ensure_integers(self, rhs)?;
         Some(Number::from_bigint_owned(a ^ b))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@) {
                 (Some(value), NumberView::Integer(shift)) => {
@@ -1536,7 +1543,7 @@ impl Number {
                 },
                 _ => result is None,
             },
-    )]
+    ))]
     pub fn lsh(&self, rhs: &Self) -> Option<Number> {
         proof! { axiom_bigint_obeys_shl_assign_spec(); }
         let shift = rhs.as_u32()? as usize;
@@ -1545,7 +1552,7 @@ impl Number {
         Some(Number::from_bigint_owned(value))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match (self@.to_int(), rhs@) {
                 (Some(value), NumberView::Integer(shift)) => {
@@ -1559,7 +1566,7 @@ impl Number {
                 },
                 _ => result is None,
             },
-    )]
+    ))]
     pub fn rsh(&self, rhs: &Self) -> Option<Number> {
         proof! { axiom_bigint_obeys_shr_assign_spec(); }
         let shift = rhs.as_u32()? as usize;
@@ -1568,7 +1575,7 @@ impl Number {
         Some(Number::from_bigint_owned(value))
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@.to_int() {
                 Some(value) => {
@@ -1577,7 +1584,7 @@ impl Number {
                 },
                 None => result is None,
             },
-    )]
+    ))]
     pub fn bitwise_not(&self) -> Option<Number> {
         let mut value = self.ensure_integer()?;
         proof! { axiom_bigint_not_spec(value); }
@@ -1586,7 +1593,7 @@ impl Number {
     }
 
     #[deprecated(note = "use bitwise_not() for bitwise complement")]
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@.to_int() {
                 Some(value) => {
@@ -1595,12 +1602,12 @@ impl Number {
                 },
                 None => result is None,
             },
-    )]
+    ))]
     pub fn neg(&self) -> Option<Number> {
         self.bitwise_not()
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(value) => {
@@ -1608,7 +1615,7 @@ impl Number {
                 },
                 NumberView::Float(value) => result@ == NumberView::Float(spec_f64_abs(value)),
             },
-    )]
+    ))]
     pub fn abs(&self) -> Number {
         match self {
             Number::UInt(_) => self.clone(),
@@ -1624,13 +1631,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(_) => result@ == self@,
                 NumberView::Float(value) => result@ == normalize_float(spec_f64_floor(value)),
             },
-    )]
+    ))]
     pub fn floor(&self) -> Number {
         match self {
             Number::Float(f) => Number::normalize_float(f.floor()),
@@ -1638,13 +1645,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(_) => result@ == self@,
                 NumberView::Float(value) => result@ == normalize_float(spec_f64_ceil(value)),
             },
-    )]
+    ))]
     pub fn ceil(&self) -> Number {
         match self {
             Number::Float(f) => Number::normalize_float(f.ceil()),
@@ -1652,13 +1659,13 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             match self@ {
                 NumberView::Integer(_) => result@ == self@,
                 NumberView::Float(value) => result@ == normalize_float(spec_f64_round(value)),
             },
-    )]
+    ))]
     pub fn round(&self) -> Number {
         match self {
             Number::Float(f) => Number::normalize_float(f.round()),
@@ -1666,7 +1673,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result matches Ok(value) && if e >= 0 {
                 value@ == NumberView::Integer(pow2(e as nat) as int)
@@ -1676,7 +1683,7 @@ impl Number {
                     value@,
                 )
             },
-    )]
+    ))]
     pub fn two_pow(e: i32) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1702,7 +1709,7 @@ impl Number {
         }
     }
 
-    #[verus_spec(result =>
+    #[cfg_attr(feature = "verus", verus_spec(result =>
         ensures
             result matches Ok(value) && if e >= 0 {
                 value@ == NumberView::Integer(vstd::arithmetic::power::pow(10, e as nat))
@@ -1714,7 +1721,7 @@ impl Number {
                     value@,
                 )
             },
-    )]
+    ))]
     pub fn ten_pow(e: i32) -> Result<Number> {
         proof! {
             axiom_f64_ops_deterministic();
@@ -1758,8 +1765,8 @@ impl Number {
     }
 
     // Verus doesn't support format!
-    #[verus_verify(external_body)]
-    #[verus_spec(ensures true)]
+    #[cfg_attr(feature = "verus", verus_verify(external_body))]
+    #[cfg_attr(feature = "verus", verus_spec(ensures true))]
     pub fn format_scientific(&self) -> String {
         match self {
             Number::Float(f) => format!("{:e}", f),
@@ -1786,8 +1793,8 @@ impl Number {
     }
 
     // Verus doesn't support format!
-    #[verus_verify(external_body)]
-    #[verus_spec(ensures true)]
+    #[cfg_attr(feature = "verus", verus_verify(external_body))]
+    #[cfg_attr(feature = "verus", verus_spec(ensures true))]
     pub fn format_decimal_with_width(&self, d: u32) -> String {
         match self {
             Number::Float(f) => {
@@ -1812,10 +1819,10 @@ impl Number {
     }
 }
 
-#[verus_spec(result =>
+#[cfg_attr(feature = "verus", verus_spec(result =>
     ensures
         result@ == NumberView::Integer(pow2(exp as nat) as int),
-)]
+))]
 fn two_pow_positive(exp: u32) -> Number {
     if exp < 64 {
         proof! {
@@ -1832,10 +1839,10 @@ fn two_pow_positive(exp: u32) -> Number {
     }
 }
 
-#[verus_spec(result =>
+#[cfg_attr(feature = "verus", verus_spec(result =>
     ensures
         result@ == vstd::arithmetic::power::pow(10, exp as nat),
-)]
+))]
 fn pow10_bigint(exp: u32) -> BigInt {
     proof! {
         vstd::arithmetic::power::lemma_pow0(10);
@@ -1888,10 +1895,10 @@ fn pow10_bigint(exp: u32) -> BigInt {
     result
 }
 
-#[verus_spec(result =>
+#[cfg_attr(feature = "verus", verus_spec(result =>
     ensures
         result@ == NumberView::Integer(vstd::arithmetic::power::pow(10, exp as nat)),
-)]
+))]
 fn ten_pow_positive(exp: u32) -> Number {
     if let Some(value) = 10u64.checked_pow(exp) {
         Number::UInt(value)
