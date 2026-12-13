@@ -426,7 +426,11 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let import_key = append_path_component(&self.current_package, alias).ok()?;
-        let import_expr = self.policy.inner.imports.get(&import_key)?;
+        let import_expr = self
+            .policy
+            .inner
+            .imports
+            .get(&(self.current_module_index, import_key))?;
         let mut candidate = get_path_string(import_expr.as_ref(), None).ok()?;
         candidate.push_str(suffix);
         self.policy

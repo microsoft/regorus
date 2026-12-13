@@ -668,3 +668,182 @@ cases:
         }
     query: data.rules.main
     want_result: 2
+  - note: import alias in a function body after its module is evaluated
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        ok := true
+
+        allowed(x) if x in roles.scope
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates the whole lib module first.
+        p if count(lib) > 0
+
+        q if lib.allowed("a")
+
+        r if not lib.allowed("b")
+
+        s if not lib.allowed("a")
+    query: data.rules
+    want_result:
+      p: true
+      q: true
+      r: true
+  - note: import alias bound per file in the same package
+    input:
+      admins: []
+      guests: ["guest"]
+    modules:
+      - |
+        package lib
+        import rego.v1
+        import input.admins as roles
+
+        allowed(x) if x in roles
+      - |
+        package lib
+        import rego.v1
+        import input.guests as roles
+
+        guest(x) if x in roles
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        q if lib.allowed("guest")
+
+        r if lib.guest("guest")
+
+        s if not lib.allowed("guest")
+    query: data.rules
+    want_result:
+      r: true
+      s: true
+  - note: import alias bound per file after its package is evaluated
+    input:
+      admins: []
+      guests: ["guest"]
+    modules:
+      - |
+        package lib
+        import rego.v1
+        import input.admins as roles
+
+        ok := true
+
+        allowed(x) if x in roles
+      - |
+        package lib
+        import rego.v1
+        import input.guests as roles
+
+        guest(x) if x in roles
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates both lib files first.
+        p if count(lib) > 0
+
+        q if lib.allowed("guest")
+
+        r if lib.guest("guest")
+
+        s if not lib.allowed("guest")
+    query: data.rules
+    want_result:
+      p: true
+      r: true
+      s: true
+  - note: import alias evaluates only the requested part of its target
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+
+        other if data.lib.allowed("a")
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        allowed(x) if x in roles.scope
+    query: data.roles.other
+    want_result: true
+  - note: import alias evaluates only the requested part of its target after its module is evaluated
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+
+        other if data.lib.allowed("a")
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        ok := true
+
+        allowed(x) if x in roles.scope
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates the whole lib module first.
+        p if count(lib) > 0
+
+        q if data.roles.other
+    query: data.rules
+    want_result:
+      p: true
+      q: true
+  - note: zero argument rule that shadows an import alias is evaluated once
+    modules:
+      - |
+        package lib
+        import rego.v1
+        import data.other as roles
+
+        roles() := x if {
+          print("roles evaluated")
+          x := 1
+        }
+
+        ok := true
+
+        # The rule shadows the import here, as in "import alias shadowed by rule".
+        allowed(_) := roles
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates the whole lib module first.
+        p if count(lib) > 0
+
+        q := lib.allowed(1)
+    query: data.rules
+    want_result:
+      p: true
+      q: 1
+    want_prints:
+      - "rego_0:6: roles evaluated"
