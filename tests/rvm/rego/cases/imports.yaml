@@ -318,8 +318,8 @@ cases:
         import rego.v1
         import data.lib
 
-        # Reading lib.ok evaluates the whole lib module first.
-        p if lib.ok
+        # Reading all of lib evaluates the whole lib module first.
+        p if count(lib) > 0
 
         q if {
           p
@@ -334,3 +334,78 @@ cases:
         main := [q, r]
     query: data.rules.main
     want_result: [true, true]
+  - note: import_alias_bound_per_file_in_the_same_package
+    input:
+      admins: []
+      guests: ["guest"]
+    modules:
+      - |
+        package lib
+        import rego.v1
+        import input.admins as roles
+
+        ok := true
+
+        allowed(x) if x in roles
+
+      - |
+        package lib
+        import rego.v1
+        import input.guests as roles
+
+        guest(x) if x in roles
+
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates both lib files first.
+        p if count(lib) > 0
+
+        denied if {
+          p
+          not lib.allowed("guest")
+        }
+
+        guest if {
+          p
+          lib.guest("guest")
+        }
+
+        main := [denied, guest]
+    query: data.rules.main
+    want_result: [true, true]
+  - note: import_alias_evaluates_only_the_requested_part_of_its_target
+    modules:
+      - |
+        package roles
+        import rego.v1
+
+        scope := {"a"}
+
+        other if data.lib.allowed("a")
+
+      - |
+        package lib
+        import rego.v1
+        import data.roles
+
+        ok := true
+
+        allowed(x) if x in roles.scope
+
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+
+        # Reading all of lib evaluates the whole lib module first.
+        p if count(lib) > 0
+
+        q if {
+          p
+          data.roles.other
+        }
+    query: data.rules.q
+    want_result: true

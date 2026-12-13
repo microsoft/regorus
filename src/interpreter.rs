@@ -2710,7 +2710,9 @@ impl Interpreter {
             return None;
         }
         let import_key = append_path_component(&self.current_module_path, alias).ok()?;
-        self.compiled_policy.imports.get(&import_key)
+        self.compiled_policy
+            .imports
+            .get(&(self.current_module_index, import_key))
     }
 
     /// Rewrite a path whose leading component is an import alias of the
@@ -3525,6 +3527,31 @@ impl Interpreter {
         Ok(false)
     }
 
+    /// Split a static ref such as `data.a["b"]` into its root var and its fields.
+    fn split_static_ref(mut expr: &Expr) -> Option<(&Span, Vec<&str>)> {
+        let mut fields = vec![];
+        loop {
+            match expr {
+                Expr::Var { span, .. } => {
+                    fields.reverse();
+                    return Some((span, fields));
+                }
+                Expr::RefDot { refr, field, .. } => {
+                    fields.push(field.0.text());
+                    expr = refr;
+                }
+                Expr::RefBrack { refr, index, .. } => match index.as_ref() {
+                    Expr::String { value, .. } => {
+                        fields.push(value.as_string().ok()?.as_ref());
+                        expr = refr;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     fn lookup_var(&mut self, span: &Span, fields: &[&str], no_error: bool) -> Result<Value> {
         let name = span.source_str();
 
@@ -3600,10 +3627,16 @@ impl Interpreter {
                 .collect::<Vec<_>>();
             let rule_path = format_string_path(&rule_path_components)?;
 
+            // The import of this name declared by the current module, not by another file of its package.
+            let import = self
+                .compiled_policy
+                .imports
+                .get(&(self.current_module_index, rule_path.clone()))
+                .cloned();
+
             // An import alias has no value under the module's path in data.
             // Do not read it from there, even when the module is processed.
-            let is_import_alias = self.compiled_policy.imports.contains_key(&rule_path);
-            if !is_import_alias && self.is_processed(&module_var_path_refs)? {
+            if import.is_none() && self.is_processed(&module_var_path_refs)? {
                 let value = Self::get_value_chained(self.data.clone(), &module_var_path_refs);
                 return Ok(Self::get_value_chained(value, fields));
             }
@@ -3611,7 +3644,7 @@ impl Interpreter {
             if !no_error
                 && !self.compiled_policy.rules.contains_key(&rule_path)
                 && !self.compiled_policy.default_rules.contains_key(&rule_path)
-                && !self.compiled_policy.imports.contains_key(&rule_path)
+                && import.is_none()
             {
                 bail!(span.error(&format!(
                     "var {} is unsafe (path {:?}, scopes {:?})",
@@ -3641,7 +3674,12 @@ impl Interpreter {
             }
 
             if !found {
-                if let Some(imported_var) = self.compiled_policy.imports.get(&rule_path).cloned() {
+                if let Some(imported_var) = import {
+                    // Look up the fields as part of the import's ref, so only that part of its target is evaluated.
+                    if let Some((root, mut path)) = Self::split_static_ref(&imported_var) {
+                        path.extend_from_slice(fields);
+                        return self.lookup_var(root, &path, false);
+                    }
                     return Ok(Self::get_value_chained(
                         self.eval_expr(&imported_var)?,
                         fields,
@@ -4423,6 +4461,8 @@ impl Interpreter {
                                 value,
                                 RuleValueMerge::Strict,
                             )?;
+                            // A later read must not evaluate the rule again: a stateful extension could return another value.
+                            self.processed.insert(rule.clone());
                         }
                     }
                 }
@@ -4772,7 +4812,8 @@ impl Interpreter {
     }
 
     pub fn process_imports(&mut self) -> Result<()> {
-        for module in self.compiled_policy.modules.clone().iter() {
+        for (module_index, module) in self.compiled_policy.modules.clone().iter().enumerate() {
+            let module_index = u32::try_from(module_index)?;
             let module_path = get_path_string(&module.package.refr, Some("data"))?;
             for import in &module.imports {
                 let target = match &import.r#as {
@@ -4807,7 +4848,7 @@ impl Interpreter {
                 let import_key = append_path_component(&module_path, &target)?;
                 self.compiled_policy_mut()
                     .imports
-                    .insert(import_key, import.refr.clone());
+                    .insert((module_index, import_key), import.refr.clone());
             }
         }
         Ok(())

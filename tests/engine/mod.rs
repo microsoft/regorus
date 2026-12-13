@@ -1617,6 +1617,56 @@ fn extension_with_state() -> Result<()> {
 }
 
 #[test]
+fn zero_argument_rule_shadowing_an_import_alias_runs_its_extension_once() -> Result<()> {
+    let mut engine = Engine::new();
+    let mut calls = 0;
+    engine.add_extension(
+        "do_magic".to_string(),
+        1,
+        Box::new(move |_: Vec<Value>| {
+            calls += 1;
+            Ok(Value::from(calls))
+        }),
+    )?;
+    engine.add_policy(
+        "lib.rego".to_string(),
+        r#"package lib
+import rego.v1
+import data.other as roles
+
+roles() := do_magic(1)
+
+ok := true
+
+allowed(_) := roles
+"#
+        .to_string(),
+    )?;
+    engine.add_policy(
+        "rules.rego".to_string(),
+        r#"package rules
+import rego.v1
+import data.lib
+
+# Reading all of lib evaluates the whole lib module first.
+p if count(lib) > 0
+
+q := lib.allowed(1)
+"#
+        .to_string(),
+    )?;
+
+    // A second evaluation of roles would return 2 and conflict with the stored 1.
+    let r = engine.eval_query("data.rules".to_string(), false)?;
+    assert_eq!(
+        r.result[0].expressions[0].value,
+        Value::from_json_str(r#"{"p": true, "q": 1}"#)?
+    );
+
+    Ok(())
+}
+
+#[test]
 fn fresh_engine_evaluates_inline_comprehension_outputs_without_entrypoint_compile() -> Result<()> {
     let policy = r#"
         package test
