@@ -140,6 +140,8 @@ impl RegoVM {
 
         let builtin_params = dummy_exprs.get(..args.len()).unwrap_or(&[]);
         #[cfg(feature = "regex")]
+        let mut vm_limit_error = None;
+        #[cfg(feature = "regex")]
         let builtin_result = if is_globs_match {
             builtins::regex::globs_match_with_time_check(
                 &dummy_span,
@@ -147,6 +149,10 @@ impl RegoVM {
                 &args,
                 self.strict_builtin_errors,
                 &mut |units| {
+                    if let Err(error) = self.memory_check() {
+                        vm_limit_error = Some(error);
+                        return Err(builtins::regex::GlobLimitExceeded::interrupted());
+                    }
                     if self.execution_timer.accumulate(units) {
                         if let Some(now) = crate::utils::limits::monotonic_now() {
                             self.execution_timer.check_now(now)?;
@@ -170,6 +176,13 @@ impl RegoVM {
             &args,
             self.strict_builtin_errors,
         );
+        #[cfg(feature = "regex")]
+        if let Some(error) = vm_limit_error {
+            self.builtin_limit_exceeded = true;
+            self.dummy_exprs = dummy_exprs;
+            self.cached_builtin_args = args;
+            return Err(error);
+        }
         let result = match builtin_result {
             Ok(value) => value,
             // Resource-limit errors must always propagate, even in non-strict

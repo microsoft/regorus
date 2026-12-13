@@ -129,34 +129,41 @@ struct GlobToken {
 
 impl GlobToken {
     /// Whether the two tokens can match a common character, ignoring flags.
-    fn matches(&self, other: &Self) -> bool {
-        match self.kind {
+    fn matches(&self, other: &Self, budget: &mut GlobBudget) -> Result<bool> {
+        Ok(match self.kind {
             GlobKind::Dot => true,
             GlobKind::Char(a) => match other.kind {
                 GlobKind::Dot => true,
                 GlobKind::Char(b) => a == b,
-                GlobKind::Set(ref s) => Self::set_has(s, a),
+                GlobKind::Set(ref s) => Self::set_has(s, a, budget)?,
             },
             GlobKind::Set(ref a) => match other.kind {
                 GlobKind::Dot => true,
-                GlobKind::Char(c) => Self::set_has(a, c),
-                GlobKind::Set(ref b) => Self::sets_overlap(a, b),
+                GlobKind::Char(c) => Self::set_has(a, c, budget)?,
+                GlobKind::Set(ref b) => Self::sets_overlap(a, b, budget)?,
             },
-        }
+        })
     }
 
-    fn set_has(set: &[(u32, u32)], c: char) -> bool {
+    fn set_has(set: &[(u32, u32)], c: char, budget: &mut GlobBudget) -> Result<bool> {
         let c = u32::from(c);
-        set.iter().any(|&(lo, hi)| lo <= c && c <= hi)
+        for &(lo, hi) in set {
+            budget.tick()?;
+            if lo <= c && c <= hi {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether two sets share a code point. Both are sorted, non-overlapping
     /// range lists (see `glob_normalize`), so one two-pointer pass decides it.
-    fn sets_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    fn sets_overlap(a: &[(u32, u32)], b: &[(u32, u32)], budget: &mut GlobBudget) -> Result<bool> {
         let (mut i, mut j) = (0, 0);
         while let (Some(&(alo, ahi)), Some(&(blo, bhi))) = (a.get(i), b.get(j)) {
+            budget.tick()?;
             if alo <= bhi && blo <= ahi {
-                return true;
+                return Ok(true);
             }
             // The range that ends first cannot meet any later range of the other set.
             if ahi < bhi {
@@ -165,14 +172,17 @@ impl GlobToken {
                 j += 1;
             }
         }
-        false
+        Ok(false)
     }
 }
 
 fn glob_error(input: &str, pos: usize, msg: &str) -> anyhow::Error {
     // The parser uses byte offsets, but the public error position counts characters.
     let pos = input[..pos].chars().count();
-    anyhow::anyhow!("input:{input}, pos:{pos}, {msg}: the input provided is invalid")
+    anyhow::anyhow!(
+        "input:{}, pos:{pos}, {msg}: the input provided is invalid",
+        crate::utils::diagnostic::bounded(format_args!("{input}"))
+    )
 }
 
 enum GlobRune {
@@ -197,31 +207,56 @@ fn glob_next_rune(index: usize, input: &str) -> Result<GlobRune> {
     }
 }
 
-fn glob_normalize(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
+fn glob_normalize(mut ranges: Vec<(u32, u32)>, budget: &mut GlobBudget) -> Result<Vec<(u32, u32)>> {
+    // Heap sort lets us poll the execution budget during sorting as well as
+    // parsing and merging, without allocating a second range list.
+    fn sift_down(
+        ranges: &mut [(u32, u32)],
+        mut root: usize,
+        end: usize,
+        budget: &mut GlobBudget,
+    ) -> Result<()> {
+        while root < end / 2 {
+            budget.tick()?;
+            let mut child = root * 2 + 1;
+            if child + 1 < end && ranges[child] < ranges[child + 1] {
+                child += 1;
+            }
+            if ranges[root] >= ranges[child] {
+                break;
+            }
+            ranges.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    }
+
+    let len = ranges.len();
+    for root in (0..len / 2).rev() {
+        sift_down(&mut ranges, root, len, budget)?;
+    }
+    for end in (1..ranges.len()).rev() {
+        ranges.swap(0, end);
+        sift_down(&mut ranges, 0, end, budget)?;
+    }
     let mut out: Vec<(u32, u32)> = Vec::new();
     for (lo, hi) in ranges {
+        budget.tick()?;
         match out.last_mut() {
             Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
             _ => out.push((lo, hi)),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parses a set whose `[` is already consumed; returns the index after `]`.
-fn glob_next_set(index: usize, input: &str) -> Result<(usize, GlobKind)> {
+fn glob_next_set(index: usize, input: &str, budget: &mut GlobBudget) -> Result<(usize, GlobKind)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut prev: Option<char> = None;
     let mut cur = index;
-    let mut scanned: usize = 0;
     loop {
-        scanned = scanned.saturating_add(1);
-        if scanned & 1023 == 0 {
-            // A single set can hold any number of ranges, so the set loop
-            // checks memory itself rather than waiting for the token cap.
-            enforce_limit()?;
-        }
+        budget.tick()?;
         let (next, r, escaped) = match glob_next_rune(cur, input)? {
             GlobRune::End => {
                 return Err(glob_error(input, cur, "found [ without matching ]"));
@@ -276,7 +311,7 @@ fn glob_next_set(index: usize, input: &str) -> Result<(usize, GlobKind)> {
                 ranges.push((u32::from(start), u32::from(end)));
                 prev = None;
             }
-            ']' => return Ok((cur, GlobKind::Set(glob_normalize(ranges)))),
+            ']' => return Ok((cur, GlobKind::Set(glob_normalize(ranges, budget)?))),
             _ => {
                 ranges.push((u32::from(r), u32::from(r)));
                 prev = Some(r);
@@ -285,7 +320,7 @@ fn glob_next_set(index: usize, input: &str) -> Result<(usize, GlobKind)> {
     }
 }
 
-fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
+fn parse_glob_with_budget(input: &str, budget: &mut GlobBudget) -> Result<Vec<GlobToken>> {
     let mut tokens: Vec<GlobToken> = Vec::new();
     let mut index = 0;
     loop {
@@ -299,7 +334,7 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
             match r {
                 '.' => GlobKind::Dot,
                 '[' => {
-                    let (n, set) = glob_next_set(next, input)?;
+                    let (n, set) = glob_next_set(next, input, budget)?;
                     next = n;
                     set
                 }
@@ -344,16 +379,55 @@ fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
         }
         index = next;
     }
-    Ok(glob_simplify(tokens))
+    glob_simplify(tokens, budget)
+}
+
+#[cfg(test)]
+fn parse_glob_with_check(
+    input: &str,
+    check: &mut dyn FnMut(u32) -> Result<()>,
+) -> Result<Vec<GlobToken>> {
+    parse_glob_with_budget(
+        input,
+        &mut GlobBudget {
+            steps: 0,
+            check_time: check,
+        },
+    )
+}
+
+#[cfg(test)]
+fn parse_glob(input: &str) -> Result<Vec<GlobToken>> {
+    parse_glob_with_check(input, &mut |_| Ok(()))
 }
 
 /// Merges adjacent equal tokens that both carry a flag, as the upstream
 /// library does (`t+t*` and `t*t+` become `t+`, `t*t*` becomes `t*`).
-fn glob_simplify(tokens: Vec<GlobToken>) -> Vec<GlobToken> {
+fn glob_simplify(tokens: Vec<GlobToken>, budget: &mut GlobBudget) -> Result<Vec<GlobToken>> {
     let mut simple: Vec<GlobToken> = Vec::new();
     for t in tokens {
         if let Some(latest) = simple.last_mut() {
-            if t.flag != GlobFlag::None && latest.flag != GlobFlag::None && t.kind == latest.kind {
+            let equal = if t.flag == GlobFlag::None || latest.flag == GlobFlag::None {
+                false
+            } else {
+                match (&t.kind, &latest.kind) {
+                    (GlobKind::Dot, GlobKind::Dot) => true,
+                    (GlobKind::Char(a), GlobKind::Char(b)) => a == b,
+                    (GlobKind::Set(a), GlobKind::Set(b)) if a.len() == b.len() => {
+                        let mut equal = true;
+                        for (left, right) in a.iter().zip(b) {
+                            budget.tick()?;
+                            if left != right {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        equal
+                    }
+                    _ => false,
+                }
+            };
+            if equal {
                 latest.flag = if t.flag == GlobFlag::Plus || latest.flag == GlobFlag::Plus {
                     GlobFlag::Plus
                 } else {
@@ -364,7 +438,7 @@ fn glob_simplify(tokens: Vec<GlobToken>) -> Vec<GlobToken> {
         }
         simple.push(t);
     }
-    simple
+    Ok(simple)
 }
 
 /// Removes matching unflagged prefixes and suffixes, keeping one token of
@@ -372,15 +446,17 @@ fn glob_simplify(tokens: Vec<GlobToken>) -> Vec<GlobToken> {
 fn glob_trim<'a>(
     g1: &'a [GlobToken],
     g2: &'a [GlobToken],
-) -> Option<(&'a [GlobToken], &'a [GlobToken])> {
+    budget: &mut GlobBudget,
+) -> Result<Option<(&'a [GlobToken], &'a [GlobToken])>> {
     let plain = |t: &GlobToken| t.flag == GlobFlag::None;
     let mut l = 0;
     while let (Some(a), Some(b)) = (g1.get(l), g2.get(l)) {
         if !plain(a) || !plain(b) {
             break;
         }
-        if !a.matches(b) {
-            return None;
+        budget.tick()?;
+        if !a.matches(b, budget)? {
+            return Ok(None);
         }
         l += 1;
     }
@@ -397,8 +473,9 @@ fn glob_trim<'a>(
         if !plain(a) || !plain(b) {
             break;
         }
-        if !a.matches(b) {
-            return None;
+        budget.tick()?;
+        if !a.matches(b, budget)? {
+            return Ok(None);
         }
         r1 -= 1;
         r2 -= 1;
@@ -407,7 +484,9 @@ fn glob_trim<'a>(
         r1 += 1;
         r2 += 1;
     }
-    Some((g1.get(l..(r1 + 1) as usize)?, g2.get(l..(r2 + 1) as usize)?))
+    Ok(g1
+        .get(l..(r1 + 1) as usize)
+        .zip(g2.get(l..(r2 + 1) as usize)))
 }
 
 /// Longest glob (in tokens) `regex.globs_match` accepts. The intersection
@@ -418,6 +497,13 @@ const GLOB_MAX_TOKENS: usize = 256;
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct GlobLimitExceeded(String);
+
+#[cfg(feature = "rvm")]
+impl GlobLimitExceeded {
+    pub(crate) fn interrupted() -> anyhow::Error {
+        Self("regex.globs_match: execution interrupted by VM limit".into()).into()
+    }
+}
 
 /// Work allowed for one `regex.globs_match` call. The search backtracks and
 /// can take exponential time on adversarial globs, so it is cut off here.
@@ -451,7 +537,8 @@ fn glob_intersect_normal(g1: &[GlobToken], g2: &[GlobToken], w: &mut GlobBudget)
     let (mut i, mut j) = (0, 0);
     while let (Some(a), Some(b)) = (g1.get(i), g2.get(j)) {
         if a.flag == GlobFlag::None && b.flag == GlobFlag::None {
-            if !a.matches(b) {
+            w.tick()?;
+            if !a.matches(b, w)? {
                 return Ok(false);
             }
         } else {
@@ -492,7 +579,7 @@ fn glob_intersect_plus(
     let (Some(p), Some(o)) = (plussed.first(), other.first()) else {
         return Ok(false);
     };
-    if !p.matches(o) {
+    if !p.matches(o, w)? {
         return Ok(false);
     }
     // Either the plussed token gobbled up other[0]...
@@ -518,7 +605,7 @@ fn glob_intersect_star(
     for (i, t) in other.iter().enumerate() {
         w.tick()?;
         match next {
-            Some(n) if t.matches(n) => {
+            Some(n) if t.matches(n, w)? => {
                 if glob_intersect_normal(
                     starred.get(1..).unwrap_or(&[]),
                     other.get(i..).unwrap_or(&[]),
@@ -526,12 +613,12 @@ fn glob_intersect_star(
                 )? {
                     return Ok(true);
                 }
-                if !t.matches(star) {
+                if !t.matches(star, w)? {
                     return Ok(false);
                 }
             }
             _ => {
-                if !t.matches(star) {
+                if !t.matches(star, w)? {
                     return Ok(false);
                 }
             }
@@ -540,20 +627,26 @@ fn glob_intersect_star(
     Ok(next.is_none())
 }
 
+#[cfg(test)]
 fn globs_non_empty(
     g1: &[GlobToken],
     g2: &[GlobToken],
     check_time: &mut dyn FnMut(u32) -> Result<()>,
 ) -> Result<bool> {
-    match glob_trim(g1, g2) {
-        Some((a, b)) => glob_intersect_normal(
-            a,
-            b,
-            &mut GlobBudget {
-                steps: 0,
-                check_time,
-            },
-        ),
+    let mut budget = GlobBudget {
+        steps: 0,
+        check_time,
+    };
+    globs_non_empty_with_budget(g1, g2, &mut budget)
+}
+
+fn globs_non_empty_with_budget(
+    g1: &[GlobToken],
+    g2: &[GlobToken],
+    budget: &mut GlobBudget,
+) -> Result<bool> {
+    match glob_trim(g1, g2, budget)? {
+        Some((a, b)) => glob_intersect_normal(a, b, budget),
         None => Ok(false),
     }
 }
@@ -574,8 +667,12 @@ pub(crate) fn globs_match_with_time_check(
     let glob1 = ensure_string(name, &params[0], &args[0])?;
     let glob2 = ensure_string(name, &params[1], &args[1])?;
 
-    let parse = |param: &Ref<Expr>, glob: &str| {
-        parse_glob(glob).map_err(|e| {
+    let mut budget = GlobBudget {
+        steps: 0,
+        check_time,
+    };
+    let mut parse = |param: &Ref<Expr>, glob: &str| {
+        parse_glob_with_budget(glob, &mut budget).map_err(|e| {
             if strict && !crate::interpreter::is_evaluation_limit_error(&e) {
                 anyhow::anyhow!(param.span().error(&e.to_string()))
             } else {
@@ -585,7 +682,11 @@ pub(crate) fn globs_match_with_time_check(
     };
     let a = parse(&params[0], &glob1)?;
     let b = parse(&params[1], &glob2)?;
-    Ok(Value::Bool(globs_non_empty(&a, &b, check_time)?))
+    Ok(Value::Bool(globs_non_empty_with_budget(
+        &a,
+        &b,
+        &mut budget,
+    )?))
 }
 
 fn find_all_string_submatch_n(
@@ -809,9 +910,119 @@ fn regex_template_match(
 
 #[cfg(test)]
 mod sets_overlap_tests {
-    use super::GlobToken;
+    use super::{GlobFlag, GlobKind, GlobToken};
     use crate::alloc::string::ToString as _;
     use crate::{format, vec, Vec};
+
+    #[test]
+    fn glob_simplification_charges_for_comparing_large_sets() {
+        let chars: alloc::string::String = (0..1024_u32)
+            .map(|i| char::from_u32(0x1000 + i * 2).unwrap())
+            .collect();
+        let flagged = format!("[{chars}]*[{chars}]*");
+        let plain = format!("[{chars}]*[{chars}]");
+        let steps = |pattern: &str| {
+            let mut check = |_| Ok(());
+            let mut budget = super::GlobBudget {
+                steps: 0,
+                check_time: &mut check,
+            };
+            super::parse_glob_with_budget(pattern, &mut budget).unwrap();
+            budget.steps
+        };
+        assert!(steps(&flagged) >= steps(&plain) + 1024);
+    }
+
+    #[test]
+    fn glob_parser_polls_limits_during_large_class() {
+        let pattern = format!("[{}]", "a".repeat(4096));
+        let result = super::parse_glob_with_check(&pattern, &mut |_| {
+            Err(anyhow::anyhow!("parser limit polled"))
+        });
+        assert!(result
+            .err()
+            .expect("parser must poll limits")
+            .to_string()
+            .contains("parser limit polled"));
+    }
+
+    #[test]
+    fn glob_normalization_polls_limits() {
+        let pattern = format!("[{}]", "a".repeat(700));
+        let result = super::parse_glob_with_check(&pattern, &mut |_| {
+            Err(anyhow::anyhow!("normalization limit polled"))
+        });
+        assert!(result
+            .err()
+            .expect("normalization must poll limits")
+            .to_string()
+            .contains("normalization limit polled"));
+    }
+
+    #[test]
+    fn glob_sort_polls_limits_and_normalizes_unsorted_ranges() {
+        let ranges: Vec<_> = (0..700_u32).rev().map(|i| (i * 2, i * 2)).collect();
+        let mut fail = |_| Err(anyhow::anyhow!("sorting limit polled"));
+        let mut budget = super::GlobBudget {
+            steps: 0,
+            check_time: &mut fail,
+        };
+        let error = super::glob_normalize(ranges.clone(), &mut budget).unwrap_err();
+        assert!(error.to_string().contains("sorting limit polled"));
+
+        let mut ok = |_| Ok(());
+        let mut budget = super::GlobBudget {
+            steps: 0,
+            check_time: &mut ok,
+        };
+        let normalized = super::glob_normalize(ranges, &mut budget).unwrap();
+        assert_eq!(
+            normalized,
+            (0..700_u32).map(|i| (i * 2, i * 2)).collect::<Vec<_>>()
+        );
+    }
+
+    fn sets_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+        let mut check_time = |_| Ok(());
+        let mut budget = super::GlobBudget {
+            steps: 0,
+            check_time: &mut check_time,
+        };
+        GlobToken::sets_overlap(a, b, &mut budget).unwrap()
+    }
+
+    #[test]
+    fn glob_range_scans_poll_budget_in_trim_and_search() {
+        let ranges: Vec<_> = (0..4096_u32).map(|i| (i * 2, i * 2)).collect();
+        for flag in [GlobFlag::None, GlobFlag::Star] {
+            let left = [GlobToken {
+                kind: GlobKind::Set(ranges.clone()),
+                flag,
+            }];
+            let right = [GlobToken {
+                kind: GlobKind::Set(vec![(8190, 8190)]),
+                flag: GlobFlag::None,
+            }];
+            let result = super::globs_non_empty(&left, &right, &mut |_| {
+                Err(anyhow::anyhow!("range scan budget polled"))
+            });
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("range scan budget polled"));
+        }
+    }
+
+    #[test]
+    fn glob_error_bounds_large_input() {
+        let pattern = format!("]{}", "é".repeat(10_000));
+        let error = super::parse_glob(&pattern)
+            .err()
+            .expect("invalid glob")
+            .to_string();
+        assert!(error.len() < 512, "diagnostic is {} bytes", error.len());
+        assert!(error.contains("pos:1,"));
+    }
 
     #[test]
     fn glob_error_positions_count_unicode_characters() {
@@ -838,12 +1049,8 @@ mod sets_overlap_tests {
             (&[], &[(1, 2)], false),
         ];
         for &(a, b, want) in cases {
-            assert_eq!(GlobToken::sets_overlap(a, b), want, "a={a:?} b={b:?}");
-            assert_eq!(
-                GlobToken::sets_overlap(b, a),
-                want,
-                "swapped a={a:?} b={b:?}"
-            );
+            assert_eq!(sets_overlap(a, b), want, "a={a:?} b={b:?}");
+            assert_eq!(sets_overlap(b, a), want, "swapped a={a:?} b={b:?}");
         }
     }
 
@@ -852,9 +1059,9 @@ mod sets_overlap_tests {
         // 2048 disjoint ranges each; the old nested scan did 4M comparisons here.
         let a: Vec<(u32, u32)> = (0..2_048_u32).map(|i| (i * 4, i * 4)).collect();
         let b: Vec<(u32, u32)> = (0..2_048_u32).map(|i| (i * 4 + 2, i * 4 + 2)).collect();
-        assert!(!GlobToken::sets_overlap(&a, &b));
+        assert!(!sets_overlap(&a, &b));
         let c: Vec<(u32, u32)> = vec![(8001, 8001)];
-        assert!(!GlobToken::sets_overlap(&a, &c));
-        assert!(GlobToken::sets_overlap(&a, &[(8000, 8000), (4, 4)]));
+        assert!(!sets_overlap(&a, &c));
+        assert!(sets_overlap(&a, &[(8000, 8000), (4, 4)]));
     }
 }
