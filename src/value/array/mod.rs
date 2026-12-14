@@ -42,6 +42,12 @@ impl Array {
         self.inner.is_empty()
     }
 
+    /// Number of elements the backing storage can hold without reallocating.
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     #[inline]
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.inner.get(index)
