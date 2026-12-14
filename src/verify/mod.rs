@@ -3,6 +3,8 @@ pub(crate) mod bigint_assumptions;
 #[cfg(verus_keep_ghost)]
 pub(crate) mod bigint_proofs;
 #[cfg(verus_keep_ghost)]
+pub(crate) mod cmp_assumptions;
+#[cfg(verus_keep_ghost)]
 pub(crate) mod f64_assumptions;
 #[cfg(test)]
 mod f64_tests;
@@ -22,6 +24,8 @@ pub(crate) mod slice_assumptions;
 pub(crate) mod str_assumptions;
 #[cfg(verus_keep_ghost)]
 pub(crate) mod utils;
+#[cfg(verus_keep_ghost)]
+pub(crate) mod value_cmp;
 #[cfg(verus_keep_ghost)]
 pub(crate) mod value_proofs;
 #[cfg(verus_keep_ghost)]

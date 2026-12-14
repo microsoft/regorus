@@ -297,40 +297,17 @@ fn array_reverse_contract_regression(mut array: crate::value::Array) {
 
 fn array_sort_contract_regression(mut array: crate::value::Array) {
     let ghost before = array@;
-    let elements = array.as_slice();
-    let ghost before_elements = elements@;
+    let ghost before_elements = array.elements();
     array.sort();
-    let sorted = array.as_slice();
-    assert(super::slice_assumptions::sort_ensures(before_elements, sorted@));
-    assert(exists|positions: Seq<int>|
-        super::slice_assumptions::permutation_ensures(before, array@, positions));
     assert(array@.len() == before.len());
+    assert(array.elements().to_multiset() == before_elements.to_multiset());
+    assert(array@.to_multiset() == before.to_multiset());
+    assert(array@.len() >= 2 ==> super::value_cmp::value_cmp(array@[0], array@[1])
+        != core::cmp::Ordering::Greater);
 
     let mut empty = crate::value::Array::new();
     empty.sort();
     assert(empty@.len() == 0);
-}
-
-fn slice_sort_order_contract_regression() {
-    broadcast use vstd::laws_cmp::group_laws_cmp;
-    let mut numbers = alloc::vec::Vec::new();
-    numbers.push(3u64);
-    numbers.push(1u64);
-    numbers.push(1u64);
-    let ghost before = numbers@;
-    assert(before =~= seq![3u64, 1u64, 1u64]);
-    numbers.as_mut_slice().sort();
-    assert(super::slice_assumptions::sort_ensures(before, numbers@));
-    assert(vstd::laws_cmp::obeys_cmp::<u64>());
-    let ghost positions = choose|positions: Seq<int>|
-        super::slice_assumptions::permutation_ensures(before, numbers@, positions);
-    assert(positions.len() == 3);
-    assert(positions[0] != positions[1]
-        && positions[0] != positions[2]
-        && positions[1] != positions[2]);
-    assert forall|i: int, j: int| 0 <= i < j < numbers@.len() implies
-        numbers@[i] <= numbers@[j] by {}
-    assert(numbers@ =~= seq![1u64, 1u64, 3u64]);
 }
 
 fn nested_container_view_regression(value: Value) -> (result: Value)

@@ -149,14 +149,8 @@ pub open spec fn object_remove(
     )
 }
 
-// BTreeSet/BTreeMap operations are specified in vstd only when the key's
-// executable comparison is modeled. Value::Ord is iterative and remains
-// outside verification, so these wrapper contracts are the narrow boundary.
-pub assume_specification[ ValueSet::len ](value: &ValueSet) -> (result: usize)
-    ensures
-        result == value@.len(),
-;
-
+// Storage mutations and lookups are not yet body-verified. These contracts
+// connect them to the semantic-key model, including integer/float equality.
 pub assume_specification[ ValueSet::is_empty ](value: &ValueSet) -> (result: bool)
     ensures
         result == (value@.len() == 0),
@@ -200,11 +194,6 @@ pub assume_specification[ ValueSet::remove ](
     ensures
         result == set_contains(old(set)@, value@),
         final(set)@ == set_remove(old(set)@, value@),
-;
-
-pub assume_specification[ Object::len ](object: &Object) -> (result: usize)
-    ensures
-        result == object@.len(),
 ;
 
 pub assume_specification<'a>[ Object::get ](

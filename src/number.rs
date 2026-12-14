@@ -1763,10 +1763,7 @@ impl Number {
         match self {
             Number::UInt(v) => v.to_string(),
             Number::Int(v) => v.to_string(),
-            Number::BigInt(v) => {
-                proof! { axiom_bigint_rc_display_req(v); }
-                v.to_string()
-            }
+            Number::BigInt(v) => v.to_string(),
             Number::Float(f) => {
                 if f.is_nan() {
                     "NaN".to_string()

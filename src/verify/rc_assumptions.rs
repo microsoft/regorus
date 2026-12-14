@@ -14,25 +14,14 @@ pub trait ExCloneToUninit {
     type ExternalTraitSpecificationFor: CloneToUninit;
 }
 
-#[verifier::external_trait_specification]
-pub trait ExAllocatorClone: core::alloc::Allocator + Clone {
-    type ExternalTraitSpecificationFor: AllocatorClone;
-}
-
-// A local Clone declaration lets the specifications below import Rc/Arc's
-// allocator-generic impls, needed to check AllocatorClone's supertraits.
-#[verifier::external_trait_specification]
-pub trait ExClone: Sized {
-    type ExternalTraitSpecificationFor: Clone;
-}
-
-pub assume_specification<T: ?Sized, A: AllocatorClone>[
-    <alloc::rc::Rc<T, A> as Clone>::clone
-](value: &alloc::rc::Rc<T, A>) -> alloc::rc::Rc<T, A>;
-
-pub assume_specification<T: ?Sized, A: AllocatorClone>[
-    <alloc::sync::Arc<T, A> as Clone>::clone
-](value: &alloc::sync::Arc<T, A>) -> alloc::sync::Arc<T, A>;
+// vstd does not specify ptr_eq. Sharing an allocation implies equal payloads;
+// the converse is not required (equal values may have separate allocations).
+pub assume_specification<T: ?Sized, A: core::alloc::Allocator>[
+    Rc::<T, A>::ptr_eq
+](a: &Rc<T, A>, b: &Rc<T, A>) -> (result: bool)
+    ensures
+        result ==> &**a == &**b,
+;
 
 // make_mut also accepts unsized CloneToUninit types. For sized Clone types,
 // its copy-on-write result follows Clone's contract or retains the original.

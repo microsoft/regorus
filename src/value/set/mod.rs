@@ -12,10 +12,18 @@ use core::fmt;
 use core::ops::Bound;
 
 use crate::value::Value;
-use vstd::prelude::{verus_spec, verus_verify};
+use vstd::prelude::{proof, verus_spec, verus_verify};
 
 #[cfg(verus_keep_ghost)]
+use crate::verify::value_cmp::*;
+#[cfg(verus_keep_ghost)]
+use crate::verify::value_specs::ValueView;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::OrdSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 #[allow(unused_imports)] // surface for downstream PRs
 pub use iter::{IntoIter, Iter};
@@ -46,6 +54,12 @@ pub struct Set {
 verus! {
 
 impl Set {
+    // Unverified constructors and mutations are trusted to preserve this storage invariant.
+    #[verifier::type_invariant]
+    pub(crate) closed spec fn inv(&self) -> bool {
+        vstd::std_specs::btree::btree_set_inv(&self.inner)
+    }
+
     pub(crate) closed spec fn deep_view(&self) -> crate::verify::value_specs::SetView
         decreases *self,
     {
@@ -57,6 +71,76 @@ impl Set {
             },
         )
     }
+
+    proof fn lemma_len(&self)
+        requires
+            self.inv(),
+        ensures
+            self@.len() == self.inner@.len(),
+            (canon(ValueView::Set(self@))->Set_0).len() == self@.len(),
+    {
+        let source = self.inner@;
+        let view = |value: Value| if source.contains(value) { value@ } else { arbitrary() };
+        let key = |value: ValueView| canon(value);
+        assert(source.injective_on(|value: Value| key(view(value)))) by {
+            assert forall|a: Value, b: Value|
+                source.contains(a) && source.contains(b)
+                    && #[trigger] key(view(a)) == #[trigger] key(view(b)) implies a == b by {
+                lemma_canon_cmp_refl(canon(a@));
+            }
+        }
+        lemma_injective_map(source, view, key);
+        assert(self@ == source.map(view));
+        lemma_canon_set_len(self@);
+    }
+
+    proof fn lemma_sorted_enumerations(&self)
+        ensures
+            forall|values: Seq<&Value>|
+                values.unref().to_set() == self.inner@
+                    && vstd::std_specs::btree::increasing_seq(values) ==>
+                    canon(ValueView::Set(self@)) == CanonView::Set(#[trigger] canon_values(values))
+                        && values.len() == self@.len(),
+    {
+        reveal(canon_values);
+        lemma_value_obeys_cmp();
+        broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+        assert(vstd::laws_cmp::obeys_cmp::<&Value>());
+        assert forall|values: Seq<&Value>|
+            values.unref().to_set() == self.inner@
+                && vstd::std_specs::btree::increasing_seq(values) implies
+                canon(ValueView::Set(self@)) == CanonView::Set(#[trigger] canon_values(values))
+                    && values.len() == self@.len() by {
+            vstd::std_specs::btree::axiom_increasing_seq_meaning(values);
+            assert(canon_sorted(canon_values(values))) by {
+                reveal(canon_sorted);
+                assert forall|i: int, j: int| 0 <= i < j < values.len() implies
+                    canon_cmp(#[trigger] canon_values(values)[i], #[trigger] canon_values(values)[j])
+                        == Ordering::Less by {
+                    assert(<&Value as OrdSpec>::cmp_spec(&values[i], &values[j]) == Ordering::Less);
+                }
+            }
+            let views = values.map_values(|value: &Value| value@);
+            assert(views.to_set() =~= self@) by {
+                assert forall|view: ValueView|
+                    #[trigger] views.to_set().contains(view) <==> self@.contains(view) by {
+                    if views.to_set().contains(view) {
+                        let i = choose|i: int| 0 <= i < views.len() && views[i] == view;
+                        assert(values.unref()[i] == *values[i]);
+                        assert(self.inner@.contains(*values[i]));
+                    }
+                    if self@.contains(view) {
+                        let value = choose|value: Value|
+                            self.inner@.contains(value) && value@ == view;
+                        let i = choose|i: int|
+                            0 <= i < values.len() && values.unref()[i] == value;
+                        assert(views[i] == view);
+                    }
+                }
+            }
+            lemma_canon_set(self@, values);
+        }
+    }
 }
 
 impl View for Set {
@@ -64,6 +148,29 @@ impl View for Set {
 
     open(crate) spec fn view(&self) -> Self::V {
         self.deep_view()
+    }
+}
+
+impl<'a> vstd::std_specs::iter::IteratorSpecImpl for Iter<'a> {
+    closed spec fn obeys_prophetic_iter_laws(&self) -> bool {
+        vstd::std_specs::iter::IteratorSpec::obeys_prophetic_iter_laws(&self.inner)
+    }
+
+    closed spec fn remaining(&self) -> Seq<Self::Item> {
+        vstd::std_specs::iter::IteratorSpec::remaining(&self.inner)
+    }
+
+    #[verifier::prophetic]
+    closed spec fn produces(&self) -> Seq<bool> {
+        vstd::std_specs::iter::IteratorSpec::produces(&self.inner)
+    }
+
+    closed spec fn decrease(&self) -> Option<nat> {
+        vstd::std_specs::iter::IteratorSpec::decrease(&self.inner)
+    }
+
+    closed spec fn peek(&self, index: int) -> Option<Self::Item> {
+        vstd::std_specs::iter::IteratorSpec::peek(&self.inner, index)
     }
 }
 
@@ -94,7 +201,22 @@ impl Set {
 
 impl Set {
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result == self@.len(),
+            (canon(ValueView::Set(self@))->Set_0).len() == result,
+    )]
     pub fn len(&self) -> usize {
+        proof! {
+            use_type_invariant(self);
+            self.lemma_len();
+            lemma_value_obeys_cmp();
+            broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning;
+            assert(vstd::std_specs::btree::key_obeys_cmp_spec::<Value>());
+            assert(vstd::std_specs::btree::btree_set_wf(&self.inner));
+            vstd::std_specs::btree::axiom_spec_btree_set_len(&self.inner);
+        }
         self.inner.len()
     }
 
@@ -142,7 +264,24 @@ impl Set {
     ///
     /// Use this for serialization, snapshots, hashing, `Debug`, etc.
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result.obeys_prophetic_iter_laws(),
+            result.decrease() is Some,
+            result.remaining().len() == self@.len(),
+            canon(ValueView::Set(self@)) == CanonView::Set(canon_values(result.remaining())),
+    )]
     pub fn iter_sorted(&self) -> Iter<'_> {
+        proof! {
+            use_type_invariant(self);
+            self.lemma_sorted_enumerations();
+            self.lemma_len();
+            lemma_value_obeys_cmp();
+            broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning;
+            assert(vstd::std_specs::btree::key_obeys_cmp_spec::<Value>());
+            assert(vstd::std_specs::btree::btree_set_wf(&self.inner));
+        }
         // BTree backend iterates sorted natively.
         Iter {
             inner: self.inner.iter(),

@@ -15,6 +15,10 @@ use crate::value::Value;
 use vstd::prelude::{proof, verus_spec, verus_verify};
 
 #[cfg(verus_keep_ghost)]
+use crate::verify::value_cmp::{canon, canon_values, CanonView};
+#[cfg(verus_keep_ghost)]
+use crate::verify::value_specs::ValueView;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 pub use iter::{ArrayIntoIter, ArrayIter, ArrayIterMut};
@@ -144,8 +148,23 @@ impl Array {
     #[verus_spec(result =>
         ensures
             result@ == self@,
+            result.remaining().len() == self@.len(),
+            forall|i: int| #![trigger result.remaining()[i]]
+                0 <= i < self@.len() ==> result.remaining()[i]@ == self@[i],
+            result.obeys_prophetic_iter_laws(),
+            result.decrease() is Some,
+            canon(ValueView::Array(self@)) == CanonView::Array(canon_values(result.remaining())),
     )]
     pub fn iter(&self) -> ArrayIter<'_> {
+        proof! {
+            assert forall|values: Seq<&Value>|
+                values.len() == self@.len()
+                    && (forall|i: int| 0 <= i < self@.len() ==> #[trigger] values[i]@ == self@[i])
+                implies canon(ValueView::Array(self@))
+                    == CanonView::Array(#[trigger] canon_values(values)) by {
+                crate::verify::value_cmp::lemma_canon_array(self@, values);
+            }
+        }
         ArrayIter {
             inner: self.inner.iter(),
         }
@@ -252,18 +271,28 @@ impl Array {
     #[inline]
     #[verus_spec(
         ensures
-            crate::verify::slice_assumptions::sort_ensures(
-                old(self).elements(), final(self).elements(),
-            ),
-            exists|positions: Seq<int>| crate::verify::slice_assumptions::permutation_ensures(
-                old(self)@, final(self)@, positions,
-            ),
+            final(self)@.len() == old(self)@.len(),
+            final(self).elements().to_multiset() == old(self).elements().to_multiset(),
+            final(self)@.to_multiset() == old(self)@.to_multiset(),
+            forall|i: int, j: int| #![trigger final(self)@[i], final(self)@[j]]
+                0 <= i < j < final(self)@.len() ==> crate::verify::value_cmp::value_cmp(
+                    final(self)@[i], final(self)@[j],
+                ) != Ordering::Greater,
     )]
     pub fn sort(&mut self) {
         proof! {
-            lemma_array_sort_preserves_views();
+            crate::verify::value_cmp::lemma_value_obeys_cmp();
         }
         self.inner.as_mut_slice().sort();
+        proof! {
+            lemma_array_view_map_values(*old(self));
+            lemma_array_view_map_values(*self);
+            lemma_map_values_to_multiset(
+                old(self).elements(),
+                self.elements(),
+                |v: Value| crate::verify::value_specs::value_view(v),
+            );
+        }
     }
 
     #[inline]

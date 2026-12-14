@@ -20,12 +20,10 @@ use vstd::prelude::*;
 verus! {
 
 use core::cmp::Ordering;
-use crate::Rc;
 use num_bigint::BigInt;
 use vstd::arithmetic::div_mod::{rust_div, rust_rem};
 use vstd::arithmetic::power2::pow2;
 use vstd::std_specs::cmp::OrdSpec;
-use vstd::std_specs::fmt::DisplaySpec;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
@@ -185,11 +183,6 @@ pub axiom fn axiom_bigint_obeys_div_rem_spec()
         forall|lhs: &BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
             <&BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::rem_spec(lhs, rhs)@
                 == rust_rem((*lhs)@, (*rhs)@),
-;
-
-pub axiom fn axiom_bigint_rc_display_req(value: &Rc<BigInt>)
-    ensures
-        forall|formatter: &core::fmt::Formatter<'_>| value.fmt_req(formatter),
 ;
 
 /// Bitwise AND
@@ -662,6 +655,7 @@ pub trait ExToPrimitive {
     ;
 }
 
+#[verifier::assume_external_impl]
 impl ToPrimitiveSpecImpl for BigInt {
     open spec fn obeys_to_primitive_spec() -> bool
     {

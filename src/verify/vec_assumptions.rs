@@ -35,6 +35,7 @@ pub assume_specification<T, A: Allocator, I: IntoIterator<Item = T>>[
         extend_ensures(old(vec)@, final(vec)@, iter),
 ;
 
+#[verifier::prophetic]
 pub open spec fn retain_requires<T, F: FnMut(&T) -> bool>(
     before: Seq<T>,
     predicate: F,
@@ -43,6 +44,7 @@ pub open spec fn retain_requires<T, F: FnMut(&T) -> bool>(
         0 <= i < before.len() ==> predicate.requires((&before[i],))
 }
 
+#[verifier::prophetic]
 pub open spec fn retain_ensures<T, F: FnMut(&T) -> bool>(
     before: Seq<T>,
     after: Seq<T>,

@@ -40,24 +40,54 @@ impl View for ArrayCursor {
     }
 }
 
-proof fn lemma_array_sort_preserves_views()
+proof fn lemma_array_view_map_values(array: Array)
     ensures
-        forall|before: Array, after: Array| #![trigger
-            crate::verify::slice_assumptions::sort_ensures(before.inner@, after.inner@)
-        ] crate::verify::slice_assumptions::sort_ensures(before.inner@, after.inner@) ==>
-            exists|positions: Seq<int>| crate::verify::slice_assumptions::permutation_ensures(
-                before@, after@, positions,
-            ),
+        array@ == array.inner@.map_values(
+            |v: Value| crate::verify::value_specs::value_view(v),
+        ),
 {
-    use crate::verify::slice_assumptions::permutation_ensures;
-    assert forall|before: Array, after: Array| #![trigger
-        crate::verify::slice_assumptions::sort_ensures(before.inner@, after.inner@)
-    ] crate::verify::slice_assumptions::sort_ensures(before.inner@, after.inner@) implies
-        exists|positions: Seq<int>| permutation_ensures(before@, after@, positions)
-    by {
-        let positions = choose|positions: Seq<int>|
-            permutation_ensures(before.inner@, after.inner@, positions);
-        assert(permutation_ensures(before@, after@, positions));
+    assert(array@ =~= array.inner@.map_values(
+        |v: Value| crate::verify::value_specs::value_view(v),
+    ));
+}
+
+// Mapping both sides of a permutation yields a permutation.
+proof fn lemma_map_values_to_multiset<A, B>(s: Seq<A>, t: Seq<A>, f: spec_fn(A) -> B)
+    requires
+        s.to_multiset() == t.to_multiset(),
+    ensures
+        s.map_values(f).to_multiset() == t.map_values(f).to_multiset(),
+    decreases s.len(),
+{
+    use vstd::seq_lib::{to_multiset_build, to_multiset_contains, to_multiset_len, to_multiset_remove};
+    broadcast use vstd::multiset::group_multiset_axioms;
+
+    if s.len() == 0 {
+        to_multiset_len(s);
+        to_multiset_len(t);
+        assert(s.map_values(f) =~= t.map_values(f));
+    } else {
+        let x = s.last();
+        let s1 = s.drop_last();
+        assert(s =~= s1.push(x));
+        to_multiset_build(s1, x);
+        to_multiset_contains(t, x);
+        let j = choose|j: int| 0 <= j < t.len() && t[j] == x;
+        let t1 = t.remove(j);
+        to_multiset_remove(t, j);
+        assert(s1.to_multiset() =~= t1.to_multiset());
+        lemma_map_values_to_multiset(s1, t1, f);
+        let fs = s.map_values(f);
+        let ft = t.map_values(f);
+        assert(fs =~= s1.map_values(f).push(f(x)));
+        to_multiset_build(s1.map_values(f), f(x));
+        assert(ft.remove(j) =~= t1.map_values(f));
+        to_multiset_remove(ft, j);
+        to_multiset_contains(ft, f(x));
+        assert(ft.contains(f(x))) by {
+            assert(ft[j] == f(x));
+        }
+        assert(fs.to_multiset() =~= ft.to_multiset());
     }
 }
 
