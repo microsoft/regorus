@@ -956,7 +956,7 @@ impl RegoVM {
 
     #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
     #[allow(clippy::unused_self)]
-    pub(super) fn apply_memory_budget_precedence(&mut self, err: VmError) -> VmError {
+    pub(super) const fn apply_memory_budget_precedence(&mut self, err: VmError) -> VmError {
         err
     }
 
