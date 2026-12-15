@@ -209,19 +209,13 @@ enum CompareFrame<'a> {
 #[cfg(verus_keep_ghost)]
 include!("../verify/value_compare.rs");
 
-// Verus cannot translate the zero-arm Infallible match; the traversal itself is verified below.
-#[verus_verify(external_body)]
+#[verus_verify]
 #[verus_spec(result =>
     ensures
         comparison_result(frame_order(frame_model(first)), result, equality),
 )]
 fn compare_values(first: CompareFrame<'_>, equality: Option<bool>) -> core::cmp::Ordering {
-    match compare_frames(first, equality, &mut || {
-        Ok::<(), core::convert::Infallible>(())
-    }) {
-        Ok(order) => order,
-        Err(never) => match never {},
-    }
+    compare_frames_infallible(first, equality)
 }
 
 #[cfg(feature = "rvm")]
@@ -254,6 +248,7 @@ pub(crate) fn compare_unchecked(
     ensures
         result matches Ok(order) ==>
             comparison_result(value_cmp(left@, right@), order, Some(equality)),
+        checkpoint_infallible(*old(checkpoint)) ==> result is Ok,
 )]
 pub(crate) fn compare_checked<E>(
     left: &Value,
@@ -275,6 +270,7 @@ pub(crate) fn compare_checked<E>(
     ensures
         result matches Ok(order) ==>
             comparison_result(frame_order(frame_model(first)), order, equality),
+        checkpoint_infallible(*old(checkpoint)) ==> result is Ok,
 )]
 fn compare_frames<E>(
     first: CompareFrame<'_>,
@@ -543,6 +539,276 @@ fn compare_frames<E>(
         }
     }
     Ok(Ordering::Equal)
+}
+
+// The same as `compare_frames`, but without a checkpoint; keep the two in sync.
+#[verus_verify]
+#[verus_spec(result =>
+    ensures
+        comparison_result(frame_order(frame_model(first)), result, equality),
+)]
+fn compare_frames_infallible(
+    first: CompareFrame<'_>,
+    equality: Option<bool>,
+) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    proof_decl! {
+        let ghost expected = frame_order(frame_model(first));
+        let ghost mut modeled = seq![frame_model(first)];
+        let ghost mut raw_pending = Seq::<CompareFrame<'_>>::empty();
+    }
+    proof! {
+        lemma_pending_model(Seq::empty());
+        lemma_stack_empty(Seq::empty());
+        lemma_stack_push(Seq::empty(), frame_model(first));
+    }
+    let mut pending = Vec::new();
+    let mut current = Some(first);
+    // A `match` rather than `current.take().or_else(|| pending.pop())`: vstd has no
+    // specification for `Option::or_else`, and Verus does not support closures that mutably
+    // capture `pending`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            modeled == comparison_stack(pending@, current),
+            pending@ == raw_pending,
+            pending_model(pending@).len() == pending@.len(),
+            stack_order(modeled) == expected,
+            modeled.len() == 0 ==> expected == Ordering::Equal,
+            expected == frame_order(frame_model(first)),
+        ensures expected == Ordering::Equal,
+        decreases stack_size(modeled),
+    ))]
+    while let Some(frame) = match current.take() {
+        None => pending.pop(),
+        frame => frame,
+    } {
+        proof_decl! {
+            let ghost before = modeled;
+            let ghost raw_rest = pending@;
+            let ghost rest = pending_model(pending@);
+            let ghost popped = frame;
+            let ghost this = frame_model(frame);
+        }
+        proof! {
+            assert(modeled == rest.push(this)) by {
+                if raw_pending.len() > 0 {
+                    lemma_pending_pop(raw_pending);
+                }
+            }
+            lemma_pending_model(raw_rest);
+            lemma_popped_steps(raw_rest, popped, equality);
+        }
+        let order = match frame {
+            CompareFrame::Value(a, b) => match (a, b) {
+                (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => {
+                    Ordering::Equal
+                }
+                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                (Value::Number(a), Value::Number(b)) => a.cmp(b),
+                (Value::String(a), Value::String(b)) => {
+                    if equality.is_none() {
+                        proof! {
+                            lemma_string_step(raw_rest, popped, equality);
+                        }
+                        a.cmp(b)
+                    } else if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        proof_decl! {
+                            let ghost sa = a.spec_bytes();
+                            let ghost sb = b.spec_bytes();
+                        }
+                        proof! {
+                            lemma_string_frame(popped);
+                        }
+                        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                            invariant
+                                sa.len() <= usize::MAX,
+                                sb.len() <= usize::MAX,
+                                iter.seq().len() == byte_chunk_pairs(sa, sb),
+                                forall|i: int| #![trigger iter.seq()[i]]
+                                    0 <= i < iter.seq().len() ==>
+                                        iter.seq()[i].0@ == byte_chunk(sa, i)
+                                            && iter.seq()[i].1@ == byte_chunk(sb, i),
+                                sa.take(byte_prefix_len(sa, iter.index()))
+                                    == sb.take(byte_prefix_len(sb, iter.index())),
+                                string_frame_order(this, sa, sb),
+                                modeled == rest.push(this),
+                                stack_order(modeled) == expected,
+                                expected == frame_order(frame_model(first)),
+                        ))]
+                        for (a, b) in a.as_bytes().chunks(256).zip(b.as_bytes().chunks(256)) {
+                            proof! {
+                                crate::verify::slice_assumptions::axiom_slice_u8_cmp();
+                                let i = iter.index();
+                                assert(a@ == byte_chunk(sa, i) && b@ == byte_chunk(sb, i));
+                            }
+                            let order = a.cmp(b);
+                            if !order.is_eq() {
+                                proof! {
+                                    let i = iter.index();
+                                    let prefix = 256 * i;
+                                    assert(byte_prefix_len(sa, i) == prefix);
+                                    assert(byte_prefix_len(sb, i) == prefix);
+                                    lemma_bytes_cmp_skip(sa, sb, prefix);
+                                    assert(byte_chunk(sa, i)
+                                        =~= sa.skip(prefix).take(min_len(sa.skip(prefix), 256)));
+                                    assert(byte_chunk(sb, i)
+                                        =~= sb.skip(prefix).take(min_len(sb.skip(prefix), 256)));
+                                    lemma_bytes_cmp_take(sa.skip(prefix), sb.skip(prefix), 256);
+                                    reveal(string_frame_order);
+                                    lemma_stack_atomic(rest, this, order, equality);
+                                }
+                                return order;
+                            }
+                            proof! {
+                                let i = iter.index();
+                                lemma_bytes_cmp_equal(byte_chunk(sa, i), byte_chunk(sb, i));
+                                assert(sa.take(byte_prefix_len(sa, i + 1))
+                                    =~= sa.take(byte_prefix_len(sa, i)) + byte_chunk(sa, i));
+                                assert(sb.take(byte_prefix_len(sb, i + 1))
+                                    =~= sb.take(byte_prefix_len(sb, i)) + byte_chunk(sb, i));
+                            }
+                        }
+                        proof! {
+                            lemma_string_tail_step(raw_rest, popped, equality);
+                        }
+                        a.len().cmp(&b.len())
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Array(a.iter(), b.iter()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                (Value::Set(a), Value::Set(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Set(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Object(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                _ => value_rank(a).cmp(&value_rank(b)),
+            },
+            CompareFrame::Array(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Array(a, b);
+                    }
+                    pending.push(CompareFrame::Array(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Set(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Set(a, b);
+                    }
+                    pending.push(CompareFrame::Set(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Object(mut a, mut b) => match (a.next(), b.next()) {
+                (Some((ak, av)), Some((bk, bv))) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Object(a, b);
+                    }
+                    pending.push(CompareFrame::Object(a, b));
+                    pending.push(CompareFrame::Value(av, bv));
+                    pending.push(CompareFrame::Value(ak, bk));
+                    proof! {
+                        lemma_advance_entries(
+                            raw_rest, popped, tail, ak, av, bk, bv, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+        };
+        proof! {
+            lemma_step(rest.push(this), pending@, order, equality);
+            lemma_pending_model(pending@);
+        }
+        if order != Ordering::Equal {
+            return order;
+        }
+        proof! {
+            raw_pending = pending@;
+            modeled = pending_model(pending@);
+            if modeled.len() == 0 {
+                lemma_stack_empty(modeled);
+            }
+        }
+    }
+    Ordering::Equal
 }
 
 pub(crate) struct ValueSummary<'a>(&'a Value);

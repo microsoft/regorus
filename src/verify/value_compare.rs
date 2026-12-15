@@ -161,11 +161,21 @@ pub(crate) open spec fn comparison_result(
     }
 }
 
+// Both predicates quantify over every closure state: Verus does not model a call through
+// `&mut impl FnMut` as changing the closure, but at runtime the state may change between calls.
 #[verifier::prophetic]
 pub(crate) open spec fn checkpoint_callable<E, F: FnMut() -> core::result::Result<(), E>>(
     callback: F,
 ) -> bool {
     forall|state: F| #[trigger] call_requires(state, ())
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn checkpoint_infallible<E, F: FnMut() -> core::result::Result<(), E>>(
+    callback: F,
+) -> bool {
+    forall|state: F, result: core::result::Result<(), E>|
+        #[trigger] call_ensures(state, (), result) ==> result is Ok
 }
 
 spec fn canon_size(value: CanonView) -> nat
