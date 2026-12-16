@@ -21,7 +21,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     env:
-      VERUS_REV: afca7254c0a3b6bada83c3785cde45a58fb85a48
+      VERUS_REV: 545a5aea3e84d14f6f63f0e94a272373dbf84d51
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
