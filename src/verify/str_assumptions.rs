@@ -12,7 +12,10 @@ use super::value_cmp::bytes_cmp;
 use vstd::std_specs::cmp::OrdSpec;
 use vstd::string::StringSliceAdditionalSpecFns;
 
-// Rust orders str by UTF-8 bytes; vstd leaves its OrdSpec uninterpreted.
+// vstd leaves str's OrdSpec uninterpreted. Rust documents that "Strings are ordered
+// lexicographically by their byte values", and implements `str::cmp` as
+// `self.as_bytes().cmp(other.as_bytes())`:
+// https://doc.rust-lang.org/std/primitive.str.html#impl-Ord-for-str
 pub axiom fn axiom_str_cmp()
     ensures
         <str as OrdSpec>::obeys_cmp_spec(),

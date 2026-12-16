@@ -263,6 +263,7 @@ pub(crate) fn compare_checked<E>(
     compare_frames(CompareFrame::Value(left, right), Some(equality), checkpoint)
 }
 
+#[cfg(feature = "rvm")]
 #[verus_verify]
 #[verus_spec(result =>
     requires
