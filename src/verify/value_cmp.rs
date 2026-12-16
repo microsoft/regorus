@@ -1133,4 +1133,49 @@ pub proof fn lemma_value_obeys_cmp()
     }
 }
 
+// What vstd's `BTreeSet`/`BTreeMap` specs need to know about `Value` keys, stated without
+// `Value: Ord`. Verus rejects proofs reachable from `compare_values` that use `Value: Ord`,
+// since `Value`'s `Ord` impl calls `compare_values` and `decreases` can't break a cycle
+// through a trait impl. So `Set` and `Object` carry these facts in their type invariants.
+// They hold unconditionally (`lemma_value_btree_key_laws`), so this adds no trust.
+pub open spec fn value_btree_key_laws() -> bool {
+    &&& vstd::std_specs::btree::key_obeys_cmp_spec::<Value>()
+    &&& forall|keys: Seq<Value>|
+        #[trigger] vstd::std_specs::btree::increasing_seq(keys) ==> forall|i: int, j: int|
+            #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() ==> value_cmp(keys[i]@, keys[j]@) == Ordering::Less
+    &&& forall|keys: Seq<&Value>|
+        #[trigger] vstd::std_specs::btree::increasing_seq(keys) ==> forall|i: int, j: int|
+            #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() ==> value_cmp(keys[i]@, keys[j]@) == Ordering::Less
+}
+
+pub proof fn lemma_value_btree_key_laws()
+    ensures
+        value_btree_key_laws(),
+{
+    lemma_value_obeys_cmp();
+    broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning;
+    broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+    assert(vstd::laws_cmp::obeys_cmp::<&Value>());
+    assert forall|keys: Seq<Value>| #[trigger] vstd::std_specs::btree::increasing_seq(keys) implies
+        forall|i: int, j: int| #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() ==> value_cmp(keys[i]@, keys[j]@) == Ordering::Less by {
+        vstd::std_specs::btree::axiom_increasing_seq_meaning(keys);
+        assert forall|i: int, j: int| #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() implies value_cmp(keys[i]@, keys[j]@) == Ordering::Less by {
+            assert(keys[i].cmp_spec(&keys[j]) == Ordering::Less);
+        }
+    }
+    assert forall|keys: Seq<&Value>| #[trigger] vstd::std_specs::btree::increasing_seq(keys) implies
+        forall|i: int, j: int| #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() ==> value_cmp(keys[i]@, keys[j]@) == Ordering::Less by {
+        vstd::std_specs::btree::axiom_increasing_seq_meaning(keys);
+        assert forall|i: int, j: int| #![trigger keys[i], keys[j]]
+            0 <= i < j < keys.len() implies value_cmp(keys[i]@, keys[j]@) == Ordering::Less by {
+            assert(<&Value as OrdSpec>::cmp_spec(&keys[i], &keys[j]) == Ordering::Less);
+        }
+    }
+}
+
 } // verus!

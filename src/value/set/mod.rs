@@ -21,8 +21,6 @@ use crate::verify::value_specs::ValueView;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::cmp::OrdSpec;
-#[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
 #[allow(unused_imports)] // surface for downstream PRs
@@ -55,9 +53,18 @@ verus! {
 
 impl Set {
     // Unverified constructors and mutations are trusted to preserve this storage invariant.
+    // It is `btree_set_inv` with `cmp_spec` unfolded, plus `value_btree_key_laws`, to avoid
+    // depending on `Value: Ord`.
     #[verifier::type_invariant]
     pub(crate) closed spec fn inv(&self) -> bool {
-        vstd::std_specs::btree::btree_set_inv(&self.inner)
+        &&& value_btree_key_laws()
+        &&& vstd::std_specs::btree::btree_set_wf(&self.inner)
+        &&& forall|k1: Value, k2: Value|
+            {
+                &&& #[trigger] self.inner@.contains(k1)
+                &&& #[trigger] self.inner@.contains(k2)
+                &&& k1 != k2
+            } ==> value_cmp(k1@, k2@) != Ordering::Equal
     }
 
     pub(crate) closed spec fn deep_view(&self) -> crate::verify::value_specs::SetView
@@ -95,29 +102,31 @@ impl Set {
     }
 
     proof fn lemma_sorted_enumerations(&self)
+        requires
+            self.inv(),
         ensures
             forall|values: Seq<&Value>|
+                #![trigger canon_values(values)]
+                #![trigger vstd::std_specs::btree::increasing_seq(values)]
                 values.unref().to_set() == self.inner@
                     && vstd::std_specs::btree::increasing_seq(values) ==>
-                    canon(ValueView::Set(self@)) == CanonView::Set(#[trigger] canon_values(values))
+                    canon(ValueView::Set(self@)) == CanonView::Set(canon_values(values))
                         && values.len() == self@.len(),
     {
         reveal(canon_values);
-        lemma_value_obeys_cmp();
-        broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
-        assert(vstd::laws_cmp::obeys_cmp::<&Value>());
         assert forall|values: Seq<&Value>|
+            #![trigger canon_values(values)]
+            #![trigger vstd::std_specs::btree::increasing_seq(values)]
             values.unref().to_set() == self.inner@
                 && vstd::std_specs::btree::increasing_seq(values) implies
-                canon(ValueView::Set(self@)) == CanonView::Set(#[trigger] canon_values(values))
+                canon(ValueView::Set(self@)) == CanonView::Set(canon_values(values))
                     && values.len() == self@.len() by {
-            vstd::std_specs::btree::axiom_increasing_seq_meaning(values);
             assert(canon_sorted(canon_values(values))) by {
                 reveal(canon_sorted);
                 assert forall|i: int, j: int| 0 <= i < j < values.len() implies
                     canon_cmp(#[trigger] canon_values(values)[i], #[trigger] canon_values(values)[j])
                         == Ordering::Less by {
-                    assert(<&Value as OrdSpec>::cmp_spec(&values[i], &values[j]) == Ordering::Less);
+                    assert(value_cmp(values[i]@, values[j]@) == Ordering::Less);
                 }
             }
             let views = values.map_values(|value: &Value| value@);
@@ -193,6 +202,9 @@ impl Set {
             result@ == vstd::set::Set::empty(),
     )]
     pub const fn new() -> Self {
+        proof! {
+            lemma_value_btree_key_laws();
+        }
         Self {
             inner: BTreeSet::new(),
         }
@@ -211,10 +223,6 @@ impl Set {
         proof! {
             use_type_invariant(self);
             self.lemma_len();
-            lemma_value_obeys_cmp();
-            broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning;
-            assert(vstd::std_specs::btree::key_obeys_cmp_spec::<Value>());
-            assert(vstd::std_specs::btree::btree_set_wf(&self.inner));
             vstd::std_specs::btree::axiom_spec_btree_set_len(&self.inner);
         }
         self.inner.len()
@@ -277,10 +285,6 @@ impl Set {
             use_type_invariant(self);
             self.lemma_sorted_enumerations();
             self.lemma_len();
-            lemma_value_obeys_cmp();
-            broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning;
-            assert(vstd::std_specs::btree::key_obeys_cmp_spec::<Value>());
-            assert(vstd::std_specs::btree::btree_set_wf(&self.inner));
         }
         // BTree backend iterates sorted natively.
         Iter {
