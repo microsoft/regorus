@@ -255,47 +255,50 @@ impl RegoVM {
             .explain_enabled()
             .then(|| (key_value.clone(), value_to_add.clone()));
         let result_reg = comprehension_context.result_reg;
-        // Take ownership of the result register so Rc refcount stays at 1,
-        // allowing Rc::make_mut to mutate in-place instead of deep-cloning.
-        let mut current_result = self.take_register(result_reg)?;
+        if value_to_add != Value::Undefined
+            && key_value
+                .as_ref()
+                .is_none_or(|key| key != &Value::Undefined)
+        {
+            // Take ownership of the result register so Rc refcount stays at 1,
+            // allowing Rc::make_mut to mutate in-place instead of deep-cloning.
+            let mut current_result = self.take_register(result_reg)?;
 
-        match (&comprehension_context.mode, &mut current_result) {
-            (&ComprehensionMode::Set, &mut Value::Set(ref mut set)) => {
-                if !matches!(value_to_add, Value::Undefined) {
-                    crate::Rc::make_mut(set).insert(value_to_add);
+            match (&comprehension_context.mode, &mut current_result) {
+                (&ComprehensionMode::Set, &mut Value::Set(ref mut set)) => {
+                    if !matches!(value_to_add, Value::Undefined) {
+                        crate::Rc::make_mut(set).insert(value_to_add);
+                    }
                 }
-            }
-            (&ComprehensionMode::Array, &mut Value::Array(ref mut arr)) => {
-                if !matches!(value_to_add, Value::Undefined) {
+                (&ComprehensionMode::Array, &mut Value::Array(ref mut arr)) => {
                     crate::Rc::make_mut(arr).push(value_to_add);
                 }
-            }
-            (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
-                if let Some(key) = key_value {
-                    if key != Value::Undefined && value_to_add != Value::Undefined {
+                (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
+                    if let Some(key) = key_value {
                         crate::Rc::make_mut(obj).insert(key, value_to_add);
+                    } else {
+                        self.set_register(result_reg, current_result)?;
+                        self.comprehension_stack.push(comprehension_context);
+                        return Err(VmError::InvalidIteration {
+                            value: Value::String(Arc::from("Object comprehension requires key"))
+                                .into(),
+                            pc: self.pc,
+                        });
                     }
-                } else {
+                }
+                (_mode, other) => {
+                    let offending = core::mem::replace(other, Value::Undefined);
                     self.set_register(result_reg, current_result)?;
                     self.comprehension_stack.push(comprehension_context);
                     return Err(VmError::InvalidIteration {
-                        value: Value::String(Arc::from("Object comprehension requires key")).into(),
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
             }
-            (_mode, other) => {
-                let offending = core::mem::replace(other, Value::Undefined);
-                self.set_register(result_reg, current_result)?;
-                self.comprehension_stack.push(comprehension_context);
-                return Err(VmError::InvalidIteration {
-                    value: offending.into(),
-                    pc: self.pc,
-                });
-            }
-        }
 
-        self.set_register(result_reg, current_result)?;
+            self.set_register(result_reg, current_result)?;
+        }
 
         #[cfg(feature = "explanations")]
         if let Some((key, value)) = emitted {
@@ -391,45 +394,48 @@ impl RegoVM {
             }
         };
 
-        // Take ownership of the result register so Rc refcount stays at 1,
-        // allowing Rc::make_mut to mutate in-place instead of deep-cloning.
-        let mut current_result = self.take_register(result_reg_idx)?;
+        if value_to_add != Value::Undefined
+            && key_value
+                .as_ref()
+                .is_none_or(|key| key != &Value::Undefined)
+        {
+            // Take ownership of the result register so Rc refcount stays at 1,
+            // allowing Rc::make_mut to mutate in-place instead of deep-cloning.
+            let mut current_result = self.take_register(result_reg_idx)?;
 
-        match (&mode, &mut current_result) {
-            (&ComprehensionMode::Set, &mut Value::Set(ref mut set)) => {
-                if !matches!(value_to_add, Value::Undefined) {
-                    crate::Rc::make_mut(set).insert(value_to_add);
+            match (&mode, &mut current_result) {
+                (&ComprehensionMode::Set, &mut Value::Set(ref mut set)) => {
+                    if !matches!(value_to_add, Value::Undefined) {
+                        crate::Rc::make_mut(set).insert(value_to_add);
+                    }
                 }
-            }
-            (&ComprehensionMode::Array, &mut Value::Array(ref mut arr)) => {
-                if !matches!(value_to_add, Value::Undefined) {
+                (&ComprehensionMode::Array, &mut Value::Array(ref mut arr)) => {
                     crate::Rc::make_mut(arr).push(value_to_add);
                 }
-            }
-            (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
-                if let Some(key) = key_value {
-                    if key != Value::Undefined && value_to_add != Value::Undefined {
+                (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
+                    if let Some(key) = key_value {
                         crate::Rc::make_mut(obj).insert(key, value_to_add);
+                    } else {
+                        self.set_register(result_reg_idx, current_result)?;
+                        return Err(VmError::InvalidIteration {
+                            value: Value::String(Arc::from("Object comprehension requires key"))
+                                .into(),
+                            pc: self.pc,
+                        });
                     }
-                } else {
+                }
+                (_mode, other) => {
+                    let offending = core::mem::replace(other, Value::Undefined);
                     self.set_register(result_reg_idx, current_result)?;
                     return Err(VmError::InvalidIteration {
-                        value: Value::String(Arc::from("Object comprehension requires key")).into(),
+                        value: offending.into(),
                         pc: self.pc,
                     });
                 }
             }
-            (_mode, other) => {
-                let offending = core::mem::replace(other, Value::Undefined);
-                self.set_register(result_reg_idx, current_result)?;
-                return Err(VmError::InvalidIteration {
-                    value: offending.into(),
-                    pc: self.pc,
-                });
-            }
-        }
 
-        self.set_register(result_reg_idx, current_result)?;
+            self.set_register(result_reg_idx, current_result)?;
+        }
 
         #[cfg(feature = "explanations")]
         if let Some((begin_pc, key, value)) = emitted {

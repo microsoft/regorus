@@ -53,8 +53,10 @@ fields to responsibilities.
 - `set_host_await_responses`: pre-loads responses per identifier, consumed in
   FIFO order when `HostAwait` executes in run-to-completion mode. A registered
   call with an undefined input skips `HostAwait` and leaves the queue untouched.
-- `set_strict_builtin_errors`: toggles builtin failure semantics between
-  `VmError::ArithmeticError` and returning `Value::Undefined`.
+- `set_strict_builtin_errors`: reports native builtin failures as
+  `VmError::StrictBuiltinError` when enabled; when disabled, those failures
+  produce `Value::Undefined`. Strict arithmetic and comparison type mismatches
+  continue to use `VmError::ArithmeticError`.
 - Accessors (`get_pc`, `get_registers`, `get_loop_stack`, etc.) aid debugging
   and visualisation tooling.
 - `get_host_await_argument`: when the VM is suspended on a `HostAwait`, returns
@@ -375,7 +377,14 @@ pops the context.
 - `execute_rule_return` lets the scheduler finalise the frame and propagate the
   cached value to the caller.
 - `functions.rs::execute_function_call` prepares argument registers and delegates
-  to `execute_call_rule*`, enforcing arity via `BuiltinInfo` metadata.
+  to `execute_call_rule*`, enforcing arity via `RuleInfo::function_info` metadata.
+
+Callable defaults, including `default f() := true`, are distinct from value
+defaults. Default-only functions retain their callable metadata but are not
+registered in the virtual data tree, so they do not conflict with base documents
+at the same path. The compiler rejects multiple exact defaults for a callable
+instead of choosing one by definition order. Parsed default rules expose this
+distinction through `Rule::Default::is_function`; Program v6 is unchanged.
 
 Rule destructuring relies on `CallRuleContext`,
 `RuleFramePhase::ExecutingDestructuring`, and the `DestructuringSuccess`
@@ -406,6 +415,7 @@ of the global `data` namespace.
 - `RegisterNotArray` / `RegisterNotObject`
 - `InvalidEntryPointIndex` / `EntryPointNotFound`
 - `ArithmeticError`
+- `StrictBuiltinError`
 - `RuleDataConflict`
 - `HostAwaitResponseMissing`
 - `Internal(String)` for invariant violations
@@ -460,9 +470,10 @@ internal runtime field and is not a public C# getter.
   identifier, and a missing response is a `VmError::HostAwaitResponseMissing`.
   In suspendable mode, expect `ExecutionState::Suspended { reason: HostAwait
   { .. } }`, read the identifier and argument, and resume with the chosen value.
-- **Builtin strictness**: `set_strict_builtin_errors(true)` reports type
-  mismatches as `VmError::ArithmeticError`; leave it `false` to coerce results
-  to `Value::Undefined`.
+- **Builtin strictness**: `set_strict_builtin_errors(true)` reports native
+  builtin failures as `VmError::StrictBuiltinError` and strict arithmetic or
+  comparison type mismatches as `VmError::ArithmeticError`; leave it `false`
+  to let those failures produce `Value::Undefined`.
 - **State inspection**: use getters (`get_registers`, `get_call_stack`,
   `get_loop_stack`, `get_cache_hits`) to instrument evaluation or build
   debugging UIs. `get_debug_state()` provides a concise snapshot for logs.

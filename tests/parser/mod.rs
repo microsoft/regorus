@@ -650,6 +650,7 @@ fn match_rule(r: &Rule, v: &Value) -> Result<()> {
             args,
             op,
             value,
+            ..
         } => {
             let obj = &v["default"];
             match_span_opt(span, &obj["span"])?;
