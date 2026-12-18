@@ -173,7 +173,7 @@ impl<'a> Compiler<'a> {
                 .filter_map(|module| get_rule_path_components(&module.package.refr).ok())
                 .map(|parts| {
                     ::core::iter::once("data")
-                        .chain(parts.iter().map(PathComponent::value))
+                        .chain(parts.iter().filter_map(PathComponent::as_str))
                         .map(String::from)
                         .collect()
                 })

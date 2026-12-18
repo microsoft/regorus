@@ -162,7 +162,7 @@ cases:
       BAZ: 3
       FOO: 1
 
-  - note: partial_object_constant_key_unsupported_in_rvm
+  - note: partial_object_constant_key_supported_in_rvm
     data: {}
     input:
       enabled: true
@@ -174,10 +174,9 @@ cases:
           input.enabled
         }
     query: data.test.p.fixed
-    want_error: "partial object rules with constant keys are not yet supported by the RVM compiler"
-    allow_interpreter_success: true
+    want_result: true
 
-  - note: partial_object_constant_key_explicit_value_unsupported_in_rvm
+  - note: partial_object_constant_key_explicit_value_supported_in_rvm
     data: {}
     input:
       enabled: true
@@ -189,8 +188,7 @@ cases:
           input.enabled
         }
     query: data.test.p.fixed
-    want_error: "partial object rules with constant keys are not yet supported by the RVM compiler"
-    allow_interpreter_success: true
+    want_result: 7
 
   - note: partial_object_multiple_bodies_collects_all_bindings
     data: {}

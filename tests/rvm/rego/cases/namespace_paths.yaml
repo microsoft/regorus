@@ -117,16 +117,16 @@ cases:
     execution_mode: suspendable
     want_result: true
 
-  - note: numeric selector finds the canonical numeric string package
+  - note: numeric selector does not alias a numeric string package
     modules:
       - |
         package graph["1"]
         value := 7
         result := data.graph[1].value
     query: data.graph["1"].result
-    want_result: 7
+    want_result: "#undefined"
 
-  - note: numeric literal selectors canonicalize while quoted versions stay distinct
+  - note: quoted string packages stay distinct and numeric selectors remain undefined without numeric keys
     data:
       graph:
         "1":
@@ -142,22 +142,24 @@ cases:
         value := "decimal namespace"
       - |
         package consumer
-        result := [
-          data.graph["1"],
-          data.graph["1.0"],
-          data.graph[1],
-          data.graph[1.0]
-        ]
+        num_1_missing if { not data.graph[1] }
+        num_1_0_missing if { not data.graph[1.0] }
+        result := {
+          "str_1": data.graph["1"],
+          "str_1_0": data.graph["1.0"],
+          "num_1_missing": num_1_missing,
+          "num_1_0_missing": num_1_0_missing
+        }
     query: data.consumer.result
     want_result:
-      - base: integer
+      str_1:
+        base: integer
         value: integer namespace
-      - base: decimal
+      str_1_0:
+        base: decimal
         value: decimal namespace
-      - base: integer
-        value: integer namespace
-      - base: integer
-        value: integer namespace
+      num_1_missing: true
+      num_1_0_missing: true
 
   - note: numeric data key remains preferred over a numeric string namespace
     data:
@@ -175,7 +177,7 @@ cases:
       - numeric data
       - numeric data
 
-  - note: numeric namespace subobject preserves base fields in both selectors
+  - note: dynamic numeric selector does not resolve a string package subobject
     data:
       graph:
         "1":
@@ -186,8 +188,9 @@ cases:
         value := 7
       - |
         package consumer
+        numeric_missing if { not data.graph[input.numeric] }
         result := {
-          "numeric": data.graph[input.numeric],
+          "numeric_missing": numeric_missing,
           "string": data.graph[input.string]
         }
     query: data.consumer.result
@@ -195,9 +198,7 @@ cases:
       numeric: 1
       string: "1"
     want_result:
-      numeric:
-        extra: 9
-        value: 7
+      numeric_missing: true
       string:
         extra: 9
         value: 7
@@ -240,3 +241,210 @@ cases:
     entry_points:
       - data.graph["version"].value
     want_result: 7
+
+  - note: ref-head scalar keys keep numeric bool null and string identities distinct
+    modules:
+      - |
+        package typed
+        items[1].v := "num"
+        items["1"].v := "str_num"
+        items[true].v := "bool_true"
+        items["true"].v := "str_true"
+        items[false].v := "bool_false"
+        items["false"].v := "str_false"
+        items[null].v := "null_val"
+        items["null"].v := "str_null"
+        result := [
+          data.typed.items[1].v,
+          data.typed.items["1"].v,
+          data.typed.items[true].v,
+          data.typed.items["true"].v,
+          data.typed.items[false].v,
+          data.typed.items["false"].v,
+          data.typed.items[null].v,
+          data.typed.items["null"].v
+        ]
+    query: data.typed.result
+    want_result:
+      - num
+      - str_num
+      - bool_true
+      - str_true
+      - bool_false
+      - str_false
+      - null_val
+      - str_null
+
+  - note: ref-head numeric keys canonicalize scientific notation and negative zero
+    modules:
+      - |
+        package numcanon
+        items[1e1].v := "ten"
+        items[-0.0].v := "zero"
+        items[1.0].v := "one"
+        result := [
+          data.numcanon.items[10].v,
+          data.numcanon.items[10.0].v,
+          data.numcanon.items[0].v,
+          data.numcanon.items[1].v
+        ]
+    query: data.numcanon.result
+    want_result:
+      - ten
+      - ten
+      - zero
+      - one
+
+  - note: dynamic scalar selectors match only the exact typed ref-head key
+    modules:
+      - |
+        package typed
+        items[1].v := "num"
+        items["1"].v := "str_num"
+        items[true].v := "bool_true"
+        items["true"].v := "str_true"
+        items[null].v := "null_val"
+        items["null"].v := "str_null"
+      - |
+        package consumer
+        result := [
+          data.typed.items[input.num].v,
+          data.typed.items[input.str_num].v,
+          data.typed.items[input.bool_true].v,
+          data.typed.items[input.str_true].v,
+          data.typed.items[input.null_val].v,
+          data.typed.items[input.str_null].v
+        ]
+    query: data.consumer.result
+    input:
+      num: 1.0
+      str_num: "1"
+      bool_true: true
+      str_true: "true"
+      null_val: null
+      str_null: "null"
+    want_result:
+      - num
+      - str_num
+      - bool_true
+      - str_true
+      - null_val
+      - str_null
+
+  - note: dynamic rule selector followed by static scalar index evaluates rule in RVM and interpreter
+    modules:
+      - |
+        package p
+        values := [true, false]
+      - |
+        package consumer
+        result := data.p[input.rule][0]
+    query: data.consumer.result
+    input:
+      rule: values
+    want_result: true
+
+  - note: undefined typed ref-head rule materializes matching parent object in RVM and interpreter
+    modules:
+      - |
+        package p
+        items[1].v := true if { false }
+        result := items
+    query: data.p.result
+    want_result:
+      1: {}
+
+  - note: large integral float key matches exact integer ref-head key
+    modules:
+      - |
+        package p
+        items[9223372036854775808].v := "pow2_63"
+        result := data.p.items[9223372036854775808.0].v
+    query: data.p.result
+    want_result: pow2_63
+
+  - note: typed ref-head rule reads active sibling rule under same parent
+    modules:
+      - |
+        package p
+        items[1].v := true
+        items[2].v := data.p.items[1].v
+    query: data.p.items[2].v
+    want_result: true
+
+  - note: dynamic lookup over sibling typed default ref-head rules
+    modules:
+      - |
+        package p
+        default items[1].v := 7
+        default items[2].v := 8
+        result := data.p.items[input.key].v
+    input:
+      key: 2
+    query: data.p.result
+    want_result: 8
+
+  - note: terminal scalar ref-head rules work in interpreter and RVM
+    modules:
+      - |
+        package p
+        leaf[1] := 7
+        leaf[true] := "yes"
+        leaf[null] := "nil"
+        result := [data.p.leaf[1], data.p.leaf[true], data.p.leaf[null]]
+    query: data.p.result
+    want_result:
+      - 7
+      - yes
+      - nil
+
+  - note: terminal scalar ref-head rule falls back to its default
+    modules:
+      - |
+        package p
+        default leaf[1] := false
+        leaf[1] := true if { false }
+    query: data.p.leaf[1]
+    want_result: false
+
+  - note: terminal null scalar default ref-head rule
+    modules:
+      - |
+        package p
+        default leaf[null] := "nil"
+        leaf[null] := "other" if { false }
+    query: data.p.leaf[null]
+    want_result: nil
+
+  - note: dynamic lookup over empty-string ref-head rule key
+    modules:
+      - |
+        package p
+        items[""].v := 7
+        result := items[input.key].v
+    input:
+      key: ""
+    query: data.p.result
+    want_result: 7
+
+  - note: absent static member on local ref-head namespace evaluates to undefined
+    modules:
+      - |
+        package p
+        items[1].v := 7
+        result := items[2].v
+    query: data.p.result
+    want_result: "#undefined"
+
+  - note: compound dynamic index on data ref evaluates to undefined
+    modules:
+      - |
+        package p
+        items[1].v := 7
+        result := data.p.items[input.key]
+    input:
+      key:
+        a: 1
+    query: data.p.result
+    want_result: "#undefined"
+

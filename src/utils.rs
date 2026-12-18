@@ -18,24 +18,82 @@ pub mod limits;
 use crate::ast::*;
 use crate::builtins::*;
 use crate::lexer::SourceStr;
+use crate::number::Number;
 use crate::parser::Parser;
 use crate::*;
 
 use alloc::collections::BTreeMap;
 
 use anyhow::{bail, Result};
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PathComponent {
     String(String),
+    Number(Number),
+    Bool(bool),
+    Null,
     Raw(String),
 }
 
 impl PathComponent {
-    pub(crate) fn value(&self) -> &str {
-        match self {
-            Self::String(value) | Self::Raw(value) => value,
+    pub(crate) const fn as_str(&self) -> Option<&str> {
+        match *self {
+            Self::String(ref value) | Self::Raw(ref value) => Some(value.as_str()),
+            Self::Number(_) | Self::Bool(_) | Self::Null => None,
         }
     }
+
+    pub(crate) fn to_value(&self) -> Value {
+        match self {
+            Self::String(value) | Self::Raw(value) => Value::String(value.as_str().into()),
+            Self::Number(value) => Value::Number(value.clone()),
+            Self::Bool(value) => Value::Bool(*value),
+            Self::Null => Value::Null,
+        }
+    }
+
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(s) => Some(Self::String(s.as_ref().to_string())),
+            Value::Number(n) => Some(Self::Number(n.clone())),
+            Value::Bool(b) => Some(Self::Bool(*b)),
+            Value::Null => Some(Self::Null),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn format_canonical_number(number: &Number) -> String {
+    if let Number::Float(f) = *number {
+        if f == 0.0 {
+            return "0".to_string();
+        }
+        if f.is_finite() {
+            let bits = f.to_bits();
+            let negative = (bits >> 63) != 0;
+            let biased_exp = ((bits >> 52) & 0x7ff) as u32;
+            if let Some(exp) = biased_exp.checked_sub(1023) {
+                let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1_u64 << 52);
+                if let Some(shift) = exp.checked_sub(52) {
+                    let mut integer = num_bigint::BigInt::from(mantissa) << (shift as usize);
+                    if negative {
+                        integer = -integer;
+                    }
+                    return integer.to_string();
+                } else if let Some(shift) = 52_u32.checked_sub(exp) {
+                    let frac_mask = (1_u64 << shift).wrapping_sub(1);
+                    if (mantissa & frac_mask) == 0 {
+                        let magnitude = mantissa >> shift;
+                        return if negative {
+                            format!("-{magnitude}")
+                        } else {
+                            magnitude.to_string()
+                        };
+                    }
+                }
+            }
+        }
+    }
+    number.format_decimal()
 }
 
 fn is_identifier_component(component: &str) -> bool {
@@ -65,6 +123,12 @@ fn append_path_component_to(path: &mut String, component: &str) -> Result<()> {
     Ok(())
 }
 
+fn append_bracketed_scalar_to(path: &mut String, literal: &str) {
+    path.push('[');
+    path.push_str(literal);
+    path.push(']');
+}
+
 fn append_raw_path_component_to(path: &mut String, component: &str) {
     if !path.is_empty() {
         path.push('.');
@@ -73,16 +137,27 @@ fn append_raw_path_component_to(path: &mut String, component: &str) {
 }
 
 pub(crate) fn append_path_value_component(path: &str, component: &Value) -> Result<String> {
+    let mut result = path.to_string();
     match component {
-        Value::String(value) => append_path_component(path, value.as_ref()),
+        Value::String(value) => append_path_component_to(&mut result, value.as_ref())?,
+        Value::Number(number) => {
+            let formatted = format_canonical_number(number);
+            append_bracketed_scalar_to(&mut result, &formatted);
+        }
+        Value::Bool(value) => {
+            append_bracketed_scalar_to(&mut result, if *value { "true" } else { "false" });
+        }
+        Value::Null => append_bracketed_scalar_to(&mut result, "null"),
         value => {
-            if path.is_empty() {
-                Ok(value.to_string())
+            if result.is_empty() {
+                result.push_str(&value.to_string());
             } else {
-                Ok(format!("{path}.{value}"))
+                result.push('.');
+                result.push_str(&value.to_string());
             }
         }
     }
+    Ok(result)
 }
 
 pub(crate) fn format_path_components(components: &[PathComponent]) -> Result<String> {
@@ -90,6 +165,14 @@ pub(crate) fn format_path_components(components: &[PathComponent]) -> Result<Str
     for component in components {
         match component {
             PathComponent::String(value) => append_path_component_to(&mut path, value)?,
+            PathComponent::Number(number) => {
+                let formatted = format_canonical_number(number);
+                append_bracketed_scalar_to(&mut path, &formatted);
+            }
+            PathComponent::Bool(value) => {
+                append_bracketed_scalar_to(&mut path, if *value { "true" } else { "false" });
+            }
+            PathComponent::Null => append_bracketed_scalar_to(&mut path, "null"),
             PathComponent::Raw(value) => append_raw_path_component_to(&mut path, value),
         }
     }
@@ -137,8 +220,14 @@ pub(crate) fn get_rule_path_components(refr: &Expr) -> Result<Vec<PathComponent>
                 Expr::String { value, .. } => components.push(PathComponent::String(
                     value.as_string()?.as_ref().to_string(),
                 )),
-                Expr::Number { span, .. } | Expr::Bool { span, .. } | Expr::Null { span, .. } => {
-                    components.push(PathComponent::Raw(span.text().to_string()));
+                Expr::Number { value, .. } => {
+                    components.push(PathComponent::Number(value.as_number()?.clone()));
+                }
+                Expr::Bool { value, .. } => {
+                    components.push(PathComponent::Bool(*value.as_bool()?));
+                }
+                Expr::Null { .. } => {
+                    components.push(PathComponent::Null);
                 }
                 _ => {
                     let index_components = Parser::get_path_ref_components(index)?;

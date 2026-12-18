@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 cases:
-  - note: numbers are converted to string as needed when indexing data
+  - note: numbers are not implicitly converted to strings when indexing data
     data:
       "1": "hello"
       "1.2": "world"
@@ -17,15 +17,19 @@ cases:
 
         p = v {
           q = data.play
-          # 2 is not converted to "2" since refr doesn't being with `data`
           v = q[2]
         }
 
+        numeric_root = data[1]
+        numeric_root_float = data[1.2]
+        numeric_nested = data.test[2]
+        numeric_nested_float = data.test[2.2]
+
         a = [
-          data[1],
-          data[1.2],
-          data.test[2],
-          data.test[2.2]
+          data["1"],
+          data["1.2"],
+          data.test["2"],
+          data.test["2.2"]
         ]
     query: data.test
     want_result:

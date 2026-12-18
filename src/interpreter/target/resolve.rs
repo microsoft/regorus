@@ -147,14 +147,19 @@ pub fn resolve_effect(interpreter: &mut Interpreter) -> Result<(), TargetCompile
                 target_effect_path(package, effect_name, &target.name)?;
 
             // Disallow sub-paths for effects in rules.
+            let expected_path_components: Vec<crate::utils::PathComponent> = expected_components
+                .iter()
+                .cloned()
+                .map(crate::utils::PathComponent::String)
+                .collect();
             for rule_path in interpreter.compiled_policy.rules.keys() {
                 let is_sub_path = interpreter
                     .compiled_policy
                     .rule_path_components
                     .get(rule_path)
                     .is_some_and(|components| {
-                        components.len() > expected_components.len()
-                            && components.starts_with(&expected_components)
+                        components.len() > expected_path_components.len()
+                            && components.starts_with(&expected_path_components)
                     });
                 if is_sub_path {
                     // Sub-paths are not allowed for effects - they must be exact matches only
@@ -177,8 +182,8 @@ pub fn resolve_effect(interpreter: &mut Interpreter) -> Result<(), TargetCompile
                     .rule_path_components
                     .get(rule_path)
                     .is_some_and(|components| {
-                        components.len() > expected_components.len()
-                            && components.starts_with(&expected_components)
+                        components.len() > expected_path_components.len()
+                            && components.starts_with(&expected_path_components)
                     });
                 if is_sub_path {
                     // Sub-paths are not allowed for effects - they must be exact matches only

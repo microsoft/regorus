@@ -2517,6 +2517,40 @@ impl Value {
         }
     }
 
+    pub(crate) fn make_or_get_value_mut_values<'a>(
+        &'a mut self,
+        paths: &[Value],
+    ) -> Result<&'a mut Value> {
+        let Some((first, tail)) = paths.split_first() else {
+            return Ok(self);
+        };
+
+        if self == &Value::Undefined {
+            *self = Value::new_object();
+        }
+        if let Value::Object(map) = self {
+            if map.get(first).is_none() {
+                Rc::make_mut(map).insert(first.clone(), Value::Undefined);
+                // Enforce allocator limit while creating nested object entries.
+                enforce_limit_anyhow()?;
+            }
+        }
+
+        match self {
+            Value::Object(map) => match Rc::make_mut(map).get_mut(first) {
+                Some(v) if tail.is_empty() => Ok(v),
+                Some(v) => Self::make_or_get_value_mut_values(v, tail),
+                _ => bail!("internal error: unexpected"),
+            },
+            Value::Undefined if !tail.is_empty() => {
+                *self = Value::new_object();
+                Self::make_or_get_value_mut_values(self, paths)
+            }
+            Value::Undefined => Ok(self),
+            _ => bail!("internal error: make: not an selfect {self:?}"),
+        }
+    }
+
     /// Shallow-merge `new` into `self` with strict rule-output semantics.
     ///
     /// Objects merge one level deep: a key on both sides must hold the *same* value or it is a

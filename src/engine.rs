@@ -545,7 +545,7 @@ impl Engine {
                 },
                 Rule::Default { ref refr, .. } => refr,
             };
-            let _ = Parser::get_path_ref_components(head)?;
+            let _ = crate::utils::get_rule_path_components(head)?;
             let mut matched_components = 0;
             let matches_prefix = rule_head_matches_selector_prefix(
                 head.as_ref(),
@@ -663,9 +663,7 @@ impl Engine {
                 .into_iter()
                 .map(|component| match component {
                     crate::utils::PathComponent::String(value) => Ok(value),
-                    crate::utils::PathComponent::Raw(_) => {
-                        bail!("internal error: package component is not a string")
-                    }
+                    _ => bail!("internal error: package component is not a string"),
                 })
                 .collect::<Result<Vec<_>>>()?;
             packages.push(PolicyPackageComponents {
@@ -1228,6 +1226,7 @@ impl Engine {
         self.prepare_for_eval(false, false)?;
         self.apply_effective_execution_timer_config();
         self.interpreter.clean_internal_evaluation_state();
+        self.interpreter.create_rule_prefixes()?;
         self.interpreter.eval_rule_in_path(rule)
     }
 
@@ -1875,14 +1874,15 @@ impl Engine {
                     // Extract parameter definitions from the policy rule
                     // e.g. default parameters.a = 5
                     Rule::Default { ref refr, .. } => {
-                        let path = Parser::get_path_ref_components(refr)?;
-                        let paths: Vec<&str> = path.iter().map(|s| s.text()).collect();
+                        let path = crate::utils::get_rule_path_components(refr)?;
 
-                        if paths.len() == 2 && paths.first().is_some_and(|p| *p == "parameters") {
-                            if let Some(name) = paths.get(1) {
+                        if let [crate::utils::PathComponent::String(ref root), crate::utils::PathComponent::String(ref name)] =
+                            *path.as_slice()
+                        {
+                            if root == "parameters" {
                                 // Todo: Fetch fields other than name from rego metadoc for the parameter
                                 parameters.push(PolicyParameter {
-                                    name: (*name).to_string(),
+                                    name: name.clone(),
                                     modifiable: false,
                                     required: false,
                                 });
@@ -1894,17 +1894,14 @@ impl Engine {
                     Rule::Spec { ref head, .. } => {
                         match *head {
                             RuleHead::Compr { ref refr, .. } => {
-                                let path = Parser::get_path_ref_components(refr)?;
-                                let paths: Vec<&str> = path.iter().map(|s| s.text()).collect();
+                                let path = crate::utils::get_rule_path_components(refr)?;
 
-                                if paths.len() == 2
-                                    && paths.first().is_some_and(|p| *p == "parameters")
+                                if let [crate::utils::PathComponent::String(ref root), crate::utils::PathComponent::String(ref name)] =
+                                    *path.as_slice()
                                 {
-                                    if let Some(name) = paths.get(1) {
+                                    if root == "parameters" {
                                         // Todo: Fetch fields other than name from rego metadoc for the parameter
-                                        modifiers.push(PolicyModifier {
-                                            name: (*name).to_string(),
-                                        });
+                                        modifiers.push(PolicyModifier { name: name.clone() });
                                     }
                                 }
                             }
