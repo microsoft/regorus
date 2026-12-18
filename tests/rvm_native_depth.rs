@@ -200,13 +200,10 @@ fn check_configuration(scenarios: &Scenarios) {
         }
         result = configured.resume(None);
     }
-    assert!(matches!(
-        result,
-        Err(VmError::RuleCallDepthExceeded { limit: 0, .. })
-    ));
+    assert_eq!(result.unwrap(), Value::from(42));
     assert!(matches!(
         configured.execution_state(),
-        ExecutionState::Error { .. }
+        ExecutionState::Completed { .. }
     ));
     assert!(configured.get_call_stack().is_empty());
 }
@@ -226,9 +223,7 @@ fn native_depth_lifecycle() {
         if case.want_error.is_some() {
             check_lifecycle(case, false);
         }
-        if case.execution_mode.as_deref() == Some("suspendable")
-            && (case.want_error.is_some() || case.note.contains("virtual-"))
-        {
+        if case.execution_mode.as_deref() == Some("suspendable") {
             check_lifecycle(case, true);
         }
     }
@@ -616,14 +611,33 @@ fn execution_structure_limits() {
                 engine.eval_rule("data.probe.safe".into()).unwrap(),
                 Value::from(7)
             );
-            if !function {
-                let policy = engine
-                    .compile_with_entrypoint(&Rc::from("data.probe.r0"))
+            let policy = engine
+                .compile_with_entrypoint(&Rc::from("data.probe.r0"))
+                .unwrap();
+            let program =
+                Compiler::compile_from_policy(&policy, &["data.probe.r0", "data.probe.safe"])
                     .unwrap();
-                assert!(Compiler::compile_from_policy(&policy, &["data.probe.r0"])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("native evaluation nesting"));
+            for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+                let mut vm = RegoVM::new();
+                vm.load_program(program.clone());
+                vm.set_execution_mode(mode);
+                vm.set_max_native_rule_call_depth(8);
+                vm.set_strict_builtin_errors(false);
+                let result = vm.execute_entry_point_by_name("data.probe.r0");
+                if mode == ExecutionMode::RunToCompletion {
+                    assert!(matches!(
+                        result,
+                        Err(VmError::RuleCallDepthExceeded { limit: 8, .. })
+                    ));
+                    assert!(matches!(vm.execution_state(), ExecutionState::Error { .. }));
+                } else {
+                    assert_eq!(result.unwrap(), Value::from(Vec::<Value>::new()));
+                }
+                assert!(vm.get_call_stack().is_empty());
+                assert_eq!(
+                    vm.execute_entry_point_by_name("data.probe.safe").unwrap(),
+                    Value::from(7)
+                );
             }
         }
         let mut engine = Engine::new();
@@ -851,10 +865,12 @@ fn native_configuration_limits() {
             }
             result = vm.resume(None);
         }
+        assert_eq!(result.unwrap(), Value::from(42));
         assert!(matches!(
-            result,
-            Err(VmError::RuleCallDepthExceeded { limit: 17, .. })
+            vm.execution_state(),
+            ExecutionState::Completed { .. }
         ));
+        assert_eq!(vm.max_native_rule_call_depth(), 18);
         assert!(vm.get_call_stack().is_empty());
         vm.set_max_native_rule_call_depth(17);
         vm.set_step_mode(false);

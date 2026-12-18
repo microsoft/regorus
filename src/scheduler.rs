@@ -401,7 +401,16 @@ impl Analyzer {
                 self.scopes.pop();
                 Ok(())
             }
-            Rule::Default { value, .. } => self.analyze_value_expr(value, &mut Scope::default()),
+            Rule::Default { args, value, .. } => {
+                let mut scope = Scope::default();
+                scope
+                    .unscoped
+                    .extend(args.iter().map(|arg| arg.span().source_str()));
+                self.scopes.push(scope);
+                let result = self.analyze_value_expr(value, &mut Scope::default());
+                self.scopes.pop();
+                result
+            }
         }
     }
 

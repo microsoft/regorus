@@ -54,70 +54,14 @@ impl RegoVM {
         error
     }
 
-    /// Publish an initial suspendable execution error without discarding legacy unbudgeted state.
-    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+    /// Publish a suspendable execution error and release state owned by the failed run.
     pub(super) fn fail_initial_suspendable_execution(&mut self, error: VmError) -> VmError {
-        if self.active_memory_budget_config.is_some() {
-            return self.fail_suspendable_execution(error);
-        }
-
-        let error = self.fail_suspendable_execution(error);
-        self.execution_state = ExecutionState::Error {
-            error: error.clone(),
-        };
-        error
+        self.fail_suspendable_execution(error)
     }
 
-    #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
-    pub(super) fn fail_initial_suspendable_execution(&mut self, error: VmError) -> VmError {
-        let error = self.fail_suspendable_execution(error);
-        self.execution_state = ExecutionState::Error {
-            error: error.clone(),
-        };
-        error
-    }
-
-    /// Release state after a failed budgeted suspendable execution.
-    ///
-    /// Resource failures also release state; other unbudgeted errors preserve legacy state.
-    #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+    /// Release run state after a propagated suspendable execution error.
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
-        #[cfg(feature = "explanations")]
-        self.explain_abort_calls();
-        if matches!(
-            error,
-            VmError::RuleCallDepthExceeded { .. }
-                | VmError::SerializationDepthExceeded { .. }
-                | VmError::TimeLimitExceeded { .. }
-                | VmError::MemoryLimitExceeded { .. }
-        ) {
-            return self.fail_run_to_completion(error);
-        }
-        if self.active_memory_budget_config.is_none() {
-            return error;
-        }
-
-        self.release_previous_execution_state();
-        self.finish_active_memory_budget_execution();
-        self.execution_state = ExecutionState::Error {
-            error: error.clone(),
-        };
-        error
-    }
-
-    #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
-    pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
-        #[cfg(feature = "explanations")]
-        self.explain_abort_calls();
-        if matches!(
-            error,
-            VmError::RuleCallDepthExceeded { .. }
-                | VmError::SerializationDepthExceeded { .. }
-                | VmError::TimeLimitExceeded { .. }
-        ) {
-            return self.fail_run_to_completion(error);
-        }
-        error
+        self.fail_run_to_completion(error)
     }
 
     pub(super) fn initialize_execution_state(&mut self) {
@@ -297,6 +241,13 @@ impl RegoVM {
     /// Validate VM state consistency for debugging
     pub(super) fn validate_vm_state(&mut self) -> Result<()> {
         self.validate_program_tree()?;
+        self.program
+            .validate_runtime_default_metadata()
+            .map_err(|message| VmError::Internal {
+                message,
+                pc: self.pc,
+            })?;
+
         // Check register bounds
         if self.registers.len() < self.base_register_count {
             return Err(VmError::RegisterCountBelowBase {
