@@ -1,0 +1,37 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: strings_replace_n_single_pass
+    input:
+      swap: {"a": "b", "b": "a"}
+      chain: {"a": "b", "b": "c"}
+      words: {"cat": "dog", "dog": "cat"}
+      prefix: {"ab": "2", "a": "1"}
+      grow: {"a": "aa"}
+      empty_key: {"": "-", "a": "A"}
+      unicode: {"\u4e16": "\u754c", "\u754c": "\u4e16"}
+    modules:
+      - |
+        package test
+
+        result := {
+          "swap": strings.replace_n(input.swap, "abba"),
+          "chain": strings.replace_n(input.chain, "ab"),
+          "words": strings.replace_n(input.words, "cat and dog"),
+          "prefix": strings.replace_n(input.prefix, "abc"),
+          "grow": strings.replace_n(input.grow, "aaa"),
+          "empty_key": strings.replace_n(input.empty_key, "ab"),
+          "empty_object": strings.replace_n({}, "abc"),
+          "unicode": strings.replace_n(input.unicode, "\u4e16\u754c"),
+        }
+    query: data.test.result
+    want_result:
+      swap: "baab"
+      chain: "bc"
+      words: "dog and cat"
+      prefix: "1bc"
+      grow: "aaaaaa"
+      empty_key: "-A-b-"
+      empty_object: "abc"
+      unicode: "\u754c\u4e16"
