@@ -1095,16 +1095,26 @@ fn startswith(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) 
 }
 
 fn replace_n(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> Result<Value> {
-    let name = "trim";
+    let name = "strings.replace_n";
     ensure_args_count(span, name, params, args, 2)?;
     let obj = ensure_object(name, &params[0], args[0].clone())?;
-    let mut s = ensure_string(name, &params[1], &args[1])?;
+    let s = ensure_string(name, &params[1], &args[1])?;
 
+    // OPA builds a Go `strings.NewReplacer` from the patterns in sorted key order.
+    // It scans the input once, left to right, and never re-scans replaced text,
+    // so `{"a": "b", "b": "a"}` turns "abba" into "baab". When several patterns
+    // match at the same position, the one whose key sorts first wins.
     let span = params[0].span();
+    let mut empty_replacement: Option<Rc<str>> = None;
+    let mut patterns: Vec<(Rc<str>, Rc<str>)> = Vec::new();
     for item in obj.as_ref().iter_sorted() {
         match item {
             (Value::String(k), Value::String(v)) => {
-                s = s.replace(k.as_ref(), v.as_ref()).into();
+                if k.is_empty() {
+                    empty_replacement = Some(v.clone());
+                } else {
+                    patterns.push((k.clone(), v.clone()));
+                }
             }
             _ => {
                 bail!(span.error(
@@ -1114,7 +1124,42 @@ fn replace_n(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -
         }
     }
 
-    Ok(Value::String(s.clone()))
+    if patterns.is_empty() && empty_replacement.is_none() {
+        return Ok(Value::String(s));
+    }
+
+    let mut output = String::with_capacity(s.len());
+    let mut rest: &str = s.as_ref();
+    loop {
+        // An empty key matches before every character and at the end of the
+        // input, ahead of any other pattern at that position (it sorts first).
+        // Go steps over bytes here; stepping over chars keeps the output valid UTF-8.
+        if let Some(v) = &empty_replacement {
+            output.push_str(v);
+            enforce_limit()?;
+        }
+
+        if let Some((v, remaining)) = patterns
+            .iter()
+            .find_map(|(k, v)| rest.strip_prefix(k.as_ref()).map(|r| (v, r)))
+        {
+            output.push_str(v);
+            rest = remaining;
+            enforce_limit()?;
+            continue;
+        }
+
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some(c) => {
+                output.push(c);
+                rest = chars.as_str();
+            }
+            None => break,
+        }
+    }
+
+    Ok(Value::String(output.into()))
 }
 
 fn reverse(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> Result<Value> {

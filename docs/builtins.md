@@ -127,6 +127,12 @@ native `Value`s or using their iterative comparison and output methods.
   `strings.count` counts non-overlapping matches. An empty needle returns one
   plus the number of Unicode code points, not bytes or grapheme clusters.
 
+  `strings.replace_n` scans the string once, left to right, like OPA's Go
+  `strings.NewReplacer`, so replaced text is never replaced again. When several
+  keys match at the same position, the key that sorts first wins. An empty key
+  inserts its value before every Unicode code point and at the end; OPA steps
+  over UTF-8 bytes there, which can split multi-byte characters.
+
 - [Regex](https://www.openpolicyagent.org/docs/latest/policy-reference/#regex)
   | Builtin                                                                                                                                         | Feature |
   |-------------------------------------------------------------------------------------------------------------------------------------------------|---------|
