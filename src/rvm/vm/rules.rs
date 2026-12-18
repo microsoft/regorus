@@ -30,6 +30,7 @@ impl RegoVM {
                     | VmError::RegexSizeLimitExceeded { .. }
                     | VmError::SerializationDepthExceeded { .. }
                     | VmError::InstructionLimitExceeded { .. }
+                    | VmError::BuiltinDisabled { .. }
                     | VmError::NumericOverflow { .. }
             )
     }
