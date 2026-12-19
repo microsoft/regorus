@@ -9,7 +9,7 @@
 )] // small arithmetic checks are intentional
 
 pub(crate) mod depth;
-#[cfg(feature = "rvm")]
+#[cfg(any(feature = "rvm", feature = "regex"))]
 pub(crate) mod diagnostic;
 #[cfg(any(feature = "jsonschema", feature = "rvm"))]
 pub(crate) mod json;
