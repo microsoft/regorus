@@ -91,9 +91,17 @@ jobs:
         cargo verus --help
         cargo fetch --locked
         # Use the pinned verifier's library and macros. Source patches update
-        # Cargo.lock for this verification run, after the locked fetch above.
-        cargo verus verify \
-          --config "patch.crates-io.vstd.path='$verus_source/vstd'" \
-          --config "patch.crates-io.verus_builtin.path='$verus_source/builtin'" \
-          --config "patch.crates-io.verus_builtin_macros.path='$verus_source/builtin_macros'" \
+        # Cargo.lock for these verification runs, after the locked fetch above.
+        verus_patches=(
+          --config "patch.crates-io.vstd.path='$verus_source/vstd'"
+          --config "patch.crates-io.verus_builtin.path='$verus_source/builtin'"
+          --config "patch.crates-io.verus_builtin_macros.path='$verus_source/builtin_macros'"
           --config "patch.crates-io.verus_state_machines_macros.path='$verus_source/state_machines_macros'"
+        )
+        cargo verus verify "${verus_patches[@]}"
+        # The default `arc` feature makes `crate::Rc` an `Arc`. Verify again
+        # without it so the reference-counting assumptions are also checked for
+        # `alloc::rc::Rc`. Keep `std`: without it, f64's `fract`, `floor`, `ceil`,
+        # and `round` calls resolve to num-traits' provided `FloatCore` methods,
+        # which have no Verus specifications.
+        cargo verus verify "${verus_patches[@]}" --no-default-features --features std
