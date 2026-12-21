@@ -263,6 +263,8 @@ pub(crate) fn compare_checked<E>(
     compare_frames(CompareFrame::Value(left, right), Some(equality), checkpoint)
 }
 
+// `compare_frames_infallible` duplicates this function without the checkpoint; keep the two in
+// sync. See the comment there for why the duplication is needed.
 #[cfg(feature = "rvm")]
 #[verus_verify]
 #[verus_spec(result =>
@@ -542,7 +544,24 @@ fn compare_frames<E>(
     Ok(Ordering::Equal)
 }
 
-// The same as `compare_frames`, but without a checkpoint; keep the two in sync.
+// A copy of `compare_frames` without the checkpoint; keep the two in sync.
+//
+// The copy lets `compare_values` (behind `Value`'s `PartialEq` and `Ord`, and `compare_unchecked`)
+// be verified rather than trusted via `external_body`. Its pre-verification form, which shared
+// `compare_frames`, does not verify with Verus 545a5ae:
+//
+//     match compare_frames(first, equality, &mut || Ok::<(), Infallible>(())) {
+//         Ok(order) => order,
+//         Err(never) => match never {},
+//     }
+//
+// - `compare_frames` requires `checkpoint_callable` and guarantees `Ok` only under
+//   `checkpoint_infallible`. Both quantify over every value of the callback type, but Verus
+//   proves `call_requires`/`call_ensures` only for the specific callback value. A named fn
+//   fails the same way: Verus does not encode that a fn-item type has only one value.
+// - Verus does not support the zero-arm `match never {}`.
+//
+// After upgrading Verus, retry sharing `compare_frames` and delete this copy if that verifies.
 #[verus_verify]
 #[verus_spec(result =>
     ensures
