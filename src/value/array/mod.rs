@@ -238,7 +238,7 @@ impl Array {
         ensures
             final(self)@.len() <= old(self)@.len(),
             crate::verify::vec_assumptions::retain_ensures(
-                old(self).elements(), final(self).elements(), f,
+                old(self).elements(), final(self).elements(),
             ),
     )]
     pub fn retain<F>(&mut self, f: F)

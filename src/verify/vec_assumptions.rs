@@ -44,33 +44,29 @@ pub open spec fn retain_requires<T, F: FnMut(&T) -> bool>(
         0 <= i < before.len() ==> predicate.requires((&before[i],))
 }
 
-#[verifier::prophetic]
-pub open spec fn retain_ensures<T, F: FnMut(&T) -> bool>(
-    before: Seq<T>,
-    after: Seq<T>,
-    predicate: F,
-) -> bool {
+pub open spec fn retain_ensures<T>(before: Seq<T>, after: Seq<T>) -> bool {
     exists|keep: Seq<bool>| {
         &&& keep.len() == before.len()
-        &&& forall|i: int| #![trigger keep[i]] 0 <= i < before.len() ==>
-            predicate.ensures((&before[i],), keep[i])
         &&& after == before.filter_index(|i: int| 0 <= i < keep.len() && keep[i])
     }
 }
 
-// Rust calls the predicate once per original element, in order, and retains
-// the accepted elements in their original order. Do not model FnMut as a pure filter.
-// TODO: Verus doesn't currently support reasoning about mutating closures changing
-// their internal state. When it does, this specification should be fixed to account
-// for that. In the meantime, we should only call `retain` from verified code
-// with predicates that cannot change their internal state.
+// Rust calls the predicate once per original element, in order, and keeps the
+// accepted elements in their original order. Verified closures cannot mutate their
+// captures, so requiring the predicate's precondition for every original element
+// covers each call. This specification nevertheless accepts any FnMut, including
+// unverified predicates whose captured state changes between calls, so it promises
+// only an order-preserving subsequence rather than relating each kept element to
+// the predicate's `ensures`.
+// TODO: Once Verus can specify FnMut state transitions, relate each keep bit to the
+// predicate call that produced it.
 pub assume_specification<T, A: Allocator, F: FnMut(&T) -> bool>[
     Vec::<T, A>::retain
 ](vec: &mut Vec<T, A>, predicate: F)
     requires
         retain_requires(old(vec)@, predicate),
     ensures
-        retain_ensures(old(vec)@, final(vec)@, predicate),
+        retain_ensures(old(vec)@, final(vec)@),
 ;
 
 } // verus!
