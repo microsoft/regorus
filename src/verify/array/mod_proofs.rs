@@ -32,6 +32,15 @@ impl View for Array {
     }
 }
 
+// Array directly wraps the Vec, so FromSpec can name the concrete result.
+impl vstd::std_specs::convert::FromSpecImpl<Vec<Value>> for Array {
+    open spec fn obeys_from_spec() -> bool { true }
+
+    closed spec fn from_spec(values: Vec<Value>) -> Array {
+        Array { inner: values }
+    }
+}
+
 impl View for ArrayCursor {
     type V = nat;
 

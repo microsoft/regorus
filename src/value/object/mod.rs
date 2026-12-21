@@ -659,8 +659,13 @@ impl From<BTreeMap<Value, Value>> for Object {
     }
 }
 
+#[verus_verify]
 impl From<Object> for Value {
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Object(o@),
+    )]
     fn from(o: Object) -> Self {
         o.into_value()
     }

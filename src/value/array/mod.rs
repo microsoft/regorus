@@ -317,6 +317,7 @@ impl Array {
     #[inline]
     #[verus_spec(result =>
         ensures
+            result == Value::Array(crate::Rc::new(self)),
             result@ == crate::verify::value_specs::ValueView::Array(self@),
     )]
     pub fn into_value(self) -> Value {
@@ -419,8 +420,13 @@ impl FromIterator<Value> for Array {
     }
 }
 
+#[verus_verify]
 impl From<Vec<Value>> for Array {
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == values@.map(|i: int, value: Value| value@),
+    )]
     fn from(values: Vec<Value>) -> Self {
         Self { inner: values }
     }
@@ -438,8 +444,13 @@ impl ops::Index<usize> for Array {
     }
 }
 
+#[verus_verify]
 impl From<Array> for Value {
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Array(a@),
+    )]
     fn from(a: Array) -> Self {
         a.into_value()
     }

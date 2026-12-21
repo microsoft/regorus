@@ -355,6 +355,7 @@ impl Set {
     #[verus_verify]
     #[verus_spec(result =>
         ensures
+            result == Value::Set(crate::Rc::new(self)),
             result@ == crate::verify::value_specs::ValueView::Set(self@),
     )]
     pub fn into_value(self) -> Value {
@@ -476,8 +477,13 @@ impl From<BTreeSet<Value>> for Set {
     }
 }
 
+#[verus_verify]
 impl From<Set> for Value {
     #[inline]
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Set(s@),
+    )]
     fn from(s: Set) -> Self {
         s.into_value()
     }

@@ -2489,6 +2489,7 @@ impl From<Number> for Value {
     }
 }
 
+#[verus_verify]
 impl From<Vec<Value>> for Value {
     /// Create a [`Value::Array`] from a [`Vec<Value>`].
     /// ```
@@ -2501,11 +2502,16 @@ impl From<Vec<Value>> for Value {
     /// assert_eq!(v[1], Value::from(strings[1]));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Array(a@.map(|i: int, value: Value| value@)),
+    )]
     fn from(a: Vec<Value>) -> Self {
         Value::Array(Rc::new(Array::from(a)))
     }
 }
 
+#[verus_verify]
 impl From<BTreeSet<Value>> for Value {
     /// Create a [`Value::Set`] from a [`BTreeSet<Value>`].
     /// ```
@@ -2523,11 +2529,16 @@ impl From<BTreeSet<Value>> for Value {
     /// assert_eq!(iter.next(), Some(&Value::from(strings[1])));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Set(s@.map(|value: Value| value@)),
+    )]
     fn from(s: BTreeSet<Value>) -> Self {
         Value::Set(Rc::new(Set::from(s)))
     }
 }
 
+#[verus_verify]
 impl From<BTreeMap<Value, Value>> for Value {
     /// Create a [`Value::Object`] from a [`BTreeMap<Value>`].
     /// ```
@@ -2544,6 +2555,10 @@ impl From<BTreeMap<Value, Value>> for Value {
     /// assert_eq!(iter.next(), Some((&Value::from(strings[0].0), &Value::from(strings[0].1))));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Object(s@.dom().map(|key: Value| (key@, s@[key]@))),
+    )]
     fn from(s: BTreeMap<Value, Value>) -> Self {
         Object::from(s).into_value()
     }

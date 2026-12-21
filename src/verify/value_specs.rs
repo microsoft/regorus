@@ -6,8 +6,7 @@ use vstd::prelude::*;
 verus! {
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
-use crate::value::{Array, Object, Set as ValueSet, Value};
+use crate::value::{Object, Set as ValueSet, Value};
 use super::f64_assumptions::spec_f64_fract;
 use super::number_specs::NumberView;
 use vstd::float::*;
@@ -267,15 +266,9 @@ pub assume_specification[ Object::remove ](
         final(object)@ == object_remove(old(object)@, key@),
 ;
 
-pub assume_specification[ <Array as From<Vec<Value>>>::from ](
-    values: Vec<Value>,
-) -> (result: Array)
-    ensures
-        result@ == values@.map(
-            |i: int, value: Value| value@,
-        ),
-;
-
+// These two conversions remain trusted: the Set and Object type invariants require
+// btree_set_wf/btree_map_wf, which are unknown for a caller-supplied BTree, and
+// From::from cannot add a precondition establishing them.
 pub assume_specification[ <ValueSet as From<BTreeSet<Value>>>::from ](
     values: BTreeSet<Value>,
 ) -> (result: ValueSet)
@@ -293,63 +286,6 @@ pub assume_specification[ <Object as From<BTreeMap<Value, Value>>>::from ](
             |key: Value| (
                 key@,
                 values@[key]@,
-            ),
-        ),
-;
-
-pub assume_specification[ <Value as From<Array>>::from ](
-    value: Array,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Array(value@),
-;
-
-pub assume_specification[ <Value as From<ValueSet>>::from ](
-    value: ValueSet,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Set(value@),
-;
-
-pub assume_specification[ <Value as From<Object>>::from ](
-    value: Object,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Object(value@),
-;
-
-pub assume_specification[ <Value as From<Vec<Value>>>::from ](
-    values: Vec<Value>,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Array(
-            values@.map(
-                |i: int, value: Value| value@,
-            ),
-        ),
-;
-
-pub assume_specification[ <Value as From<BTreeSet<Value>>>::from ](
-    values: BTreeSet<Value>,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Set(
-            values@.map(
-                |value: Value| value@,
-            ),
-        ),
-;
-
-pub assume_specification[ <Value as From<BTreeMap<Value, Value>>>::from ](
-    values: BTreeMap<Value, Value>,
-) -> (result: Value)
-    ensures
-        result@ == ValueView::Object(
-            values@.dom().map(
-                |key: Value| (
-                    key@,
-                    values@[key]@,
-                ),
             ),
         ),
 ;

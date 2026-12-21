@@ -5,12 +5,14 @@ use vstd::prelude::*;
 
 verus! {
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec::Vec;
 use crate::number::Number;
-use crate::value::Value;
+use crate::value::{Array, Object, Set as ValueSet, Value};
 use super::value_specs::*;
 use vstd::float::FloatBitsProperties;
-use vstd::std_specs::convert::FromSpecImpl;
+use vstd::std_specs::convert::{FromSpec, FromSpecImpl};
 use vstd::std_specs::iter::IteratorSpec;
 
 broadcast use super::rc_assumptions::axiom_make_mut_clone;
@@ -444,6 +446,53 @@ impl FromSpecImpl<&str> for Value {
     open spec fn obeys_from_spec() -> bool { false }
 
     uninterp spec fn from_spec(value: &str) -> Value;
+}
+
+// Verus models Rc::new as the identity in specifications, so these container
+// conversions can name their concrete results.
+impl FromSpecImpl<Array> for Value {
+    open spec fn obeys_from_spec() -> bool { true }
+
+    open spec fn from_spec(value: Array) -> Value {
+        Value::Array(crate::Rc::new(value))
+    }
+}
+
+impl FromSpecImpl<ValueSet> for Value {
+    open spec fn obeys_from_spec() -> bool { true }
+
+    open spec fn from_spec(value: ValueSet) -> Value {
+        Value::Set(crate::Rc::new(value))
+    }
+}
+
+impl FromSpecImpl<Vec<Value>> for Value {
+    open spec fn obeys_from_spec() -> bool { true }
+
+    open spec fn from_spec(value: Vec<Value>) -> Value {
+        Value::Array(crate::Rc::new(<Array as FromSpec<Vec<Value>>>::from_spec(value)))
+    }
+}
+
+// Object conversion freezes storage, and Set/Object construction from BTrees is
+// trusted; those steps have view-only contracts. These From methods still have
+// exact ValueView postconditions, but FromSpec cannot name their concrete results.
+impl FromSpecImpl<Object> for Value {
+    open spec fn obeys_from_spec() -> bool { false }
+
+    uninterp spec fn from_spec(value: Object) -> Value;
+}
+
+impl FromSpecImpl<BTreeSet<Value>> for Value {
+    open spec fn obeys_from_spec() -> bool { false }
+
+    uninterp spec fn from_spec(value: BTreeSet<Value>) -> Value;
+}
+
+impl FromSpecImpl<BTreeMap<Value, Value>> for Value {
+    open spec fn obeys_from_spec() -> bool { false }
+
+    uninterp spec fn from_spec(value: BTreeMap<Value, Value>) -> Value;
 }
 
 // Values outside the primitive 64-bit ranges allocate a BigInt. The executable
