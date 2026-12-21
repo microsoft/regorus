@@ -39,6 +39,20 @@ pub(super) enum MemoryBudgetLifecycle {
     ImplicitExecution,
     FfiResultSerialization,
     SuspendableExecution,
+    #[cfg(feature = "explanations")]
+    PartialEvaluation,
+}
+
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+impl MemoryBudgetLifecycle {
+    pub(super) const fn extends_execution(self) -> bool {
+        match self {
+            Self::FfiResultSerialization => true,
+            #[cfg(feature = "explanations")]
+            Self::PartialEvaluation => true,
+            _ => false,
+        }
+    }
 }
 
 /// The Rego Virtual Machine
@@ -210,6 +224,18 @@ pub struct RegoVM {
     /// Cached `Value` representation of `program.metadata`, computed once in
     /// `load_program()` and reused by `LoadMetadata` instructions.
     pub(super) metadata_value: Value,
+
+    /// Explanation recorder and its bookkeeping.
+    #[cfg(feature = "explanations")]
+    pub(super) explain: super::explain::ExplainHooks,
+
+    /// Unknown paths for partial evaluation.
+    #[cfg(feature = "explanations")]
+    pub(super) pe_settings: crate::explain::PartialEvalSettings,
+
+    /// Partial evaluation state; `Some` only during `partial_eval`.
+    #[cfg(feature = "explanations")]
+    pub(super) pe: Option<alloc::boxed::Box<super::partial_eval::PeState>>,
 }
 
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -300,6 +326,12 @@ impl RegoVM {
             cached_builtin_args: Vec::new(),
             virtual_element_on_non_collection: false,
             metadata_value: Value::Undefined,
+            #[cfg(feature = "explanations")]
+            explain: super::explain::ExplainHooks::default(),
+            #[cfg(feature = "explanations")]
+            pe_settings: crate::explain::PartialEvalSettings::default(),
+            #[cfg(feature = "explanations")]
+            pe: None,
         }
     }
 
@@ -310,14 +342,19 @@ impl RegoVM {
         vm
     }
 
-    /// Load a complete program for execution
+    /// Load a complete program, discarding any previous execution or suspension.
+    ///
+    /// Outstanding captured invocations end aborted in the old program's context.
+    /// The next evaluation starts a fresh invocation ID sequence.
     pub fn load_program(&mut self, program: Arc<Program>) {
+        self.release_previous_execution_state();
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         if matches!(
             self.memory_budget_lifecycle,
             MemoryBudgetLifecycle::SuspendableExecution
         ) {
-            self.release_previous_execution_state();
             self.finish_active_memory_budget_execution();
         }
 
@@ -491,7 +528,7 @@ impl RegoVM {
     ) -> Result<Value> {
         let missing_error = || VmError::HostAwaitResponseMissing {
             dest,
-            identifier: identifier.clone(),
+            identifier: identifier.clone().into(),
             pc: self.pc,
         };
 
@@ -553,10 +590,7 @@ impl RegoVM {
 
     #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
     pub(super) fn reset_memory_budget_state(&mut self) {
-        if matches!(
-            self.memory_budget_lifecycle,
-            MemoryBudgetLifecycle::FfiResultSerialization
-        ) {
+        if self.memory_budget_lifecycle.extends_execution() {
             return;
         }
 
@@ -870,9 +904,11 @@ impl RegoVM {
         };
 
         let budget = config.limit.get();
-        let (usage, exceeds_budget) = match self.memory_budget_lifecycle {
-            MemoryBudgetLifecycle::Inactive => return Ok(()),
-            MemoryBudgetLifecycle::SuspendableExecution => {
+        if self.memory_budget_lifecycle == MemoryBudgetLifecycle::Inactive {
+            return Ok(());
+        }
+        let (usage, exceeds_budget) =
+            if self.memory_budget_lifecycle == MemoryBudgetLifecycle::SuspendableExecution {
                 let usage = limits::current_memory_budget_usage()
                     .or(self.suspendable_memory_budget)
                     .ok_or_else(|| VmError::Internal {
@@ -880,17 +916,14 @@ impl RegoVM {
                         pc: self.pc,
                     })?;
                 (usage.requested_bytes(), usage.exceeds_limit(budget))
-            }
-            MemoryBudgetLifecycle::ImplicitExecution
-            | MemoryBudgetLifecycle::FfiResultSerialization => {
+            } else {
                 let current = limits::current_thread_live_bytes();
                 self.memory_budget_baseline = self.memory_budget_baseline.min(current);
                 let usage = current
                     .saturating_sub(self.memory_budget_baseline)
                     .unsigned_abs();
                 (usage, usage > budget)
-            }
-        };
+            };
         #[cfg(test)]
         {
             self.last_memory_budget_usage_for_test = Some(usage);
@@ -1050,6 +1083,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn get_register(&self, index: u8) -> Result<&Value> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref() {
+            pe.note_read(index, self.pc, self.register_stack.len());
+        }
         self.registers
             .get(usize::from(index))
             .ok_or(VmError::RegisterIndexOutOfBounds {
@@ -1065,6 +1102,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn take_register(&mut self, index: u8) -> Result<Value> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref() {
+            pe.note_read(index, self.pc, self.register_stack.len());
+        }
         let register_count = self.registers.len();
 
         let slot = self.registers.get_mut(usize::from(index)).ok_or(
@@ -1080,6 +1121,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn set_register(&mut self, index: u8, value: Value) -> Result<()> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref_mut() {
+            pe.note_write(index, self.pc, self.register_stack.len());
+        }
         let register_count = self.registers.len();
 
         let slot = self.registers.get_mut(usize::from(index)).ok_or(

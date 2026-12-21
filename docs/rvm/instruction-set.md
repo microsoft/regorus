@@ -84,7 +84,7 @@ instructions.
 | `Index`                    | `dest, container, key`        | Indexes container with runtime key.                         |
 | `IndexLiteral`             | `dest, container, literal_idx`| Indexes container using literal stored in program.          |
 | `ChainedIndex`             | `params_index=pN`             | Resolves multi-hop path from root register.                 |
-| `Contains`                 | `dest, collection, value`     | Checks membership; returns `Value::Bool`.                   |
+| `Contains`                 | `dest, collection, value`     | Checks membership; returns undefined if either operand is undefined, otherwise `Value::Bool`. |
 | `Count`                    | `dest, collection`            | Returns length or `Value::Undefined` for unsupported types. |
 | `VirtualDataDocumentLookup`| `params_index=pN`             | Evaluates `data` path, invoking rules lazily.               |
 
@@ -173,6 +173,9 @@ Parameter tables:
 - `BuiltinCallParams` / `FunctionCallParams` store destination register, index
   into builtin table / rule index, argument count and up to eight argument
   register numbers.
+- `FunctionCall` returns undefined without invoking the function if any input
+  argument is undefined. Defined values such as `false` and `null` remain valid
+  arguments.
 - The VM dynamically resizes registers when a callee requires a larger window
   using program metadata (`max_rule_window_size`).
 

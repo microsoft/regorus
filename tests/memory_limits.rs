@@ -25,6 +25,58 @@ use regorus::Rc;
 
 static LIMIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+#[derive(Default)]
+struct InvocationTrace {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+struct InvocationRecorder(Arc<Mutex<InvocationTrace>>);
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+impl regorus::explain::ExplanationRecorder for InvocationRecorder {
+    fn call_start(
+        &mut self,
+        _: &regorus::explain::HookContext,
+        event: &regorus::explain::CallStartEvent,
+    ) {
+        self.0
+            .lock()
+            .expect("trace lock")
+            .starts
+            .push(event.call_instance);
+    }
+
+    fn call_end(
+        &mut self,
+        context: &regorus::explain::HookContext,
+        event: &regorus::explain::CallEndEvent<'_>,
+    ) {
+        assert!(event.result.is_none(), "outstanding invocation must abort");
+        assert!(event.source.is_none());
+        self.0
+            .lock()
+            .expect("trace lock")
+            .ends
+            .push(context.call_instance.expect("captured invocation"));
+    }
+}
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+impl InvocationTrace {
+    fn assert_aborted(&self) {
+        assert!(!self.starts.is_empty());
+        let mut started = self.starts.clone();
+        let mut ended = self.ends.clone();
+        started.sort_unstable();
+        ended.sort_unstable();
+        assert!(started.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(started, ended);
+    }
+}
+
 struct LimitGuard {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
@@ -2084,6 +2136,10 @@ fn vm_memory_budget_is_enforced_during_compiled_host_await_resume() {
     vm.set_data(engine.get_data()).expect("set data");
     vm.set_input(Value::from_json_str(r#"{"value":"request"}"#).expect("valid input JSON"));
     vm.set_memory_budget_config(Some(memory_budget(TIGHT_MEMORY_BUDGET_BYTES)));
+    #[cfg(feature = "explanations")]
+    let trace = Arc::new(Mutex::new(InvocationTrace::default()));
+    #[cfg(feature = "explanations")]
+    vm.set_explanation_recorder(Box::new(InvocationRecorder(trace.clone())));
 
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.result")
@@ -2105,6 +2161,8 @@ fn vm_memory_budget_is_enforced_during_compiled_host_await_resume() {
             error: VmError::MemoryBudgetExceeded { .. }
         }
     ));
+    #[cfg(feature = "explanations")]
+    trace.lock().expect("trace lock").assert_aborted();
 }
 
 #[cfg(feature = "rvm")]
@@ -2171,6 +2229,10 @@ fn vm_memory_budget_load_program_abandons_suspended_continuation() {
     ));
     vm.set_input(Value::from_json_str(r#"{"value":"request"}"#).expect("valid input JSON"));
     vm.set_memory_budget_config(Some(memory_budget(RELAXED_MEMORY_BUDGET_BYTES)));
+    #[cfg(feature = "explanations")]
+    let trace = Arc::new(Mutex::new(InvocationTrace::default()));
+    #[cfg(feature = "explanations")]
+    vm.set_explanation_recorder(Box::new(InvocationRecorder(trace.clone())));
 
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.result")
@@ -2186,10 +2248,14 @@ fn vm_memory_budget_load_program_abandons_suspended_continuation() {
         SIMPLE_MODULE,
         "data.limit.allow",
     ));
+    #[cfg(feature = "explanations")]
+    trace.lock().expect("trace lock").assert_aborted();
     assert!(matches!(
         vm.resume(Some(Value::from("stale continuation"))),
         Err(VmError::InvalidResumeState { .. })
     ));
+    #[cfg(feature = "explanations")]
+    assert!(vm.take_explanation_recorder().is_some());
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.allow")
             .expect("new program can execute after abandonment"),
@@ -2333,4 +2399,690 @@ fn vm_memory_budgets_are_independent_across_threads() {
             value => panic!("expected relaxed array, got {value:?}"),
         }
     });
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_path_rendering_preserves_memory_errors() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
+
+    let mut guard = LimitGuard::lock();
+    let mut engine = Engine::new();
+    engine
+        .add_policy("p.rego".into(), "package test\nallow := true".into())
+        .unwrap();
+    let compiled = engine
+        .compile_with_entrypoint(&"data.test.allow".into())
+        .unwrap();
+    let program = Compiler::compile_from_policy(&compiled, &["data.test.allow"]).unwrap();
+    // A value supplied at an unknown path, and overlapping unknowns.
+    for (input, unknowns) in [
+        (r#"{"foo": 1}"#, vec![vec!["foo"]]),
+        ("{}", vec![vec!["foo"], vec!["foo", "bar"]]),
+    ] {
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_input(Value::from_json_str(input).unwrap());
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = unknowns.into_iter().map(UnknownPath::input_keys).collect();
+        vm.set_partial_eval_settings(settings);
+        guard.set_below_current_usage();
+        let result = vm.partial_eval("data.test.allow");
+        guard.disable_limit();
+        assert!(
+            matches!(
+                result,
+                Err(ExplainError::Vm(VmError::MemoryLimitExceeded { .. }))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[cfg(feature = "explanations")]
+fn partial_eval_vm(source: &str, filename: String) -> RegoVM {
+    let mut engine = Engine::new();
+    engine.add_policy(filename, source.into()).unwrap();
+    let compiled = engine
+        .compile_with_entrypoint(&"data.test.allow".into())
+        .unwrap();
+    let mut vm = RegoVM::new();
+    vm.load_program(Compiler::compile_from_policy(&compiled, &["data.test.allow"]).unwrap());
+    vm
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_root_and_numeric_validation_preserves_memory_errors() {
+    use regorus::explain::{
+        ExplainError, PartialEvalSettings, PathSegment, UnknownPath, UnknownRoot,
+    };
+
+    let mut guard = LimitGuard::lock();
+    for root in [UnknownRoot::Input, UnknownRoot::Context] {
+        for (input, segments, duplicate) in [
+            ("true", vec![], false),
+            ("[1]", vec![PathSegment::Index(0)], false),
+            ("null", vec![], true),
+            ("[]", vec![PathSegment::Index(0)], true),
+        ] {
+            let mut vm = partial_eval_vm("package test\nallow := true", "p.rego".into());
+            let input = Value::from_json_str(input).unwrap();
+            vm.set_input(input.clone());
+            vm.set_context(input);
+            let path = UnknownPath::new(root, segments);
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = if duplicate {
+                vec![path.clone(), path]
+            } else {
+                vec![path]
+            };
+            vm.set_partial_eval_settings(settings);
+            guard.set_below_current_usage();
+            let result = vm.partial_eval("data.test.allow");
+            guard.disable_limit();
+            assert!(
+                matches!(
+                    result,
+                    Err(ExplainError::Vm(VmError::MemoryLimitExceeded { .. }))
+                ),
+                "{root:?}, duplicate={duplicate}: {result:?}"
+            );
+            let result = vm.partial_eval("data.test.allow");
+            assert!(
+                matches!(
+                    result,
+                    Err(ExplainError::UnknownValueSupplied { .. })
+                        | Err(ExplainError::InvalidUnknownPath { .. })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                vm.execute_entry_point_by_name("data.test.allow").unwrap(),
+                Value::Bool(true)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_entry_memory_failure_publishes_error_state() {
+    use regorus::explain::ExplainError;
+
+    let mut guard = LimitGuard::lock();
+    let mut vm = partial_eval_temporary_vm(None);
+    assert_eq!(vm.partial_eval("entry").unwrap().result, Value::Bool(true));
+    guard.set_below_current_usage();
+    let result = vm.partial_eval("entry");
+    guard.disable_limit();
+    let Err(ExplainError::Vm(error @ VmError::MemoryLimitExceeded { limit: 1, .. })) = result
+    else {
+        panic!("expected entry memory failure, got {result:?}");
+    };
+    assert_eq!(vm.execution_state(), &ExecutionState::Error { error });
+    assert!(vm.get_registers().is_empty());
+    assert_eq!(vm.partial_eval("entry").unwrap().result, Value::Bool(true));
+    assert_eq!(
+        vm.execute_entry_point_by_name("entry").unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_transient_validation_memory_failure_publishes_error_state() {
+    use regorus::explain::{
+        ExplainError, PartialEvalSettings, PathSegment, ResidualStatus, UnknownPath, UnknownRoot,
+    };
+
+    let mut guard = LimitGuard::lock();
+    for root in [UnknownRoot::Input, UnknownRoot::Context] {
+        for global in [false, true] {
+            for key_len in [8, 256 * 1024] {
+                let mut vm = partial_eval_temporary_vm(None);
+                vm.set_input(Value::new_object());
+                vm.set_context(Value::new_object());
+                let mut settings = PartialEvalSettings::default();
+                settings.unknowns = vec![UnknownPath::new(
+                    root,
+                    [PathSegment::Key("x".repeat(key_len))],
+                )];
+                vm.set_partial_eval_settings(settings);
+                if global {
+                    guard.set_with_additional_budget(64 * 1024);
+                } else {
+                    vm.set_memory_budget_config(Some(memory_budget(64 * 1024)));
+                }
+                let result = vm.partial_eval("entry");
+                guard.disable_limit();
+                if key_len == 8 {
+                    let report = result.unwrap();
+                    assert_eq!(report.status, ResidualStatus::Exact);
+                    assert_eq!(report.result, Value::Bool(true));
+                } else {
+                    let Err(ExplainError::Vm(error)) = result else {
+                        panic!("expected validation memory failure, got {result:?}");
+                    };
+                    assert!(
+                        if global {
+                            matches!(error, VmError::MemoryLimitExceeded { usage, limit, .. }
+                                if usage > limit)
+                        } else {
+                            matches!(error, VmError::MemoryBudgetExceeded { usage, budget, .. }
+                                if usage > budget && budget == 64 * 1024)
+                        },
+                        "{root:?}, global={global}: {error:?}"
+                    );
+                    assert_eq!(vm.execution_state(), &ExecutionState::Error { error });
+                    assert!(vm.get_registers().is_empty());
+                }
+                vm.set_memory_budget_config(None);
+                let report = vm.partial_eval("entry").unwrap();
+                assert_eq!(report.status, ResidualStatus::Exact);
+                assert_eq!(report.result, Value::Bool(true));
+                let mut settings = PartialEvalSettings::default();
+                settings.unknowns = vec![UnknownPath::new(root, [])];
+                vm.set_partial_eval_settings(settings);
+                assert!(matches!(
+                    vm.partial_eval("entry"),
+                    Err(ExplainError::UnknownValueSupplied { .. })
+                ));
+                assert_eq!(vm.execution_state(), &ExecutionState::Ready);
+                vm.set_partial_eval_settings(PartialEvalSettings::default());
+                assert_eq!(vm.partial_eval("entry").unwrap().result, Value::Bool(true));
+                assert_eq!(
+                    vm.execute_entry_point_by_name("entry").unwrap(),
+                    Value::Bool(true)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_serialization_preflight_memory_failure_publishes_error_state() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
+
+    for key_len in [8, 8 * 1024] {
+        std::thread::spawn(move || {
+            let mut guard = LimitGuard::lock();
+            let mut vm = partial_eval_temporary_vm(None);
+            let key = "\0".repeat(key_len);
+            vm.set_input(
+                regorus::value::Object::from_iter([(Value::from(key.as_str()), Value::Bool(true))])
+                    .into(),
+            );
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = vec![UnknownPath::input_keys([key.as_str()])];
+            vm.set_partial_eval_settings(settings);
+            let before = mimalloc::current_thread_allocation_stats();
+            guard.set_with_additional_budget(64 * 1024);
+            let result = vm.partial_eval("entry");
+            let after = mimalloc::current_thread_allocation_stats();
+            let still_within_limit = regorus::check_global_memory_limit();
+            guard.disable_limit();
+            // The escaped JSON buffer's growth is denied before allocation, not by a checkpoint.
+            assert!(
+                after.peak - before.allocated < 64 * 1024,
+                "{before:?}, {after:?}"
+            );
+            assert!(still_within_limit.is_ok(), "{still_within_limit:?}");
+            if key_len == 8 {
+                assert!(matches!(
+                    result,
+                    Err(ExplainError::UnknownValueSupplied { .. })
+                ));
+                assert_eq!(vm.execution_state(), &ExecutionState::Ready);
+            } else {
+                let Err(ExplainError::Vm(error @ VmError::MemoryLimitExceeded { .. })) = result
+                else {
+                    panic!("expected serialization preflight memory failure, got {result:?}");
+                };
+                assert!(
+                    matches!(error, VmError::MemoryLimitExceeded { usage, limit, .. }
+                    if usage > limit)
+                );
+                assert_eq!(vm.execution_state(), &ExecutionState::Error { error });
+                assert!(vm.get_registers().is_empty());
+            }
+            let quoted = Value::from(key.as_str()).to_json_str_compact().unwrap();
+            assert_eq!(
+                vm.partial_eval("entry"),
+                Err(ExplainError::UnknownValueSupplied {
+                    path: format!("input[{quoted}]"),
+                })
+            );
+            assert_eq!(vm.execution_state(), &ExecutionState::Ready);
+            vm.set_partial_eval_settings(PartialEvalSettings::default());
+            assert_eq!(vm.partial_eval("entry").unwrap().result, Value::Bool(true));
+            assert_eq!(
+                vm.execute_entry_point_by_name("entry").unwrap(),
+                Value::Bool(true)
+            );
+        })
+        .join()
+        .expect("serialization preflight test thread");
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_transient_shadow_paths_are_budgeted() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, ResidualStatus, UnknownPath};
+    use regorus::rvm::{Instruction, Program};
+
+    let _guard = LimitGuard::lock();
+    for move_prefix in [false, true] {
+        for short_key in [false, true] {
+            let key = "x".repeat(if short_key {
+                8
+            } else if move_prefix {
+                32 * 1024
+            } else {
+                256 * 1024
+            });
+            let mut program = Program::new();
+            program.literals.push(Value::from(key.as_str()));
+            program.add_instruction(Instruction::LoadInput { dest: 0 }, None);
+            program.add_instruction(
+                Instruction::IndexLiteral {
+                    dest: 0,
+                    container: 0,
+                    literal_idx: 0,
+                },
+                None,
+            );
+            if move_prefix {
+                program.add_instruction(Instruction::Move { dest: 0, src: 0 }, None);
+                program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
+            }
+            program.add_instruction(Instruction::Return { value: 0 }, None);
+            program.add_entry_point("entry".into(), 0);
+            let mut vm = RegoVM::new();
+            vm.load_program(Arc::new(program));
+            vm.set_input(Value::new_object());
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = vec![if move_prefix {
+                UnknownPath::input_keys([key.as_str(), "u"])
+            } else {
+                UnknownPath::input_keys(["u"])
+            }];
+            vm.set_partial_eval_settings(settings);
+            vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+                limit: NonZeroU64::new(if move_prefix { 80 * 1024 } else { 64 * 1024 }).unwrap(),
+            }));
+            let result = vm.partial_eval("entry");
+            if short_key {
+                assert_eq!(result.unwrap().status, ResidualStatus::Exact);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+                    ),
+                    "move_prefix={move_prefix}: {result:?}"
+                );
+            }
+            vm.set_memory_budget_config(None);
+            let result = vm.partial_eval("entry").unwrap();
+            assert_eq!(result.status, ResidualStatus::Exact);
+            assert_eq!(
+                result.result,
+                if move_prefix {
+                    Value::Bool(true)
+                } else {
+                    Value::Undefined
+                }
+            );
+        }
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_validation_is_in_the_memory_budget() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
+
+    let _guard = LimitGuard::lock();
+    let mut vm = partial_eval_vm("package test\nallow := true", "p.rego".into());
+    vm.set_input(Value::new_object());
+    let key = "x".repeat(256 * 1024);
+    let path = UnknownPath::input_keys([key.as_str()]);
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![path.clone(), path];
+    vm.set_partial_eval_settings(settings);
+    vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+        limit: NonZeroU64::new(64 * 1024).unwrap(),
+    }));
+    assert!(matches!(
+        vm.partial_eval("data.test.allow"),
+        Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+    ));
+    vm.set_memory_budget_config(None);
+    assert!(matches!(
+        vm.partial_eval("data.test.allow"),
+        Err(ExplainError::InvalidUnknownPath { .. })
+    ));
+    vm.set_partial_eval_settings(PartialEvalSettings::default());
+    assert_eq!(
+        vm.partial_eval("data.test.allow").unwrap().result,
+        Value::Bool(true)
+    );
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_warning_is_in_the_memory_budget() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, ResidualStatus, UnknownPath};
+
+    let _guard = LimitGuard::lock();
+    for filename_len in [8, 256 * 1024] {
+        let source = "package test\nallow if { input.foo }";
+        let mut vm = partial_eval_vm(source, "p".repeat(filename_len));
+        vm.set_input(Value::new_object());
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = vec![UnknownPath::input_keys(["foo"])];
+        vm.set_partial_eval_settings(settings);
+        vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+            limit: NonZeroU64::new(64 * 1024).unwrap(),
+        }));
+        let result = vm.partial_eval("data.test.allow");
+        if filename_len > 64 * 1024 {
+            assert!(matches!(
+                result,
+                Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+            ));
+            assert!(matches!(
+                vm.execution_state(),
+                ExecutionState::Error {
+                    error: VmError::MemoryBudgetExceeded { .. }
+                }
+            ));
+            assert!(vm.get_registers().is_empty());
+        } else {
+            assert_eq!(result.unwrap().status, ResidualStatus::Unsupported);
+        }
+        vm.set_memory_budget_config(None);
+        let report = vm.partial_eval("data.test.allow").unwrap();
+        assert_eq!(report.status, ResidualStatus::Unsupported);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].len() >= filename_len);
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_warning_after_vm_error_is_budgeted() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, ResidualStatus, UnknownPath};
+    use regorus::rvm::program::SpanInfo;
+
+    let _guard = LimitGuard::lock();
+    for filename_len in [8, 256 * 1024] {
+        let mut program = Program::new();
+        let source = program.add_source("p".repeat(filename_len), "input == input".into());
+        program.add_instruction(
+            Instruction::LoadInput { dest: 0 },
+            Some(SpanInfo::new(source, 1, 1, 5)),
+        );
+        program.add_instruction(
+            Instruction::Eq {
+                dest: 0,
+                left: 0,
+                right: 0,
+            },
+            Some(SpanInfo::new(source, 1, 1, 14)),
+        );
+        program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
+        program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
+        program.add_instruction(
+            Instruction::Lt {
+                dest: 0,
+                left: 0,
+                right: 1,
+            },
+            None,
+        );
+        program.add_instruction(Instruction::Return { value: 0 }, None);
+        program.add_entry_point("entry".into(), 0);
+        let mut vm = RegoVM::new();
+        vm.load_program(Arc::new(program));
+        vm.set_input(Value::new_object());
+        vm.set_strict_builtin_errors(true);
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = vec![UnknownPath::input_keys(["foo"])];
+        vm.set_partial_eval_settings(settings);
+        vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+            limit: NonZeroU64::new(64 * 1024).unwrap(),
+        }));
+        let result = vm.partial_eval("entry");
+        if filename_len > 64 * 1024 {
+            assert!(matches!(
+                result,
+                Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+            ));
+            assert!(matches!(
+                vm.execution_state(),
+                ExecutionState::Error {
+                    error: VmError::MemoryBudgetExceeded { .. }
+                }
+            ));
+        } else {
+            assert_eq!(result.unwrap().status, ResidualStatus::Unsupported);
+            assert!(matches!(
+                vm.execution_state(),
+                ExecutionState::Error {
+                    error: VmError::ArithmeticError { pc: 4, .. }
+                }
+            ));
+        }
+        assert!(vm.get_registers().is_empty());
+        vm.set_memory_budget_config(None);
+        assert_eq!(
+            vm.partial_eval("entry").unwrap().status,
+            ResidualStatus::Unsupported
+        );
+    }
+}
+
+#[cfg(feature = "explanations")]
+fn partial_eval_temporary_vm(filename: Option<String>) -> RegoVM {
+    use regorus::rvm::program::SpanInfo;
+
+    let mut program = Program::new();
+    let span = filename.map(|name| {
+        let source = program.add_source(name, "input".into());
+        SpanInfo::new(source, 1, 1, 5)
+    });
+    program.add_instruction(
+        if span.is_some() {
+            Instruction::LoadInput { dest: 0 }
+        } else {
+            Instruction::LoadTrue { dest: 0 }
+        },
+        span.clone(),
+    );
+    program.add_instruction(Instruction::Return { value: 0 }, span);
+    program.add_entry_point("entry".into(), 0);
+    let mut vm = RegoVM::new();
+    vm.load_program(Arc::new(program));
+    vm
+}
+
+#[cfg(feature = "explanations")]
+fn partial_eval_temporary_check(
+    vm: &mut RegoVM,
+    budget: u64,
+    guard: LimitGuard,
+) -> Result<regorus::explain::PartialEvalResult, regorus::explain::ExplainError> {
+    use regorus::explain::ExplainError;
+
+    vm.set_memory_budget_config(Some(memory_budget(budget)));
+    let before = mimalloc::current_thread_allocation_stats();
+    let result = vm.partial_eval("entry");
+    let after = mimalloc::current_thread_allocation_stats();
+    drop(guard);
+    assert!(
+        before.peak - before.allocated < budget as i64,
+        "setup must not hide the evaluation peak: {before:?}"
+    );
+    let memory_error = matches!(
+        result,
+        Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+    );
+    let peak = after.peak - before.allocated;
+    eprintln!("partial evaluation: budget={budget}, peak={peak}, memory_error={memory_error}");
+    // Eliminating a temporary is as valid as checking it while it is live.
+    assert!(
+        memory_error || peak <= budget as i64,
+        "transient allocation escaped the VM budget: budget={budget}, \
+         before={before:?}, after={after:?}"
+    );
+    result
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_temporary_lookup_peak_is_accounted() {
+    use regorus::explain::{PartialEvalSettings, ResidualStatus, UnknownPath, UnknownRoot};
+
+    for root in [UnknownRoot::Input, UnknownRoot::Context] {
+        for key_len in [8, 40 * 1024] {
+            std::thread::spawn(move || {
+                let guard = LimitGuard::lock();
+                let mut vm = partial_eval_temporary_vm(None);
+                vm.set_input(Value::new_object());
+                vm.set_context(Value::new_object());
+                let key = "x".repeat(key_len);
+                let mut settings = PartialEvalSettings::default();
+                settings.unknowns = vec![UnknownPath::new(
+                    root,
+                    vec![regorus::explain::PathSegment::Key(key)],
+                )];
+                vm.set_partial_eval_settings(settings);
+                let result = partial_eval_temporary_check(&mut vm, 64 * 1024, guard);
+                if key_len == 8 {
+                    assert!(result.is_ok(), "small absent key must fit: {result:?}");
+                }
+                if let Ok(report) = result {
+                    assert_eq!(report.status, ResidualStatus::Exact);
+                    assert_eq!(report.result, Value::Bool(true));
+                }
+                let guard = LimitGuard::lock();
+                vm.set_memory_budget_config(None);
+                let report = vm.partial_eval("entry");
+                vm.set_partial_eval_settings(PartialEvalSettings::default());
+                let reused = vm.partial_eval("entry");
+                drop(guard);
+                let report = report.unwrap();
+                assert_eq!(report.status, ResidualStatus::Exact);
+                assert_eq!(report.result, Value::Bool(true));
+                assert_eq!(reused.unwrap().result, Value::Bool(true));
+            })
+            .join()
+            .expect("lookup peak test thread");
+        }
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_temporary_path_rendering_peak_is_accounted() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
+
+    for key in ["λ\"\\\n".into(), "x".repeat(20 * 1024)] {
+        std::thread::spawn(move || {
+            let guard = LimitGuard::lock();
+            let mut vm = partial_eval_temporary_vm(None);
+            let input =
+                regorus::value::Object::from_iter([(Value::from(key.as_str()), Value::Bool(true))])
+                    .into();
+            vm.set_input(input);
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = vec![UnknownPath::input_keys([key.as_str()])];
+            vm.set_partial_eval_settings(settings);
+            let result = partial_eval_temporary_check(&mut vm, 96 * 1024, guard);
+            if key.len() < 1024 {
+                assert!(matches!(
+                    result,
+                    Err(ExplainError::UnknownValueSupplied { .. })
+                ));
+            }
+            assert!(matches!(
+                result,
+                Err(ExplainError::UnknownValueSupplied { .. })
+                    | Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+            ));
+            let guard = LimitGuard::lock();
+            vm.set_memory_budget_config(None);
+            let expected = Value::from(key.as_str())
+                .to_json_str_compact()
+                .map(|quoted| format!("input[{quoted}]"));
+            let diagnostic = vm.partial_eval("entry");
+            vm.set_partial_eval_settings(PartialEvalSettings::default());
+            let reused = vm.partial_eval("entry");
+            drop(guard);
+            match diagnostic {
+                Err(ExplainError::UnknownValueSupplied { path }) => {
+                    assert_eq!(path, expected.unwrap());
+                }
+                other => panic!("expected supplied-value diagnostic, got {other:?}"),
+            }
+            assert_eq!(reused.unwrap().result, Value::Bool(true));
+        })
+        .join()
+        .expect("path rendering peak test thread");
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_temporary_warning_peak_is_accounted() {
+    use regorus::explain::{PartialEvalSettings, ResidualStatus, UnknownPath};
+
+    for filename_len in [8, 40 * 1024] {
+        std::thread::spawn(move || {
+            let guard = LimitGuard::lock();
+            let mut vm = partial_eval_temporary_vm(Some("p".repeat(filename_len)));
+            vm.set_input(Value::new_object());
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = vec![UnknownPath::input_keys(["foo"])];
+            vm.set_partial_eval_settings(settings);
+            let result = partial_eval_temporary_check(&mut vm, 64 * 1024, guard);
+            if filename_len == 8 {
+                assert!(result.is_ok(), "small warning must fit: {result:?}");
+            }
+            if let Ok(report) = result {
+                assert_eq!(report.status, ResidualStatus::Unsupported);
+                assert_eq!(report.warnings.len(), 1);
+            } else {
+                assert!(matches!(
+                    vm.execution_state(),
+                    ExecutionState::Error {
+                        error: VmError::MemoryBudgetExceeded { .. }
+                    }
+                ));
+                assert!(vm.get_registers().is_empty());
+            }
+            let guard = LimitGuard::lock();
+            vm.set_memory_budget_config(None);
+            let report = vm.partial_eval("entry");
+            vm.set_partial_eval_settings(PartialEvalSettings::default());
+            let reused = vm.partial_eval("entry");
+            drop(guard);
+            let report = report.unwrap();
+            assert_eq!(report.status, ResidualStatus::Unsupported);
+            assert_eq!(
+                report.warnings,
+                vec![format!(
+                    "partial evaluation unsupported: `Return` reads a value that depends on unknown input at {}:1:1",
+                    "p".repeat(filename_len)
+                )]
+            );
+            assert_eq!(reused.unwrap().status, ResidualStatus::Exact);
+        })
+        .join()
+        .expect("warning peak test thread");
+    }
 }

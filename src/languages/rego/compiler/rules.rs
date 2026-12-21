@@ -601,6 +601,29 @@ impl<'a> Compiler<'a> {
 
                             self.emit_instruction(Instruction::RuleReturn {}, value_expr.span());
                             self.pop_scope();
+                        } else if let RuleHead::Func { .. } = head {
+                            let span = self.context_stack.last().unwrap().span.clone();
+                            let body_entry_point = self.program.instructions.len() as u32;
+                            body_entry_points.push(body_entry_point);
+
+                            self.push_scope();
+                            self.reset_rule_definition_registers();
+
+                            self.emit_instruction(
+                                Instruction::RuleInit {
+                                    result_reg: result_register,
+                                    rule_index,
+                                },
+                                &span,
+                            );
+                            self.emit_instruction(
+                                Instruction::LoadTrue {
+                                    dest: result_register,
+                                },
+                                &span,
+                            );
+                            self.emit_instruction(Instruction::RuleReturn {}, &span);
+                            self.pop_scope();
                         }
                     } else {
                         for (body_idx, body) in bodies.iter().enumerate() {

@@ -7,6 +7,7 @@
 use super::*;
 use crate::value::Value;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -18,6 +19,8 @@ use alloc::vec::Vec;
 /// redacted.
 pub fn complete_rule_report() -> ExplanationReport {
     let role = ConditionExplanation {
+        completed_scope: None,
+        call_uses: None,
         site_id: 0,
         owner: owner("data.test.allow", 0),
         outcome: Outcome::Failure,
@@ -27,6 +30,8 @@ pub fn complete_rule_report() -> ExplanationReport {
         binding: None,
     };
     let token = ConditionExplanation {
+        completed_scope: None,
+        call_uses: None,
         site_id: 1,
         owner: owner("data.test.allow", 0),
         outcome: Outcome::Success,
@@ -36,6 +41,7 @@ pub fn complete_rule_report() -> ExplanationReport {
         binding: None,
     };
     ExplanationReport {
+        query_conditions: None,
         query: query("data.test.allow"),
         query_result: Value::from(true),
         rules: vec![RuleExplanation {
@@ -50,6 +56,9 @@ pub fn complete_rule_report() -> ExplanationReport {
                 definition(1, 1, Outcome::Success, 7, vec![token]),
             ],
             results: None,
+            attempts: None,
+            scopes: None,
+            calls: None,
         }],
         checks: vec![
             ConditionSite {
@@ -75,12 +84,16 @@ pub fn complete_rule_report() -> ExplanationReport {
 pub fn partial_set_report() -> ExplanationReport {
     let names: BTreeSet<Value> = [Value::from("bob")].into_iter().collect();
     let in_users = ConditionExplanation {
+        completed_scope: None,
+        call_uses: None,
         site_id: 0,
         owner: owner("data.test.deny", 0),
         outcome: Outcome::Success,
         left: None,
         right: None,
         witness: Some(LoopWitness {
+            key_binding: None,
+            value_binding: None,
             iterations: 2,
             successes: 1,
             sample_key: Some(known(Value::from(1_u64), None)),
@@ -89,6 +102,7 @@ pub fn partial_set_report() -> ExplanationReport {
         binding: Some(String::from("name")),
     };
     ExplanationReport {
+        query_conditions: None,
         query: query("data.test.deny"),
         query_result: Value::from(names.clone()),
         rules: vec![RuleExplanation {
@@ -100,6 +114,9 @@ pub fn partial_set_report() -> ExplanationReport {
             emissions: vec![emission(None, Value::from("bob"), vec![in_users.clone()])],
             definitions: vec![definition(0, 0, Outcome::Success, 3, vec![in_users])],
             results: None,
+            attempts: None,
+            scopes: None,
+            calls: None,
         }],
         checks: vec![ConditionSite {
             site_id: 0,
@@ -119,12 +136,16 @@ pub fn partial_object_report() -> ExplanationReport {
         .collect();
     let labels = Value::from(labels);
     let in_tags = ConditionExplanation {
+        completed_scope: None,
+        call_uses: None,
         site_id: 0,
         owner: owner("data.test.labels", 0),
         outcome: Outcome::Success,
         left: None,
         right: None,
         witness: Some(LoopWitness {
+            key_binding: None,
+            value_binding: None,
             iterations: 1,
             successes: 1,
             sample_key: Some(known(Value::from("env"), None)),
@@ -133,6 +154,7 @@ pub fn partial_object_report() -> ExplanationReport {
         binding: None,
     };
     ExplanationReport {
+        query_conditions: None,
         query: query("data.test.labels"),
         query_result: labels.clone(),
         rules: vec![RuleExplanation {
@@ -148,6 +170,9 @@ pub fn partial_object_report() -> ExplanationReport {
             )],
             definitions: vec![definition(0, 0, Outcome::Success, 3, vec![in_tags])],
             results: None,
+            attempts: None,
+            scopes: None,
+            calls: None,
         }],
         checks: vec![ConditionSite {
             site_id: 0,
@@ -184,9 +209,15 @@ pub fn attributed_report() -> ExplanationReport {
         count: Some(Count::Exact(count)),
     };
     let proof = Derivation {
+        eligibility: None,
+        call_uses: None,
         definition: 0,
         body: 0,
+        attempt: None,
+        conditionality: None,
         conditions: vec![ConditionExplanation {
+            completed_scope: None,
+            call_uses: None,
             site_id: 2,
             owner: owner("data.test.deny", 0),
             outcome: Outcome::Success,
@@ -195,7 +226,7 @@ pub fn attributed_report() -> ExplanationReport {
             witness: None,
             binding: None,
         }],
-        bindings: vec![
+        bindings: Some(vec![
             IterationBinding {
                 site_id: 0,
                 collection: 0,
@@ -208,11 +239,12 @@ pub fn attributed_report() -> ExplanationReport {
                 key: ReportedValue::Known(Value::from(0_u64)),
                 value: ReportedValue::Known(Value::from("public")),
             },
-        ],
+        ]),
     };
     let result = ResultExplanation {
         key: None,
         value: ReportedValue::Known(Value::from("public")),
+        conditionality: None,
         derivations_total: Count::Exact(2),
         distinct_elements: vec![
             distinct(0, "input.resources[_]", 0, 2),
@@ -229,6 +261,7 @@ pub fn attributed_report() -> ExplanationReport {
         operator: None,
     };
     ExplanationReport {
+        query_conditions: None,
         query: query("data.test.deny"),
         query_result: Value::from(public.clone()),
         rules: vec![RuleExplanation {
@@ -240,6 +273,9 @@ pub fn attributed_report() -> ExplanationReport {
             emissions: Vec::new(),
             definitions: Vec::new(),
             results: Some(vec![result]),
+            attempts: None,
+            scopes: None,
+            calls: None,
         }],
         checks: vec![
             iteration(0, "some r in input.resources"),
@@ -264,6 +300,7 @@ pub fn conflict_report() -> ExplanationReport {
     let mut target = query("data.test.allow");
     target.with_overrides = true;
     ExplanationReport {
+        query_conditions: None,
         query: target,
         query_result: Value::Undefined,
         rules: vec![RuleExplanation {
@@ -271,6 +308,7 @@ pub fn conflict_report() -> ExplanationReport {
             call_instance: 0,
             kind: RuleKind::Complete,
             outcome: RuleOutcome::Conflict {
+                key: None,
                 values: vec![
                     ReportedValue::Known(Value::from(true)),
                     ReportedValue::Known(Value::from(false)),
@@ -280,6 +318,9 @@ pub fn conflict_report() -> ExplanationReport {
             emissions: Vec::new(),
             definitions: Vec::new(),
             results: None,
+            attempts: None,
+            scopes: None,
+            calls: None,
         }],
         checks: Vec::new(),
     }
@@ -296,6 +337,7 @@ pub fn partial_eval_result() -> PartialEvalResult {
         input_path: Some(String::from("input.role")),
         value: Some(Value::from("admin")),
         negated: Vec::new(),
+        call: None,
         rule: Some(String::from("data.test.allow")),
         location: Some(location(3, 5)),
     };
@@ -306,6 +348,7 @@ pub fn partial_eval_result() -> PartialEvalResult {
         input_path: Some(String::from("input.locked")),
         value: None,
         negated: Vec::new(),
+        call: None,
         rule: None,
         location: None,
     };
@@ -316,6 +359,7 @@ pub fn partial_eval_result() -> PartialEvalResult {
         input_path: None,
         value: None,
         negated: vec![locked],
+        call: None,
         rule: Some(String::from("data.test.allow")),
         location: None,
     };
@@ -328,11 +372,15 @@ pub fn partial_eval_result() -> PartialEvalResult {
                 key: None,
                 value: Value::from(true),
                 conditions: vec![role],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
             },
             ResidualQuery {
                 key: None,
                 value: Value::from(true),
                 conditions: vec![not_locked],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
             },
         ],
         warnings: Vec::new(),
@@ -349,6 +397,7 @@ pub fn partial_eval_set_result() -> PartialEvalResult {
         input_path: Some(String::from("input.role")),
         value: Some(Value::from("admin")),
         negated: Vec::new(),
+        call: None,
         rule: None,
         location: None,
     };
@@ -359,6 +408,7 @@ pub fn partial_eval_set_result() -> PartialEvalResult {
         input_path: Some(String::from("input.locked")),
         value: None,
         negated: Vec::new(),
+        call: None,
         rule: None,
         location: None,
     };
@@ -371,11 +421,15 @@ pub fn partial_eval_set_result() -> PartialEvalResult {
                 key: None,
                 value: Value::from("admin"),
                 conditions: vec![role],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
             },
             ResidualQuery {
                 key: None,
                 value: Value::from("locked"),
                 conditions: vec![locked],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
             },
         ],
         warnings: Vec::new(),
@@ -399,10 +453,102 @@ pub fn partial_eval_object_result() -> PartialEvalResult {
                 input_path: Some(String::from("input.env")),
                 value: Some(Value::from("prod")),
                 negated: Vec::new(),
+                call: None,
                 rule: None,
                 location: None,
             }],
+            status: ResidualAlternativeStatus::Exact,
+            unresolved: None,
         }],
+        warnings: Vec::new(),
+    }
+}
+
+/// `allow if startswith(input.name, "svc-")` and
+/// `allow if regex.match("^prod-", data.env.name)`, with `input.name` and
+/// `data.env.name` unknown.
+pub fn partial_eval_builtin_call_result() -> PartialEvalResult {
+    fn call(text: &str, name: &str, arguments: Vec<ResidualArgument>) -> ResidualQuery {
+        ResidualQuery {
+            key: None,
+            value: Value::from(true),
+            conditions: vec![ResidualCondition {
+                text: String::from(text),
+                kind: ResidualKind::BuiltinCall,
+                operator: None,
+                input_path: None,
+                value: None,
+                negated: Vec::new(),
+                call: Some(ResidualCall {
+                    name: String::from(name),
+                    arguments,
+                }),
+                rule: None,
+                location: None,
+            }],
+            status: ResidualAlternativeStatus::Exact,
+            unresolved: None,
+        }
+    }
+    PartialEvalResult {
+        kind: RuleKind::Complete,
+        status: ResidualStatus::Exact,
+        result: Value::Undefined,
+        residual_queries: vec![
+            call(
+                r#"startswith(input.name, "svc-")"#,
+                "startswith",
+                vec![
+                    ResidualArgument::InputPath(String::from("input.name")),
+                    ResidualArgument::Value(Value::from("svc-")),
+                ],
+            ),
+            call(
+                r#"regex.match("^prod-", data.env.name)"#,
+                "regex.match",
+                vec![
+                    ResidualArgument::Value(Value::from("^prod-")),
+                    ResidualArgument::InputPath(String::from("data.env.name")),
+                ],
+            ),
+        ],
+        warnings: Vec::new(),
+    }
+}
+
+/// `deny contains "public access" if input.properties.publicNetworkAccess ==
+/// "Enabled"` and `deny contains sprintf("bad sku %s", [input.sku.name]) if
+/// input.sku.tier == "Free"`, with all of `input` unknown. The second
+/// message can't be built, so its alternative is unresolved.
+pub fn partial_eval_partial_result() -> PartialEvalResult {
+    PartialEvalResult {
+        kind: RuleKind::PartialSet,
+        status: ResidualStatus::Partial,
+        result: Value::Undefined,
+        residual_queries: vec![
+            ResidualQuery {
+                key: None,
+                value: Value::from("public access"),
+                conditions: vec![residual_equals(
+                    "input.properties.publicNetworkAccess",
+                    "Enabled",
+                )],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
+            },
+            ResidualQuery {
+                key: None,
+                value: Value::Undefined,
+                conditions: vec![residual_equals("input.sku.tier", "Free")],
+                status: ResidualAlternativeStatus::Unresolved,
+                unresolved: Some(ResidualUnresolved {
+                    reason: ResidualUnresolvedReason::UnknownValue,
+                    detail: Some(String::from(
+                        r#"sprintf("bad sku %s", [input.sku.name]) depends on unknown input"#,
+                    )),
+                }),
+            },
+        ],
         warnings: Vec::new(),
     }
 }
@@ -423,7 +569,9 @@ pub fn partial_eval_conflict_result() -> PartialEvalResult {
     }
 }
 
-/// `msg := input.name`, whose value is computed from unknown input.
+/// `ports := {80, 443} if input.public`: the residual value is a set, which
+/// JSON can't distinguish from an array, so the whole result is
+/// unsupported.
 pub fn partial_eval_unsupported_result() -> PartialEvalResult {
     PartialEvalResult {
         kind: RuleKind::Complete,
@@ -431,30 +579,38 @@ pub fn partial_eval_unsupported_result() -> PartialEvalResult {
         result: Value::Undefined,
         residual_queries: Vec::new(),
         warnings: vec![String::from(
-            "data.test.msg: the value depends on unknown input",
+            "data.test.ports: the value is a set, which JSON can't distinguish from an array",
         )],
     }
 }
 
 pub fn known(value: Value, path: Option<&str>) -> Operand {
     Operand {
+        parameter_origins: None,
+        call_uses: None,
         value: ReportedValue::Known(value),
         path: path.map(String::from),
         concrete_path: ConcretePath::NotCaptured,
+        origins: None,
     }
 }
 
 pub fn redacted(path: &str) -> Operand {
     Operand {
+        parameter_origins: None,
+        call_uses: None,
         value: ReportedValue::Redacted,
         path: Some(String::from(path)),
         concrete_path: ConcretePath::NotCaptured,
+        origins: None,
     }
 }
 
 /// A query naming `rule`, whose top-level evaluation is call instance 0.
 pub fn query(rule: &str) -> QueryTarget {
     QueryTarget {
+        calls: None,
+        scopes: None,
         entry_point: String::from(rule),
         rule: Some(String::from(rule)),
         call_instance: Some(0),
@@ -466,6 +622,8 @@ pub fn owner(rule: &str, call_instance: u64) -> ConditionOwner {
     ConditionOwner {
         rule: String::from(rule),
         call_instance,
+        attempt: None,
+        scope: None,
     }
 }
 
@@ -481,6 +639,87 @@ pub fn partial_eval_nested_collection_unsupported() -> PartialEvalResult {
         warnings: vec![String::from(
             "input.x in [{1, 2}]: nested set is not JSON-lossless",
         )],
+    }
+}
+
+/// `labels` with alternatives on mutually exclusive values of `input.mode`,
+/// so none can hold together and an unresolved key can't conflict:
+///
+/// ```rego
+/// labels["a"] := 1 if input.mode == "a"
+/// labels[input.name] := 2 if input.mode == "b"
+/// labels["c"] := 3 if { input.mode == "c"; glob.match("*.x", [], input.host) }
+/// labels["d"] := 4 if { input.mode == "d"; every p in input.ports { p > 0 } }
+/// ```
+pub fn partial_eval_partial_object_result() -> PartialEvalResult {
+    fn unresolved(
+        key: Option<&str>,
+        value: i64,
+        mode: &str,
+        reason: ResidualUnresolvedReason,
+        detail: Option<&str>,
+    ) -> ResidualQuery {
+        ResidualQuery {
+            key: key.map(Value::from),
+            value: Value::from(value),
+            conditions: vec![residual_equals("input.mode", mode)],
+            status: ResidualAlternativeStatus::Unresolved,
+            unresolved: Some(ResidualUnresolved {
+                reason,
+                detail: detail.map(String::from),
+            }),
+        }
+    }
+    PartialEvalResult {
+        kind: RuleKind::PartialObject,
+        status: ResidualStatus::Partial,
+        result: Value::Undefined,
+        residual_queries: vec![
+            ResidualQuery {
+                key: Some(Value::from("a")),
+                value: Value::from(1),
+                conditions: vec![residual_equals("input.mode", "a")],
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
+            },
+            unresolved(
+                None,
+                2,
+                "b",
+                ResidualUnresolvedReason::TaintedKey,
+                Some("the key input.name is unknown"),
+            ),
+            unresolved(
+                Some("c"),
+                3,
+                "c",
+                ResidualUnresolvedReason::UnsupportedBuiltin,
+                Some("glob.match"),
+            ),
+            unresolved(
+                Some("d"),
+                4,
+                "d",
+                ResidualUnresolvedReason::UnsupportedConstruct,
+                None,
+            ),
+        ],
+        warnings: Vec::new(),
+    }
+}
+
+/// `path == "value"`, as a residual condition with no rule or location.
+fn residual_equals(path: &str, value: &str) -> ResidualCondition {
+    ResidualCondition {
+        text: format!(r#"{path} == "{value}""#),
+        kind: ResidualKind::ConditionHolds,
+        operator: Some(Operator::Eq),
+        input_path: Some(String::from(path)),
+        value: Some(Value::from(value)),
+        negated: Vec::new(),
+        call: None,
+        rule: None,
+        location: None,
     }
 }
 
