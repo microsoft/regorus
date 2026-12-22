@@ -109,6 +109,7 @@ rand = ["dep:rand"]
 
 [dependencies]
 anyhow = { version = "1.0.102", default-features = false }
+aho-corasick = { version = "1.1", default-features = false }
 serde = {version = "1.0.150", default-features = false, features = ["derive", "rc", "alloc"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["alloc", "raw_value"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"], optional = true }

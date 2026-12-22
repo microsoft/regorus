@@ -18,6 +18,7 @@ use crate::number::Number;
 use crate::value::Value;
 use crate::*;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{bail, Result};
 
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -1127,37 +1128,63 @@ fn replace_n(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -
     if patterns.is_empty() && empty_replacement.is_none() {
         return Ok(Value::String(s));
     }
+    // The pattern list is memory too, so it is checked before the search starts.
+    enforce_limit()?;
 
-    let mut output = String::with_capacity(s.len());
-    let mut rest: &str = s.as_ref();
+    // Leftmost-first matching gives the same result as trying each key at each position
+    // in sorted order: the leftmost match wins, and among keys matching there the one first
+    // in `patterns` wins. Searching is linear in the input, unlike comparing every key
+    // with every position.
+    let automaton = if patterns.is_empty() {
+        None
+    } else {
+        let keys = patterns.iter().map(|(k, _)| k.as_bytes());
+        match AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(keys)
+        {
+            Ok(automaton) => Some(automaton),
+            Err(e) => {
+                bail!(span.error(format!("`{name}` could not build its patterns: {e}").as_str()))
+            }
+        }
+    };
+    enforce_limit()?;
+
+    let text: &str = s.as_ref();
+    let mut matches = automaton.as_ref().map(|a| a.find_iter(text));
+    let mut next_match = matches.as_mut().and_then(|m| m.next());
+    // Output is built from the input one character at a time, or one matched key at a time.
+    // Starting with no capacity means a deletion does not reserve the whole input first.
+    let mut output = String::new();
+    let mut i = 0;
     loop {
-        // An empty key matches before every character and at the end of the
-        // input, ahead of any other pattern at that position (it sorts first).
-        // Go steps over bytes here; stepping over chars keeps the output valid UTF-8.
+        // An empty key matches before every character and at the end of the input, ahead
+        // of any other pattern at that position (it sorts first).
         if let Some(v) = &empty_replacement {
             output.push_str(v);
             enforce_limit()?;
         }
 
-        if let Some((v, remaining)) = patterns
-            .iter()
-            .find_map(|(k, v)| rest.strip_prefix(k.as_ref()).map(|r| (v, r)))
-        {
-            output.push_str(v);
-            rest = remaining;
-            enforce_limit()?;
-            continue;
+        if let Some(m) = next_match {
+            if m.start() == i {
+                output.push_str(&patterns[m.pattern().as_usize()].1);
+                enforce_limit()?;
+                i = m.end();
+                next_match = matches.as_mut().and_then(|it| it.next());
+                continue;
+            }
         }
 
-        let mut chars = rest.chars();
-        match chars.next() {
+        match text[i..].chars().next() {
             Some(c) => {
                 output.push(c);
-                rest = chars.as_str();
+                i += c.len_utf8();
             }
             None => break,
         }
     }
+    enforce_limit()?;
 
     Ok(Value::String(output.into()))
 }
