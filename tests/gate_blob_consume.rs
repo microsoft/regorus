@@ -15,12 +15,16 @@ use regorus::{Engine, Rc, Value};
 
 const HDR: usize = 25; // MAGIC(4) version(4) 4x len(4) rego_v0(1)
 
-fn sample() -> Vec<u8> {
+fn sample_program() -> Program {
     let mut p = Program::new();
     p.entry_points.insert("main".to_string(), 0usize);
     p.rule_tree = regorus::Value::from(7i64);
     p.rego_v0 = false;
-    p.serialize_binary().expect("serialize")
+    p
+}
+
+fn sample() -> Vec<u8> {
+    sample_program().serialize_binary().expect("serialize")
 }
 
 fn u32_at(b: &[u8], off: usize) -> usize {
@@ -331,4 +335,38 @@ fn json_programs_from_older_formats_need_recompilation() {
 
     doc["metadata"]["serialization_version"] = (Program::SERIALIZATION_VERSION + 1).into();
     assert!(Program::deserialize_json(&doc.to_string()).is_err());
+}
+
+#[test]
+fn current_blobs_pass_the_preflight_check() {
+    assert_eq!(Program::can_deserialize(&sample()), Ok(true));
+}
+
+#[test]
+fn resaved_legacy_programs_still_need_recompilation() {
+    let mut blob = sample();
+    blob[4..8].copy_from_slice(&6u32.to_le_bytes());
+    let DeserializationResult::Partial(legacy) = consume(&blob).expect("version 6") else {
+        panic!("version 6 must load as Partial");
+    };
+    let resaved = legacy.serialize_binary().expect("re-serialize");
+    match consume(&resaved).expect("re-saved") {
+        DeserializationResult::Partial(p) => assert!(p.needs_recompilation),
+        DeserializationResult::Complete(_) => {
+            panic!("a re-saved legacy program came back Complete")
+        }
+    }
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&sample_program().serialize_json().expect("json")).unwrap();
+    doc["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("serialization_version");
+    let unversioned = Program::deserialize_json(&doc.to_string()).expect("unversioned");
+    let resaved = unversioned.serialize_binary().expect("re-serialize");
+    assert!(matches!(
+        consume(&resaved).expect("re-saved json"),
+        DeserializationResult::Partial(_)
+    ));
 }

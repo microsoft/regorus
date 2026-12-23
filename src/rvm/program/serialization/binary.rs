@@ -237,7 +237,9 @@ impl Program {
                 program.rule_tree = rule_tree;
                 program.rego_v0 = rego_v0;
                 // Version 6 bytecode predates checked `:=` assignments; recompile it from sources.
-                program.needs_recompilation = version < Self::SERIALIZATION_VERSION;
+                // A persisted flag (e.g. a re-saved legacy program) is kept.
+                program.needs_recompilation =
+                    program.needs_recompilation || version < Self::SERIALIZATION_VERSION;
 
                 // Apply the same supported bounds as compilation and serialization.
                 program.validate_limits()?;
@@ -272,7 +274,7 @@ impl Program {
         let version = Self::read_u32(data, 4).ok();
 
         match version {
-            Some(1..=6) => Ok(true),
+            Some(1..=Self::SERIALIZATION_VERSION) => Ok(true),
             _ => Ok(false),
         }
     }
