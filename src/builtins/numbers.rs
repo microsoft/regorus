@@ -56,6 +56,9 @@ pub fn arithmetic_operation(
         ArithOp::Mod if strict && v2 == Number::from(0u64) => bail!(span.error("modulo by zero")),
         ArithOp::Mod if v2 == Number::from(0u64) => return Ok(Value::Undefined),
         ArithOp::Mod if !v1.is_integer() || !v2.is_integer() => {
+            if !strict {
+                return Ok(Value::Undefined);
+            }
             bail!(span.error("modulo on floating-point number"))
         }
         ArithOp::Mod => v1.modulo(&v2)?,

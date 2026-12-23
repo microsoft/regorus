@@ -1,0 +1,249 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Wrong-type operands follow OPA: builtin-style operator type errors are
+# undefined unless strict, iterating a non-collection yields no bindings, and
+# json.is_valid/yaml.is_valid return false for non-strings.
+
+cases:
+  - note: json_is_valid_non_string
+    modules:
+      - |
+        package test
+        r := [json.is_valid(input.n), json.is_valid(input.b), json.is_valid(input.z),
+              json.is_valid(input.a), json.is_valid(input.o), json.is_valid("{}"), json.is_valid("{")]
+    input: {"n": 5, "b": true, "z": null, "a": [1], "o": {}}
+    query: data.test.r
+    want_result: [false, false, false, false, false, true, false]
+
+  - note: json_is_valid_non_string_strict
+    modules:
+      - |
+        package test
+        r := [json.is_valid(input.n), json.is_valid(input.z), json.is_valid(input.o), json.is_valid("{}")]
+    input: {"n": 5, "z": null, "o": {}}
+    query: data.test.r
+    strict_builtin_errors: true
+    want_result: [false, false, false, true]
+
+  - note: yaml_is_valid_non_string
+    modules:
+      - |
+        package test
+        r := [yaml.is_valid(input.n), yaml.is_valid(input.b), yaml.is_valid(input.z),
+              yaml.is_valid(input.a), yaml.is_valid(input.o), yaml.is_valid("a: 1"), yaml.is_valid("a: [")]
+    input: {"n": 5, "b": true, "z": null, "a": [1], "o": {}}
+    query: data.test.r
+    want_result: [false, false, false, false, false, true, false]
+
+  - note: yaml_is_valid_non_string_strict
+    modules:
+      - |
+        package test
+        r := [yaml.is_valid(input.n), yaml.is_valid(input.o), yaml.is_valid("a: 1")]
+    input: {"n": 5, "o": {}}
+    query: data.test.r
+    strict_builtin_errors: true
+    want_result: [false, false, true]
+
+  - note: is_valid_not_non_string
+    modules:
+      - |
+        package test
+        deny if not json.is_valid(input.payload)
+    input: {"payload": {"a": 1}}
+    query: data.test.deny
+    want_result: true
+
+  - note: some_in_non_collection_yields_nothing
+    modules:
+      - |
+        package test
+        r contains [i, x] if {
+          some i, v in input.vals
+          some x in v
+        }
+    input: {"vals": [1, "abc", null, true, 1.5, [7], {"k": 8}]}
+    query: data.test.r
+    want_result:
+      set!: [[5, 7], [6, 8]]
+
+  - note: some_in_non_collection_yields_nothing_strict
+    modules:
+      - |
+        package test
+        r contains [i, x] if {
+          some i, v in input.vals
+          some x in v
+        }
+    input: {"vals": [1, "abc", null, true, [7]]}
+    query: data.test.r
+    strict_builtin_errors: true
+    want_result:
+      set!: [[4, 7]]
+
+  - note: some_key_value_in_string
+    modules:
+      - |
+        package test
+        r contains k if {
+          some k, _ in input.v
+        }
+    input: {"v": "abc"}
+    query: data.test.r
+    want_result:
+      set!: []
+
+  - note: some_in_string_default
+    modules:
+      - |
+        package test
+        default r := "d"
+        r if {
+          some _ in input.v
+        }
+    input: {"v": "abc"}
+    query: data.test.r
+    want_result: "d"
+
+  - note: some_in_number_count
+    modules:
+      - |
+        package test
+        r := count([x | some x in input.v])
+    input: {"v": 5}
+    query: data.test.r
+    want_result: 0
+
+  - note: some_in_string_not
+    modules:
+      - |
+        package test
+        allow if {
+          some role in input.roles
+          role == "admin"
+        }
+        deny if not allow
+    input: {"roles": "admin"}
+    query: data.test.deny
+    want_result: true
+
+  - note: some_in_collections_control
+    modules:
+      - |
+        package test
+        r := [[x | some x in input.a], [x | some x in input.s], [x | some x in input.o]]
+    input: {"a": [1, 2], "s": [3], "o": {"k": 4}}
+    query: data.test.r
+    want_result: [[1, 2], [3], [4]]
+
+  - note: operator_type_errors_undefined
+    modules:
+      - |
+        package test
+        r contains "add" if not input.s + 1
+        r contains "sub" if not input.s - 1
+        r contains "mul" if not input.s * 2
+        r contains "div" if not input.s / 2
+        r contains "mod" if not input.s % 2
+        r contains "mod_float" if not input.n % input.f
+        r contains "add_null" if not input.z + 1
+        r contains "add_bool" if not input.b + 1
+        r contains "union" if not {1} | input.n
+        r contains "intersection" if not {1} & input.n
+        r contains "set_minus_number" if not {1} - input.n
+        r contains "number_minus_set" if not input.n - {1}
+        r contains "control_add" if not input.n + 1
+        r contains "control_set_minus" if not {1} - {1}
+    input: {"s": "x", "n": 5, "f": 1.5, "z": null, "b": true}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result:
+      set!: ["add", "add_bool", "add_null", "div", "intersection", "mod", "mod_float", "mul",
+             "number_minus_set", "set_minus_number", "sub", "union"]
+
+  - note: operator_type_error_comprehension_iteration
+    modules:
+      - |
+        package test
+        r := [y | some x in input.xs; y := x + 1]
+    input: {"xs": [1, "x", 2]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result: [2, 3]
+
+  - note: operator_type_error_partial_set_iteration
+    modules:
+      - |
+        package test
+        r contains y if {
+          some x in input.xs
+          y := x * 2
+        }
+    input: {"xs": [1, "x", 2]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result:
+      set!: [2, 4]
+
+  - note: operator_type_error_rule_iteration
+    modules:
+      - |
+        package test
+        r := y if {
+          some x in input.xs
+          y := x + 1
+          y > 2
+        }
+    input: {"xs": [1, "x", 2]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result: 3
+
+  - note: modulo_float_iteration
+    modules:
+      - |
+        package test
+        r contains y if {
+          some x in input.xs
+          y := x % 2
+        }
+    input: {"xs": [3, 1.5, 4]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result:
+      set!: [0, 1]
+
+  - note: operator_type_error_default
+    modules:
+      - |
+        package test
+        default r := 0
+        r := input.s + 1
+    input: {"s": "x"}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result: 0
+
+  - note: operator_type_error_function
+    modules:
+      - |
+        package test
+        f(x) := x + 1
+        r := [f(input.n), f(input.s)]
+        q := f(input.s)
+    input: {"s": "x", "n": 5}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result: "#undefined"
+
+  - note: operator_type_error_function_value
+    modules:
+      - |
+        package test
+        f(x) := x + 1
+        r := [y | some x in input.xs; y := f(x)]
+    input: {"xs": [1, "x", 2]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result: [2, 3]

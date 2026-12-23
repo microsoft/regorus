@@ -437,6 +437,9 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let mut engine = Engine::new();
         engine.set_rego_v0(case.rego_v0 == Some(true));
+        if let Some(strict) = case.strict_builtin_errors {
+            engine.set_strict_builtin_errors(strict);
+        }
         for (idx, module) in case.modules.iter().enumerate() {
             engine.add_policy(format!("rego_{idx}"), module.clone())?;
         }

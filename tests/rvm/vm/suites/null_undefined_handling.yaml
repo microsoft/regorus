@@ -25,7 +25,8 @@ cases:
       - "Load { dest: 1, literal_idx: 0 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot add null"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add null"
 
   - note: null_in_arithmetic_sub
     description: Subtracting null is a type error
@@ -37,7 +38,8 @@ cases:
       - "LoadNull { dest: 1 }"
       - "Sub { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot subtract 5"
+    want_result: "#undefined"
+    want_error_strict: "Cannot subtract 5"
 
   - note: null_in_arithmetic_mul
     description: Multiplying null is a type error
@@ -49,7 +51,8 @@ cases:
       - "Load { dest: 1, literal_idx: 0 }"
       - "Mul { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot multiply null"
+    want_result: "#undefined"
+    want_error_strict: "Cannot multiply null"
 
   - note: null_in_comparison_eq
     description: null equals null

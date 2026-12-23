@@ -844,6 +844,13 @@ impl Interpreter {
             return Ok(Value::Undefined);
         }
 
+        // Like other builtins, operand type errors are undefined unless strict.
+        if !self.compiled_policy.strict_builtin_errors
+            && !(matches!(lhs_value, Value::Set(_)) && matches!(rhs_value, Value::Set(_)))
+        {
+            return Ok(Value::Undefined);
+        }
+
         match op {
             BinOp::Union => builtins::sets::union(lhs, rhs, lhs_value, rhs_value),
             BinOp::Intersection => builtins::sets::intersection(lhs, rhs, lhs_value, rhs_value),
@@ -861,6 +868,15 @@ impl Interpreter {
         let rhs_value = self.eval_expr(rhs)?;
 
         if lhs_value == Value::Undefined || rhs_value == Value::Undefined {
+            return Ok(Value::Undefined);
+        }
+
+        // Like other builtins, operand type errors are undefined unless strict.
+        let types_ok = matches!(
+            (op, &lhs_value, &rhs_value),
+            (_, Value::Number(_), Value::Number(_)) | (ArithOp::Sub, Value::Set(_), Value::Set(_))
+        );
+        if !types_ok && !self.compiled_policy.strict_builtin_errors {
             return Ok(Value::Undefined);
         }
 
@@ -2259,16 +2275,11 @@ impl Interpreter {
             else {
                 bail!("internal error: missing binding plan for some..in expression");
             };
-            let value = self.eval_expr(collection)?;
-            if !matches!(
-                value,
-                Value::Array(_) | Value::Set(_) | Value::Object(_) | Value::Undefined
-            ) {
-                bail!(collection.span().error(
-                    format!("`some .. in collection` expects array/set/object. Got `{value}`")
-                        .as_str()
-                ));
-            }
+            // Iterating a non-collection yields no bindings.
+            let value = match self.eval_expr(collection)? {
+                value @ (Value::Array(_) | Value::Set(_) | Value::Object(_)) => value,
+                _ => Value::Undefined,
+            };
             Ok(StatementLoop {
                 position: self.statement_position(tail)?,
                 cursor: statement_cursor(value, &mut || {

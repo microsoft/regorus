@@ -330,8 +330,10 @@ fn yaml_is_valid(
     let name = "yaml.is_valid";
     ensure_args_count(span, name, params, args, 1)?;
 
-    let yaml_str = ensure_string(name, &params[0], &args[0])?;
-    match Value::from_yaml_str(&yaml_str) {
+    let Value::String(yaml_str) = &args[0] else {
+        return Ok(Value::Bool(false));
+    };
+    match Value::from_yaml_str(yaml_str) {
         Err(error) if crate::interpreter::is_evaluation_limit_error(&error) => Err(error),
         result => Ok(Value::Bool(result.is_ok())),
     }
@@ -374,8 +376,10 @@ fn json_is_valid(
     let name = "json.is_valid";
     ensure_args_count(span, name, params, args, 1)?;
 
-    let json_str = ensure_string(name, &params[0], &args[0])?;
-    match Value::from_json_str(&json_str) {
+    let Value::String(json_str) = &args[0] else {
+        return Ok(Value::Bool(false));
+    };
+    match Value::from_json_str(json_str) {
         Err(error) if crate::interpreter::is_evaluation_limit_error(&error) => Err(error),
         result => Ok(Value::Bool(result.is_ok())),
     }
