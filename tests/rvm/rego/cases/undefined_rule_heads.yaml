@@ -1,0 +1,287 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A rule head that is undefined for one iteration contributes nothing for that
+# iteration; values produced by other iterations, bodies and definitions are
+# kept. Expected values come from OPA v1.2.0.
+
+cases:
+  - note: partial_object_wrong_type_value
+    modules: &wrong_type_object
+      - |
+        package test
+        r[k] := v + 1 if some k, v in input.o
+    input: &wrong_type_object_input {"o": {"a": 1, "b": "x", "c": null}}
+    query: data.test.r
+    want_result: &wrong_type_object_result {"a": 2}
+
+  - note: partial_object_wrong_type_value_suspendable
+    execution_mode: suspendable
+    modules: *wrong_type_object
+    input: *wrong_type_object_input
+    query: data.test.r
+    want_result: *wrong_type_object_result
+
+  - note: partial_set_wrong_type_element
+    modules: &wrong_type_set
+      - |
+        package test
+        last contains x * 2 if some x in input.last
+        first contains x * 2 if some x in input.first
+        null_elem contains x * 2 if some x in input.null_elem
+        missing_field contains x.v if some x in input.missing_field
+        r := [last, first, null_elem, missing_field]
+    input: &wrong_type_set_input
+      last: [1, "a"]
+      first: ["a", 1]
+      null_elem: [1, null]
+      missing_field: [{}, {"v": 1}]
+    query: data.test.r
+    want_result: &wrong_type_set_result [{set!: [2]}, {set!: [2]}, {set!: [2]}, {set!: [1]}]
+
+  - note: partial_set_wrong_type_element_suspendable
+    execution_mode: suspendable
+    modules: *wrong_type_set
+    input: *wrong_type_set_input
+    query: data.test.r
+    want_result: *wrong_type_set_result
+
+  - note: partial_set_direct_query
+    modules: &set_direct
+      - |
+        package test
+        nums contains x * 2 if some x in input.xs
+    input: &set_direct_input {"xs": ["a", 1, true, 2]}
+    query: data.test.nums
+    want_result: &set_direct_result {set!: [2, 4]}
+
+  - note: partial_set_direct_query_suspendable
+    execution_mode: suspendable
+    modules: *set_direct
+    input: *set_direct_input
+    query: data.test.nums
+    want_result: *set_direct_result
+
+  - note: partial_object_undefined_values
+    modules: &object_values
+      - |
+        package test
+        first[k] := x.v if some k, x in input.first
+        middle[k] := x.v if some k, x in input.middle
+        last[k] := x.v.w if some k, x in input.last
+        none[k] := x.v if some k, x in input.none
+        r := [first, middle, last, none]
+    input: &object_values_input
+      first: {"a": {}, "b": {"v": 2}, "c": {"v": 3}}
+      middle: {"a": {"v": false}, "b": {"v": "s"}, "c": {"v": null}}
+      last: {"a": {"v": {"w": 1}}, "b": {"v": 2}, "c": {"v": {}}}
+      none: {"a": {}, "b": {}}
+    query: data.test.r
+    want_result: &object_values_result
+      - {"b": 2, "c": 3}
+      - {"a": false, "b": "s", "c": null}
+      - {"a": 1}
+      - {}
+
+  - note: partial_object_undefined_values_suspendable
+    execution_mode: suspendable
+    modules: *object_values
+    input: *object_values_input
+    query: data.test.r
+    want_result: *object_values_result
+
+  - note: partial_object_undefined_keys
+    modules: &object_keys
+      - |
+        package test
+        missing[x.k] := 1 if some x in input.missing
+        wrong_type[x + 1] := x if some x in input.wrong_type
+        none[x.k] := 1 if some x in input.none
+        r := [missing, wrong_type, none]
+    input: &object_keys_input
+      missing: [{}, {"k": "a"}, {}]
+      wrong_type: ["a", 1, null]
+      none: [{}, {}]
+    query: data.test.r
+    want_result: &object_keys_result [{"a": 1}, {2: 1}, {}]
+
+  - note: partial_object_undefined_keys_suspendable
+    execution_mode: suspendable
+    modules: *object_keys
+    input: *object_keys_input
+    query: data.test.r
+    want_result: *object_keys_result
+
+  - note: ref_head_partial_set
+    modules: &ref_set
+      - |
+        package test
+        a.b contains x.v if some x in input.xs
+    input: &ref_set_input {"xs": [{}, {"v": 1}, {}]}
+    query: data.test.a.b
+    want_result: &ref_set_result {set!: [1]}
+
+  - note: ref_head_partial_set_suspendable
+    execution_mode: suspendable
+    modules: *ref_set
+    input: *ref_set_input
+    query: data.test.a.b
+    want_result: *ref_set_result
+
+  - note: ref_head_partial_object
+    modules: &ref_object
+      - |
+        package test
+        a.b[k] := x.v if some k, x in input.o
+    input: &ref_object_input {"o": {"p": {}, "q": {"v": 1}, "r": {}}}
+    query: data.test.a.b
+    want_result: &ref_object_result {"q": 1}
+
+  - note: ref_head_partial_object_suspendable
+    execution_mode: suspendable
+    modules: *ref_object
+    input: *ref_object_input
+    query: data.test.a.b
+    want_result: *ref_object_result
+
+  - note: multiple_definitions
+    modules: &multi_def
+      - |
+        package test
+        s contains x.v if some x in input.xs
+        s contains x.w if some x in input.xs
+        o[i] := x.v if some i, x in input.xs
+        o[i] := x.w if some i, x in input.xs
+        r := [s, o]
+    input: &multi_def_input {"xs": [{"v": 1}, {"w": 2}, {}]}
+    query: data.test.r
+    want_result: &multi_def_result [{set!: [1, 2]}, {0: 1, 1: 2}]
+
+  - note: multiple_definitions_suspendable
+    execution_mode: suspendable
+    modules: *multi_def
+    input: *multi_def_input
+    query: data.test.r
+    want_result: *multi_def_result
+
+  - note: v0_partial_rules
+    rego_v0: true
+    modules: &v0_rules
+      - |
+        package test
+        s[x.v] { x := input.xs[_] }
+        o[k] = v { v := input.ys[k] + 1 }
+        r := [s, o]
+    input: &v0_rules_input
+      xs: [{}, {"v": 1}]
+      ys: ["a", 1]
+    query: data.test.r
+    want_result: &v0_rules_result [{set!: [1]}, {1: 2}]
+
+  - note: v0_partial_rules_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules: *v0_rules
+    input: *v0_rules_input
+    query: data.test.r
+    want_result: *v0_rules_result
+
+  # Suspendable mode drops later bodies of multi-body partial objects, which is
+  # unrelated to undefined heads, so only run-to-completion is covered here.
+  - note: v0_multi_body_partial_object
+    rego_v0: true
+    modules:
+      - |
+        package test
+        o[k] = x.v { x := input.xs[k] } { x := input.zs[k] }
+    input:
+      xs: [{}, {"v": 1}]
+      zs: [{}, {}, {"v": 2}]
+    query: data.test.o
+    want_result: {1: 1, 2: 2}
+
+  - note: call_in_head
+    modules: &call_head
+      - |
+        package test
+        f(x) := x.v if x.v > 0
+        s contains f(x) if some x in input.xs
+        o[i] := f(x) if some i, x in input.xs
+        u contains upper(x) if some x in input.ys
+        r := [s, o, u]
+    input: &call_head_input
+      xs: [{"v": 0}, {"v": 1}, {}]
+      ys: [1, "a", null, "b"]
+    query: data.test.r
+    want_result: &call_head_result [{set!: [1]}, {1: 1}, {set!: ["A", "B"]}]
+
+  - note: call_in_head_suspendable
+    execution_mode: suspendable
+    modules: *call_head
+    input: *call_head_input
+    query: data.test.r
+    want_result: *call_head_result
+
+  - note: partial_rule_consumers
+    modules: &consumers
+      - |
+        package test
+        s contains x.v if some x in input.xs
+        o[k] := x.v if some k, x in input.o
+        r := [count(s), s[1], not_two, count(o), o.b, [y | some y in o]]
+        not_two if not s[2]
+    input: &consumers_input
+      xs: [{}, {"v": 1}, {"v": 3}]
+      o: {"a": {}, "b": {"v": [1]}}
+    query: data.test.r
+    want_result: &consumers_result [2, 1, true, 1, [1], [[1]]]
+
+  - note: partial_rule_consumers_suspendable
+    execution_mode: suspendable
+    modules: *consumers
+    input: *consumers_input
+    query: data.test.r
+    want_result: *consumers_result
+
+  - note: complete_rule_undefined_iterations
+    modules: &complete
+      - |
+        package test
+        default allow := false
+        allow := input.users[i].admin if { some i, _ in input.users }
+        first := x.v if some x in input.first
+        else_unused := x.v if { some x in input.first } else := 2
+        default dflt := 0
+        dflt := x.v if some x in input.none
+        a.b.c := x.v if some x in input.first
+        r := [allow, first, else_unused, dflt, a.b.c]
+    input: &complete_input
+      users: [{"name": "x"}, {"admin": true}]
+      first: [{}, {"v": 1}]
+      none: [{}, {}]
+    query: data.test.r
+    want_result: &complete_result [true, 1, 1, 0, 1]
+
+  - note: complete_rule_undefined_iterations_suspendable
+    execution_mode: suspendable
+    modules: *complete
+    input: *complete_input
+    query: data.test.r
+    want_result: *complete_result
+
+  - note: complete_rule_undefined_after_defined
+    modules: &complete_last
+      - |
+        package test
+        default allow := false
+        allow := input.users[i].admin if { some i, _ in input.users }
+    input: &complete_last_input {"users": [{"admin": true}, {"name": "x"}]}
+    query: data.test.allow
+    want_result: &complete_last_result true
+
+  - note: complete_rule_undefined_after_defined_suspendable
+    execution_mode: suspendable
+    modules: *complete_last
+    input: *complete_last_input
+    query: data.test.allow
+    want_result: *complete_last_result

@@ -379,7 +379,9 @@ impl Analyzer {
                     RuleHead::Func { .. } => false,
                 };
                 for (idx, b) in bodies.iter().enumerate() {
-                    let use_head_output = idx == 0 || (is_partial && b.assign.is_none());
+                    let chained = !b.is_else && !matches!(head, RuleHead::Func { .. });
+                    let use_head_output =
+                        idx == 0 || ((is_partial || chained) && b.assign.is_none());
                     let (body_key, body_value) = if use_head_output {
                         (key.clone(), value.clone())
                     } else {
