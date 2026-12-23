@@ -17,7 +17,7 @@ use vstd::prelude::{proof, verus_spec, verus_verify};
 #[cfg(verus_keep_ghost)]
 use crate::verify::value_cmp::*;
 #[cfg(verus_keep_ghost)]
-use crate::verify::value_specs::ValueView;
+use crate::verify::value_specs::{set_contains, set_get, values_equal, ValueView};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -99,6 +99,55 @@ impl Set {
         lemma_injective_map(source, view, key);
         assert(self@ == source.map(view));
         lemma_canon_set_len(self@);
+    }
+
+    // BTree lookups find a stored key that `cmp`s `Equal`, while the model looks values up
+    // with `values_equal`. The two agree, and the storage invariant leaves at most one match.
+    proof fn lemma_lookup(&self, value: ValueView)
+        requires
+            self.inv(),
+        ensures
+            set_contains(self@, value) <==> exists|key: Value|
+                #[trigger] self.inner@.contains(key) && value_cmp(value, key@) == Ordering::Equal,
+            forall|key: Value|
+                #[trigger] self.inner@.contains(key) && value_cmp(value, key@) == Ordering::Equal
+                    ==> set_get(self@, value) == Some(key@),
+    {
+        broadcast use vstd::set::Set::lemma_map_contains;
+
+        assert forall|key: Value| #[trigger] self.inner@.contains(key) implies {
+            &&& self@.contains(key@)
+            &&& values_equal(key@, value) <==> value_cmp(value, key@) == Ordering::Equal
+        } by {
+            lemma_values_equal_cmp(key@, value);
+        }
+        assert forall|stored: ValueView| #[trigger] self@.contains(stored) implies
+            exists|key: Value| #[trigger] self.inner@.contains(key) && key@ == stored by {}
+        if exists|key: Value|
+            #[trigger] self.inner@.contains(key) && value_cmp(value, key@) == Ordering::Equal {
+            let key = choose|key: Value|
+                #[trigger] self.inner@.contains(key) && value_cmp(value, key@) == Ordering::Equal;
+            assert(self@.contains(key@) && values_equal(key@, value));
+        }
+        if set_contains(self@, value) {
+            let stored = choose|stored: ValueView|
+                #[trigger] self@.contains(stored) && values_equal(stored, value);
+            let key = choose|key: Value| #[trigger] self.inner@.contains(key) && key@ == stored;
+            assert(value_cmp(value, key@) == Ordering::Equal);
+        }
+        assert forall|key: Value|
+            #[trigger] self.inner@.contains(key) && value_cmp(value, key@) == Ordering::Equal
+                implies set_get(self@, value) == Some(key@) by {
+            assert(self@.contains(key@) && values_equal(key@, value));
+            let stored = choose|stored: ValueView|
+                #[trigger] self@.contains(stored) && values_equal(stored, value);
+            let other = choose|other: Value|
+                #[trigger] self.inner@.contains(other) && other@ == stored;
+            lemma_canon_cmp_equal(canon(value), canon(key@));
+            lemma_canon_cmp_equal(canon(value), canon(other@));
+            lemma_canon_cmp_refl(canon(other@));
+            assert(other == key);
+        }
     }
 
     proof fn lemma_sorted_enumerations(&self)
@@ -229,17 +278,57 @@ impl Set {
     }
 
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result == (self@.len() == 0),
+    )]
     pub fn is_empty(&self) -> bool {
+        proof! {
+            use_type_invariant(self);
+            self.lemma_len();
+            vstd::set_lib::lemma_set_empty_equivalency_len(self.inner@);
+        }
         self.inner.is_empty()
     }
 
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result == set_contains(self@, value@),
+    )]
     pub fn contains(&self, value: &Value) -> bool {
+        proof! {
+            use_type_invariant(self);
+            self.lemma_lookup(value@);
+            lemma_value_obeys_cmp();
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            assert(vstd::std_specs::btree::btree_set_inv(&self.inner));
+        }
         self.inner.contains(value)
     }
 
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            match set_get(self@, value@) {
+                Some(found) => {
+                    &&& result matches Some(stored)
+                    &&& stored@ == found
+                },
+                None => result is None,
+            },
+    )]
     pub fn get(&self, value: &Value) -> Option<&Value> {
+        proof! {
+            use_type_invariant(self);
+            self.lemma_lookup(value@);
+            lemma_value_obeys_cmp();
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            assert(vstd::std_specs::btree::btree_set_inv(&self.inner));
+        }
         self.inner.get(value)
     }
 

@@ -148,35 +148,17 @@ pub open spec fn object_remove(
     )
 }
 
-// Storage mutations and lookups are not yet body-verified. These contracts
-// connect them to the semantic-key model, including integer/float equality.
-pub assume_specification[ ValueSet::is_empty ](value: &ValueSet) -> (result: bool)
-    ensures
-        result == (value@.len() == 0),
-;
-
-pub assume_specification[ ValueSet::contains ](
-    set: &ValueSet,
-    value: &Value,
-) -> (result: bool)
-    ensures
-        result == set_contains(set@, value@),
-;
-
-pub assume_specification<'a>[ ValueSet::get ](
-    set: &'a ValueSet,
-    value: &Value,
-) -> (result: Option<&'a Value>)
-    ensures
-        match set_get(set@, value@) {
-            Some(found) => {
-                &&& result matches Some(stored)
-                &&& stored@ == found
-            },
-            None => result is None,
-        },
-;
-
+// These contracts connect storage operations to the semantic-key model, including
+// integer/float equality. Verus can't check the unchanged bodies:
+// - `Set::insert`/`remove` and `Object::insert`/`remove` pass `&mut self.inner` or
+//   `&mut self.repr`, which the type invariant reads, to `BTreeSet::insert`/`remove` or
+//   `mem::take`. Verus accepts this only if the callee is unconditionally `no_unwind`, since
+//   it doesn't check the invariant on the unwinding path. Those generic callees can't honestly
+//   be `no_unwind`: they call `Key::cmp` or `T::default`, either of which may panic.
+// - `Object::get_mut` matches on `&mut self.repr`. Verus allows a mutable reference to a
+//   field of a type with a type invariant only as a call argument.
+// - All four `Object` operations search `Frozen` storage with `<[T]>::binary_search_by`,
+//   which has no Verus specification. That is the only blocker for `Object::get`.
 pub assume_specification[ ValueSet::insert ](
     set: &mut ValueSet,
     value: Value,

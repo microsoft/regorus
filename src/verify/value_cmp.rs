@@ -17,7 +17,7 @@ use core::cmp::Ordering;
 use crate::value::Value;
 use super::number_proofs::reverse_ordering;
 use super::number_specs::NumberView;
-use super::value_specs::ValueView;
+use super::value_specs::{values_equal, ValueView};
 use vstd::arithmetic::power2::pow2;
 use vstd::std_specs::cmp::{OrdSpec, PartialEqSpec, PartialOrdSpec};
 
@@ -1060,6 +1060,337 @@ pub proof fn lemma_canon_object_len(values: Set<(ValueView, ValueView)>)
     lemma_sort_canon(values.map(key));
     assert(canon(ValueView::Object(values))
         == CanonView::Object(sort_canon(values.map(key))));
+}
+
+// ---- lookup equality ----
+
+proof fn lemma_values_equal_canon_number(x: NumberView, y: NumberView)
+    ensures
+        x.eq_values(y) <==> canon(ValueView::Number(x)) == canon(ValueView::Number(y)),
+{
+    let a = ValueView::Number(x);
+    let b = ValueView::Number(y);
+    lemma_number_cmp(x, y);
+    lemma_canon_cmp_refl(canon(a));
+    if value_cmp(a, b) == Ordering::Equal {
+        lemma_canon_cmp_equal(canon(a), canon(b));
+    }
+}
+
+proof fn lemma_values_equal_canon_array(xs: Seq<ValueView>, ys: Seq<ValueView>)
+    requires
+        forall|i: int|
+            0 <= i < xs.len() && i < ys.len() ==> (values_equal(#[trigger] xs[i], ys[i])
+                <==> canon(xs[i]) == canon(ys[i])),
+    ensures
+        values_equal(ValueView::Array(xs), ValueView::Array(ys)) <==> canon(ValueView::Array(xs))
+            == canon(ValueView::Array(ys)),
+{
+    reveal(canon);
+    let cx = canon(ValueView::Array(xs))->Array_0;
+    let cy = canon(ValueView::Array(ys))->Array_0;
+    if xs != ys {
+        if values_equal(ValueView::Array(xs), ValueView::Array(ys)) {
+            assert(cx =~= cy);
+        }
+        if cx == cy {
+            assert forall|i: int| 0 <= i < xs.len() implies values_equal(
+                #[trigger] xs[i],
+                ys[i],
+            ) by {
+                assert(cx[i] == canon(xs[i]));
+                assert(cy[i] == canon(ys[i]));
+            }
+        }
+    }
+}
+
+// `values_equal`'s `Set` and `Object` arms consist only of quantifiers, so the components
+// bound by its match on `(lhs, rhs)` occur only inside them. Z3 then never equates those
+// components with the arguments and cannot match the arms' triggers, whether `values_equal`
+// is assumed or proved. Repeating the match in the following lemmas adds the components to
+// the terms Z3 reasons about. The eliminators are per element because assuming both
+// quantified directions lets their witnesses instantiate each other indefinitely.
+proof fn lemma_values_equal_set_elim(s: Set<ValueView>, t: Set<ValueView>, v: ValueView)
+    requires
+        values_equal(ValueView::Set(s), ValueView::Set(t)),
+    ensures
+        s.contains(v) ==> exists|y: ValueView| #[trigger] t.contains(y) && values_equal(v, y),
+        t.contains(v) ==> exists|x: ValueView| #[trigger] s.contains(x) && values_equal(x, v),
+{
+    match (ValueView::Set(s), ValueView::Set(t)) {
+        (ValueView::Set(a), ValueView::Set(b)) => assert(a == s && b == t),
+        _ => {},
+    }
+}
+
+proof fn lemma_values_equal_set_intro(s: Set<ValueView>, t: Set<ValueView>)
+    requires
+        forall|x: ValueView|
+            s.contains(x) ==> exists|y: ValueView| #[trigger] t.contains(y) && values_equal(x, y),
+        forall|y: ValueView|
+            t.contains(y) ==> exists|x: ValueView| #[trigger] s.contains(x) && values_equal(x, y),
+    ensures
+        values_equal(ValueView::Set(s), ValueView::Set(t)),
+{
+    match (ValueView::Set(s), ValueView::Set(t)) {
+        (ValueView::Set(a), ValueView::Set(b)) => assert(a == s && b == t),
+        _ => {},
+    }
+}
+
+proof fn lemma_values_equal_object_elim(
+    o: Set<(ValueView, ValueView)>,
+    p: Set<(ValueView, ValueView)>,
+    e: (ValueView, ValueView),
+)
+    requires
+        values_equal(ValueView::Object(o), ValueView::Object(p)),
+    ensures
+        o.contains(e) ==> exists|y: (ValueView, ValueView)|
+            #[trigger] p.contains(y) && values_equal(e.0, y.0) && values_equal(e.1, y.1),
+        p.contains(e) ==> exists|x: (ValueView, ValueView)|
+            #[trigger] o.contains(x) && values_equal(x.0, e.0) && values_equal(x.1, e.1),
+{
+    match (ValueView::Object(o), ValueView::Object(p)) {
+        (ValueView::Object(a), ValueView::Object(b)) => assert(a == o && b == p),
+        _ => {},
+    }
+}
+
+proof fn lemma_values_equal_object_intro(
+    o: Set<(ValueView, ValueView)>,
+    p: Set<(ValueView, ValueView)>,
+)
+    requires
+        forall|x: (ValueView, ValueView)|
+            o.contains(x) ==> exists|y: (ValueView, ValueView)|
+                #[trigger] p.contains(y) && values_equal(x.0, y.0) && values_equal(x.1, y.1),
+        forall|y: (ValueView, ValueView)|
+            p.contains(y) ==> exists|x: (ValueView, ValueView)|
+                #[trigger] o.contains(x) && values_equal(x.0, y.0) && values_equal(x.1, y.1),
+    ensures
+        values_equal(ValueView::Object(o), ValueView::Object(p)),
+{
+    match (ValueView::Object(o), ValueView::Object(p)) {
+        (ValueView::Object(a), ValueView::Object(b)) => assert(a == o && b == p),
+        _ => {},
+    }
+}
+
+proof fn lemma_values_equal_canon_set(s: Set<ValueView>, t: Set<ValueView>)
+    requires
+        forall|x: ValueView, y: ValueView|
+            #![trigger s.contains(x), t.contains(y)]
+            s.contains(x) && t.contains(y) ==> (values_equal(x, y) <==> canon(x) == canon(y)),
+    ensures
+        values_equal(ValueView::Set(s), ValueView::Set(t)) <==> canon(ValueView::Set(s)) == canon(
+            ValueView::Set(t),
+        ),
+{
+    broadcast use vstd::set::Set::lemma_map_contains;
+
+    lemma_canon_set_definition(s);
+    lemma_canon_set_definition(t);
+    let ks = |x: ValueView| if s.contains(x) { canon(x) } else { CanonView::Null };
+    let kt = |y: ValueView| if t.contains(y) { canon(y) } else { CanonView::Null };
+    lemma_sort_canon(s.map(ks));
+    lemma_sort_canon(t.map(kt));
+    if values_equal(ValueView::Set(s), ValueView::Set(t)) {
+        assert(s.map(ks) =~= t.map(kt)) by {
+            assert forall|c: CanonView| s.map(ks).contains(c) implies #[trigger] t.map(
+                kt,
+            ).contains(c) by {
+                let x = choose|x: ValueView| s.contains(x) && c == ks(x);
+                lemma_values_equal_set_elim(s, t, x);
+                let y = choose|y: ValueView| #[trigger] t.contains(y) && values_equal(x, y);
+                assert(c == kt(y));
+            }
+            assert forall|c: CanonView| t.map(kt).contains(c) implies #[trigger] s.map(
+                ks,
+            ).contains(c) by {
+                let y = choose|y: ValueView| t.contains(y) && c == kt(y);
+                lemma_values_equal_set_elim(s, t, y);
+                let x = choose|x: ValueView| #[trigger] s.contains(x) && values_equal(x, y);
+                assert(c == ks(x));
+            }
+        }
+    }
+    if canon(ValueView::Set(s)) == canon(ValueView::Set(t)) {
+        assert(s.map(ks) == t.map(kt));
+        assert forall|x: ValueView| s.contains(x) implies exists|y: ValueView|
+            #[trigger] t.contains(y) && values_equal(x, y) by {
+            assert(t.map(kt).contains(ks(x)));
+            let y = choose|y: ValueView| t.contains(y) && ks(x) == kt(y);
+            assert(t.contains(y) && values_equal(x, y));
+        }
+        assert forall|y: ValueView| t.contains(y) implies exists|x: ValueView|
+            #[trigger] s.contains(x) && values_equal(x, y) by {
+            assert(s.map(ks).contains(kt(y)));
+            let x = choose|x: ValueView| s.contains(x) && kt(y) == ks(x);
+            assert(s.contains(x) && values_equal(x, y));
+        }
+        lemma_values_equal_set_intro(s, t);
+    }
+}
+
+proof fn lemma_canon_entry_eq(x: (ValueView, ValueView), y: (ValueView, ValueView))
+    ensures
+        canon_entry(x.0, x.1) == canon_entry(y.0, y.1) <==> canon(x.0) == canon(y.0) && canon(x.1)
+            == canon(y.1),
+{
+    let cx = seq![canon(x.0), canon(x.1)];
+    let cy = seq![canon(y.0), canon(y.1)];
+    if cx == cy {
+        assert(cx[0] == cy[0] && cx[1] == cy[1]);
+    }
+}
+
+proof fn lemma_values_equal_canon_object(
+    o: Set<(ValueView, ValueView)>,
+    p: Set<(ValueView, ValueView)>,
+)
+    requires
+        forall|x: (ValueView, ValueView), y: (ValueView, ValueView)|
+            #![trigger o.contains(x), p.contains(y)]
+            o.contains(x) && p.contains(y) ==> (values_equal(x.0, y.0) <==> canon(x.0) == canon(
+                y.0,
+            )) && (values_equal(x.1, y.1) <==> canon(x.1) == canon(y.1)),
+    ensures
+        values_equal(ValueView::Object(o), ValueView::Object(p)) <==> canon(ValueView::Object(o))
+            == canon(ValueView::Object(p)),
+{
+    broadcast use vstd::set::Set::lemma_map_contains;
+
+    lemma_canon_object_definition(o);
+    lemma_canon_object_definition(p);
+    let ko = |e: (ValueView, ValueView)| if o.contains(e) {
+        canon_entry(e.0, e.1)
+    } else {
+        CanonView::Null
+    };
+    let kp = |e: (ValueView, ValueView)| if p.contains(e) {
+        canon_entry(e.0, e.1)
+    } else {
+        CanonView::Null
+    };
+    lemma_sort_canon(o.map(ko));
+    lemma_sort_canon(p.map(kp));
+    if values_equal(ValueView::Object(o), ValueView::Object(p)) {
+        assert(o.map(ko) =~= p.map(kp)) by {
+            assert forall|c: CanonView| o.map(ko).contains(c) implies #[trigger] p.map(
+                kp,
+            ).contains(c) by {
+                let x = choose|x: (ValueView, ValueView)| o.contains(x) && c == ko(x);
+                lemma_values_equal_object_elim(o, p, x);
+                let y = choose|y: (ValueView, ValueView)|
+                    #[trigger] p.contains(y) && values_equal(x.0, y.0) && values_equal(x.1, y.1);
+                lemma_canon_entry_eq(x, y);
+                assert(c == kp(y));
+            }
+            assert forall|c: CanonView| p.map(kp).contains(c) implies #[trigger] o.map(
+                ko,
+            ).contains(c) by {
+                let y = choose|y: (ValueView, ValueView)| p.contains(y) && c == kp(y);
+                lemma_values_equal_object_elim(o, p, y);
+                let x = choose|x: (ValueView, ValueView)|
+                    #[trigger] o.contains(x) && values_equal(x.0, y.0) && values_equal(x.1, y.1);
+                lemma_canon_entry_eq(x, y);
+                assert(c == ko(x));
+            }
+        }
+    }
+    if canon(ValueView::Object(o)) == canon(ValueView::Object(p)) {
+        assert(o.map(ko) == p.map(kp));
+        assert forall|x: (ValueView, ValueView)| o.contains(x) implies exists|
+            y: (ValueView, ValueView),
+        |
+            #[trigger] p.contains(y) && values_equal(x.0, y.0) && values_equal(x.1, y.1) by {
+            assert(p.map(kp).contains(ko(x)));
+            let y = choose|y: (ValueView, ValueView)| p.contains(y) && ko(x) == kp(y);
+            lemma_canon_entry_eq(x, y);
+            assert(p.contains(y) && values_equal(x.0, y.0) && values_equal(x.1, y.1));
+        }
+        assert forall|y: (ValueView, ValueView)| p.contains(y) implies exists|
+            x: (ValueView, ValueView),
+        |
+            #[trigger] o.contains(x) && values_equal(x.0, y.0) && values_equal(x.1, y.1) by {
+            assert(o.map(ko).contains(kp(y)));
+            let x = choose|x: (ValueView, ValueView)| o.contains(x) && kp(y) == ko(x);
+            lemma_canon_entry_eq(x, y);
+            assert(o.contains(x) && values_equal(x.0, y.0) && values_equal(x.1, y.1));
+        }
+        lemma_values_equal_object_intro(o, p);
+    }
+}
+
+// The container models' key equality `values_equal` identifies exactly the values with the
+// same canonical form. Canonicalizing a set maps its elements before sorting, so elements
+// that are `values_equal` (e.g. `1` and `1.0`) collapse, as they do in `values_equal`.
+pub proof fn lemma_values_equal_canon(a: ValueView, b: ValueView)
+    ensures
+        values_equal(a, b) <==> canon(a) == canon(b),
+    decreases a,
+{
+    lemma_canon_shape(a);
+    lemma_canon_shape(b);
+    if a != b {
+        match (a, b) {
+            (ValueView::Number(x), ValueView::Number(y)) => {
+                lemma_values_equal_canon_number(x, y);
+            },
+            (ValueView::String(x), ValueView::String(y)) => {
+                vstd::utf8::encode_utf8_decode_utf8(x);
+                vstd::utf8::encode_utf8_decode_utf8(y);
+            },
+            (ValueView::Array(xs), ValueView::Array(ys)) => {
+                assert forall|i: int| 0 <= i < xs.len() && i < ys.len() implies (values_equal(
+                    #[trigger] xs[i],
+                    ys[i],
+                ) <==> canon(xs[i]) == canon(ys[i])) by {
+                    lemma_values_equal_canon(xs[i], ys[i]);
+                }
+                lemma_values_equal_canon_array(xs, ys);
+            },
+            (ValueView::Set(s), ValueView::Set(t)) => {
+                assert forall|x: ValueView, y: ValueView|
+                    #![trigger s.contains(x), t.contains(y)]
+                    s.contains(x) && t.contains(y) implies (values_equal(x, y) <==> canon(x)
+                    == canon(y)) by {
+                    lemma_values_equal_canon(x, y);
+                }
+                lemma_values_equal_canon_set(s, t);
+            },
+            (ValueView::Object(o), ValueView::Object(p)) => {
+                assert forall|x: (ValueView, ValueView), y: (ValueView, ValueView)|
+                    #![trigger o.contains(x), p.contains(y)]
+                    o.contains(x) && p.contains(y) implies (values_equal(x.0, y.0) <==> canon(x.0)
+                    == canon(y.0)) && (values_equal(x.1, y.1) <==> canon(x.1) == canon(y.1)) by {
+                    lemma_entry_decreases(x);
+                    lemma_values_equal_canon(x.0, y.0);
+                    lemma_values_equal_canon(x.1, y.1);
+                }
+                lemma_values_equal_canon_object(o, p);
+            },
+            _ => {},
+        }
+    }
+}
+
+// Lookup equality agrees with `Value`'s `Equal`, in either argument order.
+pub proof fn lemma_values_equal_cmp(a: ValueView, b: ValueView)
+    ensures
+        values_equal(a, b) <==> value_cmp(a, b) == Ordering::Equal,
+        values_equal(a, b) <==> value_cmp(b, a) == Ordering::Equal,
+{
+    lemma_values_equal_canon(a, b);
+    lemma_canon_cmp_refl(canon(a));
+    if value_cmp(a, b) == Ordering::Equal {
+        lemma_canon_cmp_equal(canon(a), canon(b));
+    }
+    if value_cmp(b, a) == Ordering::Equal {
+        lemma_canon_cmp_equal(canon(b), canon(a));
+    }
 }
 
 impl vstd::std_specs::cmp::PartialEqSpecImpl for Value {
