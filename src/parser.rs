@@ -2614,7 +2614,11 @@ impl<'source> Parser<'source> {
                 let was_v1 = self.rego_v1;
                 self.parse_imports(&mut imports)?;
                 if !was_v1 && self.rego_v1 {
-                    // `import rego.v1` applies to the whole module.
+                    // `import rego.v1` applies to the whole module. Free the
+                    // first pass before reparsing so both passes never coexist.
+                    drop(policy);
+                    drop(imports);
+                    drop(package);
                     *self = initial;
                     self.turn_on_rego_v1(&None)?;
                     return self.parse();

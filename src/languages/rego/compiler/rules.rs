@@ -654,6 +654,8 @@ impl<'a> Compiler<'a> {
 
                             if let Some(context) = self.context_stack.last_mut() {
                                 context.value_expr = body_value_expr.clone();
+                                // Each body must hoist the head's key/value loops again.
+                                context.key_value_loops_hoisted = false;
                             }
 
                             self.emit_instruction(

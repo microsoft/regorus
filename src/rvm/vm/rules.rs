@@ -186,6 +186,10 @@ impl RegoVM {
                                         break 'outer;
                                     }
                                 }
+                            } else {
+                                // A body whose loops matched nothing produced
+                                // no value; try the next body as after a failure.
+                                continue;
                             }
                         }
 
@@ -840,6 +844,10 @@ impl RegoVM {
                         return Ok(None);
                     }
                 }
+            } else {
+                // A body whose loops matched nothing produced no value; try
+                // the next body as after a failure.
+                return self.rule_frame_after_failure(frame_data, rule_info);
             }
         }
 
