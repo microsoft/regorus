@@ -846,7 +846,7 @@ impl Interpreter {
 
         // Like other builtins, operand type errors are undefined unless strict.
         if !self.compiled_policy.strict_builtin_errors
-            && !(matches!(lhs_value, Value::Set(_)) && matches!(rhs_value, Value::Set(_)))
+            && !matches!((&lhs_value, &rhs_value), (Value::Set(_), Value::Set(_)))
         {
             return Ok(Value::Undefined);
         }
