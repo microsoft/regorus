@@ -103,6 +103,13 @@ impl RegoVM {
             self.memory_check()?;
             match action {
                 Action::Visit(node) => match *node {
+                    // Functions are in the rule tree only for conflict checks.
+                    Value::Number(ref rule_idx)
+                        if rule_idx
+                            .as_u64()
+                            .and_then(|index| usize::try_from(index).ok())
+                            .and_then(|index| self.program.rule_infos.get(index))
+                            .is_some_and(|rule| rule.function_info.is_some()) => {}
                     Value::Number(ref rule_idx) => {
                         if let Some(rule_index) = rule_idx.as_u64() {
                             // Walk the evaluated cache using root_path then relative_path,

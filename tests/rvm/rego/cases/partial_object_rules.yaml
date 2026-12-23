@@ -572,7 +572,7 @@ cases:
           true
         }
     query: data.test.p
-    want_error: "has multiple types"
+    want_error: "conflicting rules data.test.p found"
 
   - note: partial_object_complete_rule_conflicts_with_partial_object
     data: {}
@@ -589,7 +589,7 @@ cases:
           some k, v in input.items
         }
     query: data.test.p
-    want_error: "multiple types"
+    want_error: "conflicting rules data.test.p found"
 
   - note: partial_object_partial_set_conflicts_with_partial_object
     data: {}
@@ -608,7 +608,7 @@ cases:
           some k, _ in input.items
         }
     query: data.test.p
-    want_error: "multiple types"
+    want_error: "conflicting rules data.test.p found"
 
   - note: partial_object_large_range_counts_all_entries
     data: {}

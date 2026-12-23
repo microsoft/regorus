@@ -437,8 +437,23 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let mut engine = Engine::new();
         engine.set_rego_v0(case.rego_v0 == Some(true));
+        let mut parse_error = None;
         for (idx, module) in case.modules.iter().enumerate() {
-            engine.add_policy(format!("rego_{idx}"), module.clone())?;
+            if let Err(error) = engine.add_policy(format!("rego_{idx}"), module.clone()) {
+                parse_error = Some(error);
+                break;
+            }
+        }
+
+        // Both engines share the parser.
+        if let Some(error) = parse_error {
+            match (&case.want_result, &case.want_error) {
+                (None, Some(expected_error)) if error.to_string().contains(expected_error) => {
+                    println!("passed");
+                    continue;
+                }
+                _ => return Err(error),
+            }
         }
 
         if let Some(ref data) = case.data {
@@ -500,6 +515,16 @@ fn yaml_test_impl(file: &str) -> Result<()> {
             if let (None, Some(expected_error)) = (&case.want_result, &case.want_error) {
                 let error_str = compilation_error.to_string();
                 if error_str.contains(expected_error) {
+                    if let Some(Ok(value)) = &interpreter_result {
+                        if case.allow_interpreter_success != Some(true) {
+                            panic_with_listing!(
+                                &last_listing,
+                                &case.note,
+                                "RVM compilation failed for case '{}' but interpreter succeeded: {value:?}",
+                                case.note
+                            );
+                        }
+                    }
                     println!(
                         "✓ RVM compilation error matches expected for case '{}'",
                         case.note

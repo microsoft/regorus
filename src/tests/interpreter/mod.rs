@@ -211,6 +211,49 @@ fn rule_conflict_percent_encodes_percent_sequences_in_previous_file_label() {
     assert!(message.contains("| p := 2"));
 }
 
+// OPA rejects this policy when it is loaded. Regorus reports the conflict only
+// when the conflicting rule is evaluated, against the current base data.
+#[test]
+fn rule_data_conflict_is_reported_when_the_rule_is_evaluated() {
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "test.rego".to_string(),
+            "package test\np := 1\nq := 2\nr := x if { x := p with data.test.p as 7 }\n"
+                .to_string(),
+        )
+        .unwrap();
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"p": 5}}"#).unwrap())
+        .unwrap();
+
+    let conflict = "Conflict: rule defines path 'test.p' but data also provides this path";
+    for query in ["data.test.p", "data.test"] {
+        let error = engine.eval_query(query.to_string(), false).unwrap_err();
+        assert!(error.to_string().contains(conflict), "{query}: {error}");
+    }
+    let error = engine.eval_rule("data.test.p".to_string()).unwrap_err();
+    assert!(error.to_string().contains(conflict));
+
+    assert_eq!(
+        engine.eval_rule("data.test.q".to_string()).unwrap(),
+        Value::from(2)
+    );
+    let results = engine.eval_query("data.test.q".to_string(), false).unwrap();
+    assert_eq!(results.result[0].expressions[0].value, Value::from(2));
+    // `with` replaces the rule, which is then not evaluated.
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string()).unwrap(),
+        Value::from(7)
+    );
+
+    engine.clear_data();
+    assert_eq!(
+        engine.eval_rule("data.test.p".to_string()).unwrap(),
+        Value::from(1)
+    );
+}
+
 mod timer_test_support {
     use super::{ExecutionTimerTestConfig, TimeSourceTestConfig};
     #[cfg(any(test, not(feature = "std")))]

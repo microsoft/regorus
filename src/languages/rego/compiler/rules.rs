@@ -757,7 +757,8 @@ impl<'a> Compiler<'a> {
 
             self.rule_function_param_count[rule_index as usize] = rule_param_count;
 
-            if rule_param_count.is_none() {
+            // Functions are in the tree only to detect conflicts with base data.
+            if rule_param_count.is_none() || self.policy.inner.rule_paths.contains(rule_path) {
                 let components = self
                     .policy
                     .inner

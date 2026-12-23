@@ -37,7 +37,7 @@ cases:
         - 100
         - 200
         
-  - note: overriding refs in data produces no error
+  - note: rule conflicting with data is an error
     data:
       test:
         rule1: 0
@@ -47,7 +47,7 @@ cases:
 
         rule1 = 6
     query: data.test.rule1
-    want_result: 0
+    error: "Conflict: rule defines path 'test.rule1' but data also provides this path"
       
   - note: rule named data
     data:

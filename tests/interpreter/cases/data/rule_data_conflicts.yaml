@@ -1,0 +1,189 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Rules versus base data, read through package and root documents. A rule
+# conflicts with base data at its path, below it, or with a non-object value
+# above it, as in OPA. Disjoint paths merge.
+
+cases:
+  - note: package_document_with_conflicting_rule
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1
+        q := 2
+    query: data.test
+    error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: root_document_with_conflicting_rule
+    data: {"test": {"p": {"a": 1}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains 1
+    query: data
+    error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: package_document_with_conflicting_function
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+    query: data.test
+    error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: package_document_below_non_object
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p.q := 1
+    query: data.test
+    error: "Conflict: rule defines subpaths under 'test.p' but data provides a non-object value at this path"
+
+  - note: default_function_conflict
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 0
+        r := f(2)
+    query: data.test.r
+    error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: default_function_with_bodies_conflict
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 0
+        f(x) := x if x > 1
+        r := f(1)
+    query: data.test.r
+    error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: merge_sibling_rule
+    data: {"test": {"q": 5}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1
+    query: data.test
+    want_result: {"p": 1, "q": 5}
+
+  - note: merge_ref_heads_into_data_objects
+    data: {"test": {"p": {"a": 1}, "s": {"a": {"x": 1}}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p.b := 2
+        p.c.d := 3
+        s.a.y := 2
+    query: data.test
+    want_result: {"p": {"a": 1, "b": 2, "c": {"d": 3}}, "s": {"a": {"x": 1, "y": 2}}}
+
+  - note: merge_subpackages_into_data_objects
+    data: {"test": {"sub": {"x": 1}, "p": {"q": {"x": 1}}}}
+    modules:
+      - |
+        package test.sub
+        import rego.v1
+        y := 2
+      - |
+        package test.p.q
+        import rego.v1
+        r := 1
+    query: data.test
+    want_result: {"sub": {"x": 1, "y": 2}, "p": {"q": {"x": 1, "r": 1}}}
+
+  - note: merge_into_empty_data_object
+    data: {"test": {}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1
+    query: data.test
+    want_result: {"p": 1}
+
+  - note: merge_function_beside_data
+    data: {"test": {"g": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + data.test.g
+        r := f(2)
+    query: data.test
+    want_result: {"g": 1, "r": 3}
+
+  - note: with_replaces_rule_without_conflict
+    data: {"test": {"q": 5}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1
+        r := x if { x := [p, data.test.q] with data.test.q as 7 }
+        s := x if { x := p with data.test.p as 8 }
+    query: data.test
+    want_result: {"p": 1, "q": 5, "r": [1, 7], "s": 8}
+
+  - note: default_function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := "default"
+        f(x) := "one" if x == 1
+        p := [f(1), f(2)]
+    query: data.test.p
+    want_result: ["one", "default"]
+
+  - note: default_function_only
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 0
+        p := f(2)
+    query: data.test.p
+    want_result: 0
+
+  - note: rule_layouts_that_merge
+    modules:
+      - |
+        package test.a
+        import rego.v1
+        b.c := 1
+        b.d := 2
+      - |
+        package test.o
+        import rego.v1
+        p[k] := 1 if some k in ["a"]
+        p.b := 2
+        q.r[k] := 1 if some k in ["a"]
+        q.r.s := 2
+      - |
+        package test.d
+        import rego.v1
+        default p.a := 1
+        p.b contains 2
+        q.r contains 1
+        q.r contains 2
+        q.s := 1
+    query: data.test
+    want_result:
+      a: {"b": {"c": 1, "d": 2}}
+      o: {"p": {"a": 1, "b": 2}, "q": {"r": {"a": 1, "s": 2}}}
+      d: {"p": {"a": 1, "b": {"set!": [2]}}, "q": {"r": {"set!": [1, 2]}, "s": 1}}

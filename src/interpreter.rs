@@ -3065,6 +3065,15 @@ impl Interpreter {
 
         let fcns = fcns_rules.clone();
 
+        if let (Some(rule), Some(module)) = (fcns.first(), &fcn_module) {
+            if let Err(e) = self.check_rule_data_conflict(module, rule) {
+                if let Some(with_functions) = with_functions_saved {
+                    self.with_functions = with_functions;
+                }
+                return Err(e);
+            }
+        }
+
         let mut results: Vec<Value> = Vec::new();
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
@@ -3235,6 +3244,13 @@ impl Interpreter {
 
                 if let Some(rules) = rules {
                     for (rule, _) in rules.iter() {
+                        if let Err(e) = self
+                            .get_rule_module(rule)
+                            .and_then(|module| self.check_rule_data_conflict(&module, rule))
+                        {
+                            errors.push(e);
+                            continue;
+                        }
                         if let Rule::Default { value, .. } = rule.as_ref() {
                             match self.eval_expr(value) {
                                 Ok(v) => results.push(v),
@@ -4060,66 +4076,6 @@ impl Interpreter {
         }
     }
 
-    fn check_default_value(expr: &ExprRef) -> Result<()> {
-        use Expr::*;
-        let (kind, span) = match expr.as_ref() {
-            // Scalars are supported
-            String { .. } | RawString { .. } | Number { .. } | Bool { .. } | Null { .. } => {
-                return Ok(())
-            }
-
-            // Uminus of number is treated as a single expression,
-            UnaryExpr { expr, .. } if matches!(expr.as_ref(), Number { .. }) => return Ok(()),
-
-            // Comprehensions are supported since they won't evaluate to undefined.
-            ArrayCompr { .. } | SetCompr { .. } | ObjectCompr { .. } => return Ok(()),
-
-            // Check each item in array/set.
-            Array { items, .. } | Set { items, .. } => {
-                for item in items {
-                    Self::check_default_value(item)?;
-                }
-                return Ok(());
-            }
-
-            // Check each field in object
-            Object { fields, .. } => {
-                for (_, key, value) in fields {
-                    Self::check_default_value(key)?;
-                    Self::check_default_value(value)?;
-                }
-                return Ok(());
-            }
-
-            // The following may evaluate to undefined.
-            Var { span, .. } => ("var", span),
-            Call { span, .. } => ("call", span),
-            UnaryExpr { span, .. } => ("unaryexpr", span),
-            RefDot { span, .. } => ("ref", span),
-            RefBrack { span, .. } => ("ref", span),
-            BinExpr { span, .. } => ("binexpr", span),
-            BoolExpr { span, .. } => ("boolexpr", span),
-            ArithExpr { span, .. } => ("arithexpr", span),
-            AssignExpr { span, .. } => ("assignexpr", span),
-            Membership { span, .. } => ("membership", span),
-            #[cfg(feature = "rego-extensions")]
-            OrExpr { span, .. } => ("orexpr", span),
-        };
-
-        Err(span.error(format!("invalid `{kind}` in default value").as_str()))
-    }
-
-    pub fn check_default_rules(&self) -> Result<()> {
-        for module in self.compiled_policy.modules.iter() {
-            for rule in &module.policy {
-                if let Rule::Default { value, .. } = rule.as_ref() {
-                    Self::check_default_value(value)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn eval_default_rule(&mut self, rule: &Ref<Rule>) -> Result<()> {
         self.check_execution_time()?;
         // Skip reprocessing rule.
@@ -4135,6 +4091,7 @@ impl Interpreter {
             ..
         } = rule.as_ref()
         {
+            self.check_rule_data_conflict(self.current_module()?.as_ref(), rule)?;
             if !args.is_empty() {
                 // Non-zero function defaults are evaluated differently.
                 return Ok(());
@@ -4157,7 +4114,6 @@ impl Interpreter {
                 path.extend(get_rule_path_components(refr)?);
                 let paths: Vec<&str> = path.iter().map(PathComponent::value).collect();
 
-                Self::check_default_value(value)?;
                 let value = self.eval_expr(value)?;
 
                 // Assume at this point that all the non-default rules have been evaluated.
@@ -4443,6 +4399,8 @@ impl Interpreter {
         if let Rule::Default { .. } = rule.as_ref() {
             return Ok(());
         }
+
+        self.check_rule_data_conflict(module, rule)?;
 
         self.active_rules.push(rule.clone());
         if self.active_rules.iter().filter(|&r| r == rule).count() == 2 {
@@ -4760,6 +4718,179 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Path of a rule in OPA's rule tree: the package path followed by the leading
+    /// constant terms of the rule's ref, and whether the whole ref is constant.
+    fn rule_tree_path(module: &Module, rule: &Ref<Rule>) -> Result<(Vec<Value>, bool)> {
+        let mut expr = match rule.as_ref() {
+            // v0 `p.q { ... }` adds "q" to the set p.
+            Rule::Spec {
+                head: RuleHead::Set {
+                    refr, key: None, ..
+                },
+                ..
+            } => match refr.as_ref() {
+                Expr::RefDot { refr, .. } => refr,
+                _ => refr,
+            },
+            _ => Self::get_rule_refr(rule),
+        };
+        let mut terms = vec![];
+        loop {
+            expr = match expr.as_ref() {
+                Expr::Var { span, .. } => {
+                    terms.push(Some(Value::from(span.text())));
+                    break;
+                }
+                Expr::RefDot { refr, field, .. } => {
+                    terms.push(Some(Value::from(field.0.text())));
+                    refr
+                }
+                Expr::RefBrack { refr, index, .. } => {
+                    terms.push(match index.as_ref() {
+                        Expr::String { value, .. }
+                        | Expr::RawString { value, .. }
+                        | Expr::Number { value, .. }
+                        | Expr::Bool { value, .. }
+                        | Expr::Null { value, .. } => Some(value.clone()),
+                        _ => None,
+                    });
+                    refr
+                }
+                _ => bail!(expr.span().error("not a valid rule ref")),
+            };
+        }
+        let ground = terms.iter().all(Option::is_some);
+        let mut path: Vec<Value> = Parser::get_static_string_path_components(&module.package.refr)?
+            .into_iter()
+            .map(Value::from)
+            .collect();
+        path.extend(terms.into_iter().rev().map_while(|term| term));
+        Ok((path, ground))
+    }
+
+    /// OPA rejects a rule whose path holds a value in base data or lies below a
+    /// non-object value in it. The conflict is reported when the rule is evaluated.
+    fn check_rule_data_conflict(&self, module: &Module, rule: &Ref<Rule>) -> Result<()> {
+        if matches!(&self.init_data, Value::Object(fields) if fields.is_empty()) {
+            return Ok(());
+        }
+        let (path, _) = Self::rule_tree_path(module, rule)?;
+        // Keys other than strings never conflict with base data.
+        if !path.iter().all(|key| matches!(key, Value::String(_))) {
+            return Ok(());
+        }
+        let join = |keys: &[Value]| -> Result<String> {
+            let keys = keys
+                .iter()
+                .map(Value::as_string)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(keys
+                .iter()
+                .map(|key| key.as_ref())
+                .collect::<Vec<_>>()
+                .join("."))
+        };
+        let mut data = &self.init_data;
+        for (depth, key) in path.iter().enumerate() {
+            data = match data {
+                Value::Object(fields) => match fields.get(key) {
+                    Some(value) => value,
+                    None => return Ok(()),
+                },
+                _ => bail!(Self::get_rule_refr(rule).span().error(&format!(
+                    "Conflict: rule defines subpaths under '{}' but data provides a non-object value at this path",
+                    join(path.get(..depth).unwrap_or_default())?
+                ))),
+            };
+        }
+        bail!(Self::get_rule_refr(rule).span().error(&format!(
+            "Conflict: rule defines path '{}' but data also provides this path",
+            join(&path)?
+        )))
+    }
+    /// Reject the rule and package layouts that OPA's compiler rejects.
+    fn check_rule_conflicts(&self) -> Result<()> {
+        struct TreeRule<'a> {
+            rule: &'a Ref<Rule>,
+            ground: bool,
+            multi: bool,
+            arity: usize,
+            default: bool,
+        }
+        let name = |path: &[Value]| -> Result<String> {
+            path.iter().try_fold("data".to_string(), |p, c| {
+                append_path_value_component(&p, c)
+            })
+        };
+        let mut tree: BTreeMap<Vec<Value>, Vec<TreeRule<'_>>> = BTreeMap::new();
+        let mut packages = BTreeSet::new();
+        for module in self.compiled_policy.modules.iter() {
+            let package = Parser::get_static_string_path_components(&module.package.refr)?;
+            packages.insert(package.into_iter().map(Value::from).collect::<Vec<_>>());
+            for rule in &module.policy {
+                let (path, ground) = Self::rule_tree_path(module, rule)?;
+                let (multi, arity, default) = match rule.as_ref() {
+                    Rule::Spec {
+                        head: RuleHead::Set { .. },
+                        ..
+                    } => (true, 0, false),
+                    Rule::Spec {
+                        head: RuleHead::Func { args, .. },
+                        ..
+                    } => (false, args.len(), false),
+                    Rule::Default { args, .. } => (false, args.len(), true),
+                    Rule::Spec { .. } => (false, 0, false),
+                };
+                tree.entry(path).or_default().push(TreeRule {
+                    rule,
+                    ground,
+                    multi,
+                    arity,
+                    default,
+                });
+                crate::utils::limits::check_memory_limit_if_needed().map_err(|e| anyhow!(e))?;
+            }
+        }
+
+        for (path, rules) in &tree {
+            let Some(first) = rules.first() else {
+                continue;
+            };
+            let span = Self::get_rule_refr(first.rule).span();
+            let ground = rules.iter().any(|r| r.ground);
+            let mut children = tree
+                .range::<Vec<Value>, _>((Excluded(path), Unbounded))
+                .take_while(|(p, _)| p.starts_with(path))
+                .peekable();
+            if ground && children.peek().is_some() {
+                let children = children.map(|(p, _)| name(p)).collect::<Result<Vec<_>>>()?;
+                bail!(span.error(&format!(
+                    "rule {} conflicts with [{}]",
+                    name(path)?,
+                    children.join(" ")
+                )));
+            }
+            let mixed = |f: fn(&TreeRule<'_>) -> bool| rules.iter().any(f) && !rules.iter().all(f);
+            if mixed(|r| r.multi)
+                || mixed(|r| r.ground && !r.multi)
+                || rules.iter().any(|r| r.arity != first.arity)
+            {
+                bail!(span.error(&format!("conflicting rules {} found", name(path)?)));
+            }
+            if rules.iter().filter(|r| r.default).count() > 1 {
+                bail!(span.error(&format!("multiple default rules {} found", name(path)?)));
+            }
+            if ground && packages.contains(path) {
+                let package = name(path)?;
+                bail!(span.error(&format!(
+                    "package {} conflicts with rule {}",
+                    package.strip_prefix("data.").unwrap_or(&package),
+                    span.text()
+                )));
+            }
+        }
+        Ok(())
+    }
     fn clear_rule_registrations(&mut self) {
         let compiled_policy = self.compiled_policy_mut();
         compiled_policy.rules.clear();
@@ -4863,7 +4994,7 @@ impl Interpreter {
                 self.set_current_module(prev_module)?;
                 registration_result?;
             }
-            Ok(())
+            self.check_rule_conflicts()
         })();
         if result.is_err() {
             self.clear_rule_registrations();
