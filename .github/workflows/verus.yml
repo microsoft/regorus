@@ -11,8 +11,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# This workflow only checks out code, downloads pinned Verus and Z3 release
-# assets, and runs verification. It never writes to the repository, so
+# This workflow only checks out code, builds pinned Verus, downloads Z3,
+# and runs verification. It never writes to the repository, so
 # restrict the GITHUB_TOKEN to read-only access to repository contents.
 permissions:
   contents: read
@@ -20,9 +20,18 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      VERUS_REV: 545a5aea3e84d14f6f63f0e94a272373dbf84d51
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Checkout Verus
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: verus-lang/verus
+        ref: ${{ env.VERUS_REV }}
+        path: verus-source
+        persist-credentials: false
     - name: Setup Rust toolchain
       uses: ./.github/actions/toolchains/rust
       with:
@@ -40,48 +49,22 @@ jobs:
     - name: Cache cargo
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        shared-key: ${{ runner.os }}-regorus-verus
-    - name: Install Verus and run verification
+        shared-key: ${{ runner.os }}-regorus-verus-${{ env.VERUS_REV }}
+        workspaces: |
+          .
+          verus-source/source -> target-verus
+    - name: Build Verus and run verification
       shell: bash
       run: |
         set -euxo pipefail
-        asset_url=https://github.com/verus-lang/verus/releases/download/release%2F0.2026.09.20.aef82ed/verus-0.2026.09.20.aef82ed-x86-linux.zip
-        asset_sha256=7b870fa12bc589015c2fab60a8b3d9f07c7b1adb3444eb0fadffcbf7f0447b33
-        test -n "$asset_url"
-        curl -fsSL "$asset_url" -o verus.zip
-
-        # Verify the download integrity before trusting/executing its contents.
-        echo "${asset_sha256}  verus.zip" | sha256sum --check --strict
-
-        unzip -q verus.zip -d verus-dist
-
-        # Search under an absolute path so that `find` yields absolute paths;
-        # this keeps the PATH entries below valid regardless of the working
-        # directory.
-        verus_bin="$(find "$PWD/verus-dist" -type f -name verus -perm -u+x | head -n1)"
-        cargo_verus_bin="$(find "$PWD/verus-dist" -type f -name cargo-verus -perm -u+x | head -n1)"
-        version_json="$(find "$PWD/verus-dist" -type f -name version.json | head -n1)"
-        test -n "$verus_bin"
-        test -n "$cargo_verus_bin"
-        test -n "$version_json"
-
-        # Verus is built against a specific Rust toolchain and refuses to run
-        # against any other version. Read the required toolchain from the
-        # release metadata so we track it automatically instead of hardcoding.
+        verus_source="$PWD/verus-source/source"
         required_toolchain="$(
-          python3 - "$version_json" <<'PY'
-        import json
+          python3 - "$PWD/verus-source/rust-toolchain.toml" <<'PY'
         import sys
+        import tomllib
 
-        with open(sys.argv[1], encoding="utf-8") as version_file:
-            toolchain = json.load(version_file).get("verus", {}).get("toolchain", "")
-        if not toolchain:
-            raise SystemExit("missing verus.toolchain in version.json")
-
-        # Some Verus release metadata includes rustup's
-        # "(overridden by environment variable RUSTUP_TOOLCHAIN)" suffix.
-        # rustup needs only the installable toolchain token.
-        print(toolchain.split()[0])
+        with open(sys.argv[1], "rb") as toolchain_file:
+            print(tomllib.load(toolchain_file)["toolchain"]["channel"])
         PY
         )"
         test -n "$required_toolchain"
@@ -98,8 +81,27 @@ jobs:
         # below, overriding any repository/directory toolchain override.
         export RUSTUP_TOOLCHAIN="$required_toolchain"
 
-        # Put cargo-verus on PATH for the commands below.
-        export PATH="$(dirname "$cargo_verus_bin"):$(dirname "$verus_bin"):$PATH"
+        VERUS_Z3_PATH="$(command -v z3)"
+        export VERUS_Z3_PATH
+        export PATH="$verus_source/target-verus/release:$PATH"
+        (
+          cd "$verus_source"
+          cargo build --release --locked -p rust_verify -p verus -p cargo-verus
+        )
         cargo verus --help
         cargo fetch --locked
-        cargo verus verify --locked
+        # Use the pinned verifier's library and macros. Source patches update
+        # Cargo.lock for these verification runs, after the locked fetch above.
+        verus_patches=(
+          --config "patch.crates-io.vstd.path='$verus_source/vstd'"
+          --config "patch.crates-io.verus_builtin.path='$verus_source/builtin'"
+          --config "patch.crates-io.verus_builtin_macros.path='$verus_source/builtin_macros'"
+          --config "patch.crates-io.verus_state_machines_macros.path='$verus_source/state_machines_macros'"
+        )
+        cargo verus verify "${verus_patches[@]}"
+        # The default `arc` feature makes `crate::Rc` an `Arc`. Verify again
+        # without it so the reference-counting assumptions are also checked for
+        # `alloc::rc::Rc`. Keep `std`: without it, f64's `fract`, `floor`, `ceil`,
+        # and `round` calls resolve to num-traits' provided `FloatCore` methods,
+        # which have no Verus specifications.
+        cargo verus verify "${verus_patches[@]}" --no-default-features --features std

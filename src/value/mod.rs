@@ -12,6 +12,8 @@
 )] // value helpers index paths directly for performance
 
 mod array;
+#[cfg(verus_keep_ghost)]
+mod clone_assumptions;
 mod dom;
 mod object;
 mod set;
@@ -54,6 +56,26 @@ use serde::de::{self, Deserializer, Error as DeError, MapAccess, SeqAccess, Visi
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::verify::number_specs::*;
+#[cfg(verus_keep_ghost)]
+use crate::verify::value_cmp::*;
+#[cfg(verus_keep_ghost)]
+use crate::verify::value_specs::*;
+#[cfg(verus_keep_ghost)]
+use vstd::float::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    broadcast use crate::verify::rc_assumptions::axiom_make_mut_clone;
+}
+
 use crate::*;
 
 /// A value in a Rego document.
@@ -78,6 +100,9 @@ use crate::*;
 /// Generic serde deserialization and the JSON/YAML text readers accept up to
 /// 32 nested containers, including structured keys. `Value::from(dom)` for an
 /// owned JSON/YAML DOM uses iterative traversal instead of this reader limit.
+#[verus_verify]
+#[verus_verify(accept_recursive_types)]
+#[verus_verify(external_derive)]
 #[derive(Clone)]
 pub enum Value {
     /// JSON null.
@@ -173,6 +198,7 @@ fn release_values(first: ReleaseFrame) {
     }
 }
 
+#[verus_verify]
 enum CompareFrame<'a> {
     Value(&'a Value, &'a Value),
     Array(ArrayIter<'a>, ArrayIter<'a>),
@@ -180,43 +206,128 @@ enum CompareFrame<'a> {
     Object(Iter<'a>, Iter<'a>),
 }
 
+#[cfg(verus_keep_ghost)]
+include!("../verify/value_compare.rs");
+
+#[verus_verify]
+#[verus_spec(result =>
+    ensures
+        comparison_result(frame_order(frame_model(first)), result, equality),
+)]
 fn compare_values(first: CompareFrame<'_>, equality: Option<bool>) -> core::cmp::Ordering {
-    match compare_frames(first, equality, &mut || {
-        Ok::<(), core::convert::Infallible>(())
-    }) {
-        Ok(order) => order,
-        Err(never) => match never {},
-    }
+    compare_frames_infallible(first, equality)
 }
 
 #[cfg(feature = "rvm")]
+#[verus_verify]
+#[verus_spec(result =>
+    ensures
+        comparison_result(
+            value_cmp(left@, right@),
+            result,
+            if equality { Some(true) } else { None },
+        ),
+)]
 pub(crate) fn compare_unchecked(
     left: &Value,
     right: &Value,
     equality: bool,
 ) -> core::cmp::Ordering {
+    proof! {
+        lemma_frame_model(CompareFrame::Value(left, right));
+        reveal(frame_order);
+    }
     compare_values(CompareFrame::Value(left, right), equality.then_some(true))
 }
 
 #[cfg(feature = "rvm")]
+#[verus_verify]
+#[verus_spec(result =>
+    requires
+        checkpoint_callable(*old(checkpoint)),
+    ensures
+        result matches Ok(order) ==>
+            comparison_result(value_cmp(left@, right@), order, Some(equality)),
+        checkpoint_infallible(*old(checkpoint)) ==> result is Ok,
+)]
 pub(crate) fn compare_checked<E>(
     left: &Value,
     right: &Value,
     equality: bool,
     checkpoint: &mut impl FnMut() -> core::result::Result<(), E>,
 ) -> core::result::Result<core::cmp::Ordering, E> {
+    proof! {
+        lemma_frame_model(CompareFrame::Value(left, right));
+        reveal(frame_order);
+    }
     compare_frames(CompareFrame::Value(left, right), Some(equality), checkpoint)
 }
 
+// `compare_frames_infallible` duplicates this function without the checkpoint; keep the two in
+// sync. See the comment there for why the duplication is needed.
+#[cfg(feature = "rvm")]
+#[verus_verify]
+#[verus_spec(result =>
+    requires
+        checkpoint_callable(*old(checkpoint)),
+    ensures
+        result matches Ok(order) ==>
+            comparison_result(frame_order(frame_model(first)), order, equality),
+        checkpoint_infallible(*old(checkpoint)) ==> result is Ok,
+)]
 fn compare_frames<E>(
     first: CompareFrame<'_>,
     equality: Option<bool>,
     checkpoint: &mut impl FnMut() -> core::result::Result<(), E>,
 ) -> core::result::Result<core::cmp::Ordering, E> {
     use core::cmp::Ordering;
+    proof_decl! {
+        let ghost expected = frame_order(frame_model(first));
+        let ghost mut modeled = seq![frame_model(first)];
+        let ghost mut raw_pending = Seq::<CompareFrame<'_>>::empty();
+    }
+    proof! {
+        lemma_pending_model(Seq::empty());
+        lemma_stack_empty(Seq::empty());
+        lemma_stack_push(Seq::empty(), frame_model(first));
+    }
     let mut pending = Vec::new();
     let mut current = Some(first);
-    while let Some(frame) = current.take().or_else(|| pending.pop()) {
+    // A `match` rather than `current.take().or_else(|| pending.pop())`: vstd has no
+    // specification for `Option::or_else`, and Verus does not support closures that mutably
+    // capture `pending`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            checkpoint_callable(*checkpoint),
+            modeled == comparison_stack(pending@, current),
+            pending@ == raw_pending,
+            pending_model(pending@).len() == pending@.len(),
+            stack_order(modeled) == expected,
+            modeled.len() == 0 ==> expected == Ordering::Equal,
+            expected == frame_order(frame_model(first)),
+        ensures expected == Ordering::Equal,
+        decreases stack_size(modeled),
+    ))]
+    while let Some(frame) = match current.take() {
+        None => pending.pop(),
+        frame => frame,
+    } {
+        proof_decl! {
+            let ghost before = modeled;
+            let ghost raw_rest = pending@;
+            let ghost rest = pending_model(pending@);
+            let ghost popped = frame;
+            let ghost this = frame_model(frame);
+        }
+        proof! {
+            assert(modeled == rest.push(this)) by {
+                if raw_pending.len() > 0 {
+                    lemma_pending_pop(raw_pending);
+                }
+            }
+            lemma_pending_model(raw_rest);
+            lemma_popped_steps(raw_rest, popped, equality);
+        }
         checkpoint()?;
         let order = match frame {
             CompareFrame::Value(a, b) => match (a, b) {
@@ -227,49 +338,139 @@ fn compare_frames<E>(
                 (Value::Number(a), Value::Number(b)) => a.cmp(b),
                 (Value::String(a), Value::String(b)) => {
                     if equality.is_none() {
+                        proof! {
+                            lemma_string_step(raw_rest, popped, equality);
+                        }
                         a.cmp(b)
                     } else if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
                         Ordering::Equal
                     } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
                         return Ok(Ordering::Less);
                     } else {
+                        proof_decl! {
+                            let ghost sa = a.spec_bytes();
+                            let ghost sb = b.spec_bytes();
+                        }
+                        proof! {
+                            lemma_string_frame(popped);
+                        }
+                        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                            invariant
+                                checkpoint_callable(*checkpoint),
+                                sa.len() <= usize::MAX,
+                                sb.len() <= usize::MAX,
+                                iter.seq().len() == byte_chunk_pairs(sa, sb),
+                                forall|i: int| #![trigger iter.seq()[i]]
+                                    0 <= i < iter.seq().len() ==>
+                                        iter.seq()[i].0@ == byte_chunk(sa, i)
+                                            && iter.seq()[i].1@ == byte_chunk(sb, i),
+                                sa.take(byte_prefix_len(sa, iter.index()))
+                                    == sb.take(byte_prefix_len(sb, iter.index())),
+                                string_frame_order(this, sa, sb),
+                                modeled == rest.push(this),
+                                stack_order(modeled) == expected,
+                                expected == frame_order(frame_model(first)),
+                        ))]
                         for (a, b) in a.as_bytes().chunks(256).zip(b.as_bytes().chunks(256)) {
+                            proof! {
+                                crate::verify::slice_assumptions::axiom_slice_u8_cmp();
+                                let i = iter.index();
+                                assert(a@ == byte_chunk(sa, i) && b@ == byte_chunk(sb, i));
+                            }
                             checkpoint()?;
                             let order = a.cmp(b);
                             if !order.is_eq() {
+                                proof! {
+                                    let i = iter.index();
+                                    let prefix = 256 * i;
+                                    assert(byte_prefix_len(sa, i) == prefix);
+                                    assert(byte_prefix_len(sb, i) == prefix);
+                                    lemma_bytes_cmp_skip(sa, sb, prefix);
+                                    assert(byte_chunk(sa, i)
+                                        =~= sa.skip(prefix).take(min_len(sa.skip(prefix), 256)));
+                                    assert(byte_chunk(sb, i)
+                                        =~= sb.skip(prefix).take(min_len(sb.skip(prefix), 256)));
+                                    lemma_bytes_cmp_take(sa.skip(prefix), sb.skip(prefix), 256);
+                                    reveal(string_frame_order);
+                                    lemma_stack_atomic(rest, this, order, equality);
+                                }
                                 return Ok(order);
                             }
+                            proof! {
+                                let i = iter.index();
+                                lemma_bytes_cmp_equal(byte_chunk(sa, i), byte_chunk(sb, i));
+                                assert(sa.take(byte_prefix_len(sa, i + 1))
+                                    =~= sa.take(byte_prefix_len(sa, i)) + byte_chunk(sa, i));
+                                assert(sb.take(byte_prefix_len(sb, i + 1))
+                                    =~= sb.take(byte_prefix_len(sb, i)) + byte_chunk(sb, i));
+                            }
+                        }
+                        proof! {
+                            lemma_string_tail_step(raw_rest, popped, equality);
                         }
                         a.len().cmp(&b.len())
                     }
                 }
                 (Value::Array(a), Value::Array(b)) => {
                     if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
                         Ordering::Equal
                     } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
                         return Ok(Ordering::Less);
                     } else {
                         pending.push(CompareFrame::Array(a.iter(), b.iter()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
                         Ordering::Equal
                     }
                 }
                 (Value::Set(a), Value::Set(b)) => {
                     if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
                         Ordering::Equal
                     } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
                         return Ok(Ordering::Less);
                     } else {
                         pending.push(CompareFrame::Set(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
                         Ordering::Equal
                     }
                 }
                 (Value::Object(a), Value::Object(b)) => {
                     if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
                         Ordering::Equal
                     } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
                         return Ok(Ordering::Less);
                     } else {
                         pending.push(CompareFrame::Object(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
                         Ordering::Equal
                     }
                 }
@@ -277,35 +478,357 @@ fn compare_frames<E>(
             },
             CompareFrame::Array(mut a, mut b) => match (a.next(), b.next()) {
                 (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Array(a, b);
+                    }
                     pending.push(CompareFrame::Array(a, b));
                     pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
                     Ordering::Equal
                 }
                 (a, b) => a.is_some().cmp(&b.is_some()),
             },
             CompareFrame::Set(mut a, mut b) => match (a.next(), b.next()) {
                 (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Set(a, b);
+                    }
                     pending.push(CompareFrame::Set(a, b));
                     pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
                     Ordering::Equal
                 }
                 (a, b) => a.is_some().cmp(&b.is_some()),
             },
             CompareFrame::Object(mut a, mut b) => match (a.next(), b.next()) {
                 (Some((ak, av)), Some((bk, bv))) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Object(a, b);
+                    }
                     pending.push(CompareFrame::Object(a, b));
                     pending.push(CompareFrame::Value(av, bv));
                     pending.push(CompareFrame::Value(ak, bk));
+                    proof! {
+                        lemma_advance_entries(
+                            raw_rest, popped, tail, ak, av, bk, bv, pending@, equality,
+                        );
+                    }
                     Ordering::Equal
                 }
                 (a, b) => a.is_some().cmp(&b.is_some()),
             },
         };
+        proof! {
+            lemma_step(rest.push(this), pending@, order, equality);
+            lemma_pending_model(pending@);
+        }
         if order != Ordering::Equal {
             return Ok(order);
         }
+        proof! {
+            raw_pending = pending@;
+            modeled = pending_model(pending@);
+            if modeled.len() == 0 {
+                lemma_stack_empty(modeled);
+            }
+        }
     }
     Ok(Ordering::Equal)
+}
+
+// A copy of `compare_frames` without the checkpoint; keep the two in sync.
+//
+// The copy lets `compare_values` (behind `Value`'s `PartialEq` and `Ord`, and `compare_unchecked`)
+// be verified rather than trusted via `external_body`. Its pre-verification form, which shared
+// `compare_frames`, does not verify with Verus 545a5ae:
+//
+//     match compare_frames(first, equality, &mut || Ok::<(), Infallible>(())) {
+//         Ok(order) => order,
+//         Err(never) => match never {},
+//     }
+//
+// - `compare_frames` requires `checkpoint_callable` and guarantees `Ok` only under
+//   `checkpoint_infallible`. Both quantify over every value of the callback type, but Verus
+//   proves `call_requires`/`call_ensures` only for the specific callback value. A named fn
+//   fails the same way: Verus does not encode that a fn-item type has only one value.
+// - Verus does not support the zero-arm `match never {}`.
+//
+// After upgrading Verus, retry sharing `compare_frames` and delete this copy if that verifies.
+#[verus_verify]
+#[verus_spec(result =>
+    ensures
+        comparison_result(frame_order(frame_model(first)), result, equality),
+)]
+fn compare_frames_infallible(
+    first: CompareFrame<'_>,
+    equality: Option<bool>,
+) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    proof_decl! {
+        let ghost expected = frame_order(frame_model(first));
+        let ghost mut modeled = seq![frame_model(first)];
+        let ghost mut raw_pending = Seq::<CompareFrame<'_>>::empty();
+    }
+    proof! {
+        lemma_pending_model(Seq::empty());
+        lemma_stack_empty(Seq::empty());
+        lemma_stack_push(Seq::empty(), frame_model(first));
+    }
+    let mut pending = Vec::new();
+    let mut current = Some(first);
+    // A `match` rather than `current.take().or_else(|| pending.pop())`: vstd has no
+    // specification for `Option::or_else`, and Verus does not support closures that mutably
+    // capture `pending`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            modeled == comparison_stack(pending@, current),
+            pending@ == raw_pending,
+            pending_model(pending@).len() == pending@.len(),
+            stack_order(modeled) == expected,
+            modeled.len() == 0 ==> expected == Ordering::Equal,
+            expected == frame_order(frame_model(first)),
+        ensures expected == Ordering::Equal,
+        decreases stack_size(modeled),
+    ))]
+    while let Some(frame) = match current.take() {
+        None => pending.pop(),
+        frame => frame,
+    } {
+        proof_decl! {
+            let ghost before = modeled;
+            let ghost raw_rest = pending@;
+            let ghost rest = pending_model(pending@);
+            let ghost popped = frame;
+            let ghost this = frame_model(frame);
+        }
+        proof! {
+            assert(modeled == rest.push(this)) by {
+                if raw_pending.len() > 0 {
+                    lemma_pending_pop(raw_pending);
+                }
+            }
+            lemma_pending_model(raw_rest);
+            lemma_popped_steps(raw_rest, popped, equality);
+        }
+        let order = match frame {
+            CompareFrame::Value(a, b) => match (a, b) {
+                (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => {
+                    Ordering::Equal
+                }
+                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                (Value::Number(a), Value::Number(b)) => a.cmp(b),
+                (Value::String(a), Value::String(b)) => {
+                    if equality.is_none() {
+                        proof! {
+                            lemma_string_step(raw_rest, popped, equality);
+                        }
+                        a.cmp(b)
+                    } else if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        proof_decl! {
+                            let ghost sa = a.spec_bytes();
+                            let ghost sb = b.spec_bytes();
+                        }
+                        proof! {
+                            lemma_string_frame(popped);
+                        }
+                        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                            invariant
+                                sa.len() <= usize::MAX,
+                                sb.len() <= usize::MAX,
+                                iter.seq().len() == byte_chunk_pairs(sa, sb),
+                                forall|i: int| #![trigger iter.seq()[i]]
+                                    0 <= i < iter.seq().len() ==>
+                                        iter.seq()[i].0@ == byte_chunk(sa, i)
+                                            && iter.seq()[i].1@ == byte_chunk(sb, i),
+                                sa.take(byte_prefix_len(sa, iter.index()))
+                                    == sb.take(byte_prefix_len(sb, iter.index())),
+                                string_frame_order(this, sa, sb),
+                                modeled == rest.push(this),
+                                stack_order(modeled) == expected,
+                                expected == frame_order(frame_model(first)),
+                        ))]
+                        for (a, b) in a.as_bytes().chunks(256).zip(b.as_bytes().chunks(256)) {
+                            proof! {
+                                crate::verify::slice_assumptions::axiom_slice_u8_cmp();
+                                let i = iter.index();
+                                assert(a@ == byte_chunk(sa, i) && b@ == byte_chunk(sb, i));
+                            }
+                            let order = a.cmp(b);
+                            if !order.is_eq() {
+                                proof! {
+                                    let i = iter.index();
+                                    let prefix = 256 * i;
+                                    assert(byte_prefix_len(sa, i) == prefix);
+                                    assert(byte_prefix_len(sb, i) == prefix);
+                                    lemma_bytes_cmp_skip(sa, sb, prefix);
+                                    assert(byte_chunk(sa, i)
+                                        =~= sa.skip(prefix).take(min_len(sa.skip(prefix), 256)));
+                                    assert(byte_chunk(sb, i)
+                                        =~= sb.skip(prefix).take(min_len(sb.skip(prefix), 256)));
+                                    lemma_bytes_cmp_take(sa.skip(prefix), sb.skip(prefix), 256);
+                                    reveal(string_frame_order);
+                                    lemma_stack_atomic(rest, this, order, equality);
+                                }
+                                return order;
+                            }
+                            proof! {
+                                let i = iter.index();
+                                lemma_bytes_cmp_equal(byte_chunk(sa, i), byte_chunk(sb, i));
+                                assert(sa.take(byte_prefix_len(sa, i + 1))
+                                    =~= sa.take(byte_prefix_len(sa, i)) + byte_chunk(sa, i));
+                                assert(sb.take(byte_prefix_len(sb, i + 1))
+                                    =~= sb.take(byte_prefix_len(sb, i)) + byte_chunk(sb, i));
+                            }
+                        }
+                        proof! {
+                            lemma_string_tail_step(raw_rest, popped, equality);
+                        }
+                        a.len().cmp(&b.len())
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Array(a.iter(), b.iter()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                (Value::Set(a), Value::Set(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Set(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        proof! {
+                            lemma_same_step(raw_rest, popped, equality);
+                        }
+                        Ordering::Equal
+                    } else if equality == Some(true) && a.len() != b.len() {
+                        proof! {
+                            lemma_differ_step(raw_rest, popped, equality);
+                        }
+                        return Ordering::Less;
+                    } else {
+                        pending.push(CompareFrame::Object(a.iter_sorted(), b.iter_sorted()));
+                        proof! {
+                            lemma_expand_step(raw_rest, popped, pending@, equality);
+                        }
+                        Ordering::Equal
+                    }
+                }
+                _ => value_rank(a).cmp(&value_rank(b)),
+            },
+            CompareFrame::Array(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Array(a, b);
+                    }
+                    pending.push(CompareFrame::Array(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Set(mut a, mut b) => match (a.next(), b.next()) {
+                (Some(a_value), Some(b_value)) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Set(a, b);
+                    }
+                    pending.push(CompareFrame::Set(a, b));
+                    pending.push(CompareFrame::Value(a_value, b_value));
+                    proof! {
+                        lemma_advance_values(
+                            raw_rest, popped, tail, a_value, b_value, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            CompareFrame::Object(mut a, mut b) => match (a.next(), b.next()) {
+                (Some((ak, av)), Some((bk, bv))) => {
+                    proof_decl! {
+                        let ghost tail = CompareFrame::Object(a, b);
+                    }
+                    pending.push(CompareFrame::Object(a, b));
+                    pending.push(CompareFrame::Value(av, bv));
+                    pending.push(CompareFrame::Value(ak, bk));
+                    proof! {
+                        lemma_advance_entries(
+                            raw_rest, popped, tail, ak, av, bk, bv, pending@, equality,
+                        );
+                    }
+                    Ordering::Equal
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+        };
+        proof! {
+            lemma_step(rest.push(this), pending@, order, equality);
+            lemma_pending_model(pending@);
+        }
+        if order != Ordering::Equal {
+            return order;
+        }
+        proof! {
+            raw_pending = pending@;
+            modeled = pending_model(pending@);
+            if modeled.len() == 0 {
+                lemma_stack_empty(modeled);
+            }
+        }
+    }
+    Ordering::Equal
 }
 
 /// An owned policy value with bounded diagnostic Display and Debug formatting.
@@ -384,6 +907,10 @@ impl fmt::Display for ValueSummary<'_> {
     }
 }
 
+#[verus_spec(result =>
+    ensures
+        result == value@.rank(),
+)]
 const fn value_rank(value: &Value) -> u8 {
     match value {
         Value::Null => 0,
@@ -397,20 +924,32 @@ const fn value_rank(value: &Value) -> u8 {
     }
 }
 
+#[verus_verify]
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        proof! {
+            lemma_frame_model(CompareFrame::Value(self, other));
+            reveal(frame_order);
+        }
         compare_values(CompareFrame::Value(self, other), Some(true)).is_eq()
     }
 }
 
+#[verus_verify]
 impl Eq for Value {}
 
+#[verus_verify]
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        proof! {
+            lemma_frame_model(CompareFrame::Value(self, other));
+            reveal(frame_order);
+        }
         compare_values(CompareFrame::Value(self, other), None)
     }
 }
 
+#[verus_verify]
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
@@ -1320,6 +1859,7 @@ impl fmt::Display for Value {
     }
 }
 
+#[verus_verify]
 impl Value {
     /// Create an empty [`Value::Array`]
     ///
@@ -1331,7 +1871,16 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Array(Seq::empty()),
+    )]
     pub fn new_array() -> Value {
+        proof! {
+            assert(Seq::<Value>::empty().map(
+                |i: int, value: Value| value@,
+            ) =~= Seq::<ValueView>::empty());
+        }
         Value::from(vec![])
     }
 
@@ -1345,7 +1894,19 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Object(vstd::set::Set::empty()),
+    )]
     pub fn new_object() -> Value {
+        proof! {
+            assert(vstd::map::Map::<Value, Value>::empty().dom().map(
+                |key: Value| (
+                    key@,
+                    vstd::map::Map::<Value, Value>::empty()[key]@,
+                ),
+            ) =~= vstd::set::Set::<(ValueView, ValueView)>::empty());
+        }
         Value::from(BTreeMap::new())
     }
 
@@ -1359,7 +1920,16 @@ impl Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Set(vstd::set::Set::empty()),
+    )]
     pub fn new_set() -> Value {
+        proof! {
+            assert(vstd::set::Set::<Value>::empty().map(
+                |value: Value| value@,
+            ) =~= vstd::set::Set::<ValueView>::empty());
+        }
         Value::from(BTreeSet::new())
     }
 }
@@ -1610,6 +2180,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl From<bool> for Value {
     /// Create a [`Value::Bool`] from `bool`.
     /// ```
@@ -1619,11 +2190,16 @@ impl From<bool> for Value {
     /// assert_eq!(Value::from(true), Value::Bool(true));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == b.into_value_view(),
+    )]
     fn from(b: bool) -> Self {
         Value::Bool(b)
     }
 }
 
+#[verus_verify]
 impl From<String> for Value {
     /// Create a [`Value::String`] from `string`.
     /// ```
@@ -1632,11 +2208,16 @@ impl From<String> for Value {
     /// assert_eq!(Value::from("Hello".to_string()), Value::String("Hello".into()));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == s.into_value_view(),
+    )]
     fn from(s: String) -> Self {
         Value::String(s.into())
     }
 }
 
+#[verus_verify]
 impl From<&str> for Value {
     /// Create a [`Value::String`] from `&str`.
     /// ```
@@ -1645,11 +2226,16 @@ impl From<&str> for Value {
     /// assert_eq!(Value::from("Hello"), Value::String("Hello".into()));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == s.into_value_view(),
+    )]
     fn from(s: &str) -> Self {
         Value::String(s.into())
     }
 }
 
+#[verus_verify]
 impl From<u128> for Value {
     /// Create a [`Value::Number`] from `u128`.
     /// ```
@@ -1660,11 +2246,16 @@ impl From<u128> for Value {
     ///   340_282_366_920_938_463_463_374_607_431_768_211_455u128);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u128) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<i128> for Value {
     /// Create a [`Value::Number`] from `i128`.
     /// ```
@@ -1675,11 +2266,16 @@ impl From<i128> for Value {
     ///   -170141183460469231731687303715884105728i128);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i128) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<u64> for Value {
     /// Create a [`Value::Number`] from `u64`.
     /// ```
@@ -1690,11 +2286,16 @@ impl From<u64> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u64) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<i64> for Value {
     /// Create a [`Value::Number`] from `i64`.
     /// ```
@@ -1705,11 +2306,16 @@ impl From<i64> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i64) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
+#[verus_verify]
 impl From<u32> for Value {
     /// Create a [`Value::Number`] from `u32`.
     /// ```
@@ -1720,11 +2326,16 @@ impl From<u32> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: u32) -> Self {
         Value::Number(Number::from(n as u64))
     }
 }
 
+#[verus_verify]
 impl From<i32> for Value {
     /// Create a [`Value::Number`] from `i32`.
     /// ```
@@ -1735,11 +2346,16 @@ impl From<i32> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: i32) -> Self {
         Value::Number(Number::from(n as i64))
     }
 }
 
+#[verus_verify]
 impl From<f64> for Value {
     /// Create a [`Value::Number`] from `f64`.
     /// ```
@@ -1793,6 +2409,10 @@ impl From<f64> for Value {
     /// # Ok(())
     /// # }
     /// ```
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: f64) -> Self {
         if !n.is_finite() {
             return Value::Null;
@@ -1874,6 +2494,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl From<usize> for Value {
     /// Create a [`Value::Number`] from `usize`.
     /// ```
@@ -1884,18 +2505,28 @@ impl From<usize> for Value {
     ///   Value::from_json_str("0")?);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: usize) -> Self {
         Value::Number(Number::from(n))
     }
 }
 
 #[doc(hidden)]
+#[verus_verify]
 impl From<Number> for Value {
+    #[verus_spec(result =>
+        ensures
+            result@ == n.into_value_view(),
+    )]
     fn from(n: Number) -> Self {
         Value::Number(n)
     }
 }
 
+#[verus_verify]
 impl From<Vec<Value>> for Value {
     /// Create a [`Value::Array`] from a [`Vec<Value>`].
     /// ```
@@ -1908,11 +2539,16 @@ impl From<Vec<Value>> for Value {
     /// assert_eq!(v[1], Value::from(strings[1]));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Array(a@.map(|i: int, value: Value| value@)),
+    )]
     fn from(a: Vec<Value>) -> Self {
         Value::Array(Rc::new(Array::from(a)))
     }
 }
 
+#[verus_verify]
 impl From<BTreeSet<Value>> for Value {
     /// Create a [`Value::Set`] from a [`BTreeSet<Value>`].
     /// ```
@@ -1930,11 +2566,16 @@ impl From<BTreeSet<Value>> for Value {
     /// assert_eq!(iter.next(), Some(&Value::from(strings[1])));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Set(s@.map(|value: Value| value@)),
+    )]
     fn from(s: BTreeSet<Value>) -> Self {
         Value::Set(Rc::new(Set::from(s)))
     }
 }
 
+#[verus_verify]
 impl From<BTreeMap<Value, Value>> for Value {
     /// Create a [`Value::Object`] from a [`BTreeMap<Value>`].
     /// ```
@@ -1951,6 +2592,10 @@ impl From<BTreeMap<Value, Value>> for Value {
     /// assert_eq!(iter.next(), Some((&Value::from(strings[0].0), &Value::from(strings[0].1))));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            result@ == ValueView::Object(s@.dom().map(|key: Value| (key@, s@[key]@))),
+    )]
     fn from(s: BTreeMap<Value, Value>) -> Self {
         Object::from(s).into_value()
     }
@@ -1974,6 +2619,7 @@ impl Value {
     }
 }
 
+#[verus_verify]
 impl Value {
     /// Cast value to [`& bool`] if [`Value::Bool`].
     /// ```
@@ -1983,6 +2629,13 @@ impl Value {
     /// assert_eq!(v.as_bool()?, &true);
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Bool(b) => result matches Ok(value) && *value == b,
+                _ => result is Err,
+            },
+    )]
     pub fn as_bool(&self) -> Result<&bool> {
         match self {
             Value::Bool(b) => Ok(b),
@@ -1998,6 +2651,16 @@ impl Value {
     /// *v.as_bool_mut()? = false;
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Bool(b) => {
+                    &&& result matches Ok(value) && *value == b
+                    &&& final(self)@ == ValueView::Bool(*final(result->Ok_0))
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_bool_mut(&mut self) -> Result<&mut bool> {
         match self {
             Value::Bool(b) => Ok(b),
@@ -2020,6 +2683,13 @@ impl Value {
     /// assert!(v.as_u128().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::U128) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u128(&self) -> Result<u128> {
         match self {
             Value::Number(b) => {
@@ -2047,6 +2717,13 @@ impl Value {
     /// assert!(v.as_i128().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::I128) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i128(&self) -> Result<i128> {
         match self {
             Value::Number(b) => {
@@ -2074,6 +2751,13 @@ impl Value {
     /// assert!(v.as_u64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::U64) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u64(&self) -> Result<u64> {
         match self {
             Value::Number(b) => {
@@ -2101,6 +2785,13 @@ impl Value {
     /// assert!(v.as_i64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@.integer(IntegerConversion::I64) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i64(&self) -> Result<i64> {
         match self {
             Value::Number(b) => {
@@ -2128,6 +2819,13 @@ impl Value {
     /// assert!(v.as_u32().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u32::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u32(&self) -> Result<u32> {
         match self {
             Value::Number(b) => {
@@ -2157,6 +2855,13 @@ impl Value {
     /// assert!(v.as_i32().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i32::MIN as int, i32::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i32(&self) -> Result<i32> {
         match self {
             Value::Number(b) => {
@@ -2186,6 +2891,13 @@ impl Value {
     /// assert!(v.as_u16().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u16::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u16(&self) -> Result<u16> {
         match self {
             Value::Number(b) => {
@@ -2215,6 +2927,13 @@ impl Value {
     /// assert!(v.as_i16().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i16::MIN as int, i16::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i16(&self) -> Result<i16> {
         match self {
             Value::Number(b) => {
@@ -2244,6 +2963,13 @@ impl Value {
     /// assert!(v.as_u8().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::U64), 0, u8::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_u8(&self) -> Result<u8> {
         match self {
             Value::Number(b) => {
@@ -2273,6 +2999,13 @@ impl Value {
     /// assert!(v.as_i8().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match narrow_integer(self@.integer(IntegerConversion::I64), i8::MIN as int, i8::MAX as int) {
+                Some(n) => result matches Ok(value) && value as int == n,
+                None => result is Err,
+            },
+    )]
     pub fn as_i8(&self) -> Result<i8> {
         match self {
             Value::Number(b) => {
@@ -2301,6 +3034,24 @@ impl Value {
     /// assert!(v.as_i64().is_err());
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Number(number) => match (number, result) {
+                    (NumberView::Float(f), Ok(value)) => f.is_finite_spec() && value == f,
+                    (NumberView::Float(f), Err(_)) => !f.is_finite_spec(),
+                    (NumberView::Integer(n), Ok(value)) => {
+                        &&& -9_007_199_254_740_992 <= n <= 9_007_199_254_740_992
+                        &&& number.to_f64_lossy_ensures(value)
+                    },
+                    // NumberView merges primitive and BigInt representations, which
+                    // legitimately differ at +/-2^53.
+                    (NumberView::Integer(n), Err(_)) =>
+                        n <= -9_007_199_254_740_992 || 9_007_199_254_740_992 <= n,
+                },
+                _ => result is Err,
+            },
+    )]
     pub fn as_f64(&self) -> Result<f64> {
         match self {
             Value::Number(b) => {
@@ -2321,6 +3072,13 @@ impl Value {
     /// assert_eq!(v.as_string()?.as_ref(), "Hello");
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::String(s) => result matches Ok(value) && value@ == s,
+                _ => result is Err,
+            },
+    )]
     pub fn as_string(&self) -> Result<&Rc<str>> {
         match self {
             Value::String(s) => Ok(s),
@@ -2336,6 +3094,16 @@ impl Value {
     /// *v.as_string_mut()? = "World".into();
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::String(s) => {
+                    &&& result matches Ok(value) && value@ == s
+                    &&& final(self)@ == ValueView::String(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_string_mut(&mut self) -> Result<&mut Rc<str>> {
         match self {
             Value::String(s) => Ok(s),
@@ -2344,6 +3112,13 @@ impl Value {
     }
 
     #[doc(hidden)]
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Number(n) => result matches Ok(value) && value@ == n,
+                _ => result is Err,
+            },
+    )]
     pub fn as_number(&self) -> Result<&Number> {
         match self {
             Value::Number(n) => Ok(n),
@@ -2352,6 +3127,16 @@ impl Value {
     }
 
     #[doc(hidden)]
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Number(n) => {
+                    &&& result matches Ok(value) && value@ == n
+                    &&& final(self)@ == ValueView::Number(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_number_mut(&mut self) -> Result<&mut Number> {
         match self {
             Value::Number(n) => Ok(n),
@@ -2367,6 +3152,14 @@ impl Value {
     /// assert_eq!(v.as_array()?[0], Value::from("Hello"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Array(array) =>
+                    result matches Ok(value) && value@ == array,
+                _ => result is Err,
+            },
+    )]
     pub fn as_array(&self) -> Result<&Array> {
         match self {
             Value::Array(a) => Ok(a),
@@ -2382,6 +3175,16 @@ impl Value {
     /// v.as_array_mut()?.push(Value::from("World"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Array(array) => {
+                    &&& result matches Ok(value) && value@ == array
+                    &&& final(self)@ == ValueView::Array(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_array_mut(&mut self) -> Result<&mut Array> {
         match self {
             Value::Array(a) => Ok(Rc::make_mut(a)),
@@ -2403,6 +3206,14 @@ impl Value {
     /// assert_eq!(v.as_set()?.first(), Some(&Value::from("Hello")));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Set(set) =>
+                    result matches Ok(value) && value@ == set,
+                _ => result is Err,
+            },
+    )]
     pub fn as_set(&self) -> Result<&Set> {
         match self {
             Value::Set(s) => Ok(s),
@@ -2424,6 +3235,16 @@ impl Value {
     /// v.as_set_mut()?.insert(Value::from("World"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Set(set) => {
+                    &&& result matches Ok(value) && value@ == set
+                    &&& final(self)@ == ValueView::Set(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_set_mut(&mut self) -> Result<&mut Set> {
         match self {
             Value::Set(s) => Ok(Rc::make_mut(s)),
@@ -2448,6 +3269,14 @@ impl Value {
     /// );
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match self@ {
+                ValueView::Object(object) =>
+                    result matches Ok(value) && value@ == object,
+                _ => result is Err,
+            },
+    )]
     pub fn as_object(&self) -> Result<&Object> {
         match self {
             Value::Object(m) => Ok(m),
@@ -2469,6 +3298,16 @@ impl Value {
     /// v.as_object_mut()?.insert(Value::from("Good"), Value::from("Bye"));
     /// # Ok(())
     /// # }
+    #[verus_spec(result =>
+        ensures
+            match old(self)@ {
+                ValueView::Object(object) => {
+                    &&& result matches Ok(value) && value@ == object
+                    &&& final(self)@ == ValueView::Object(final(result->Ok_0)@)
+                },
+                _ => result is Err && final(self)@ == old(self)@,
+            },
+    )]
     pub fn as_object_mut(&mut self) -> Result<&mut Object> {
         match self {
             Value::Object(m) => Ok(Rc::make_mut(m)),
