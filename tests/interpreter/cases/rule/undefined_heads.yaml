@@ -1,0 +1,155 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Undefined rule heads, interpreter-only cases (expected values from OPA
+# v1.2.0). An iteration whose head is undefined contributes nothing; values
+# from other iterations are kept. Strict mode still raises operator type
+# errors. The remaining cases are in
+# tests/rvm/rego/cases/undefined_rule_heads.yaml.
+cases:
+  - note: ref-head-set-variable-prefix
+    modules:
+      - |
+        package test
+        import rego.v1
+        a[k] contains x.v if some k, x in input.o
+    input: {"o": {"p": {}, "q": {"v": 1}, "r": {"v": 2}}}
+    query: data.test.a
+    want_result: {"q": {set!: [1]}, "r": {set!: [2]}}
+
+  - note: ref-head-object-undefined-inner-key
+    modules:
+      - |
+        package test
+        import rego.v1
+        a[x.k].c := x.v if some x in input.xs
+        b[k].c := x.v if some k, x in input.o
+        r := [a, b]
+    input:
+      xs: [{}, {"k": "z", "v": 1}, {"k": "y"}]
+      o: {"p": {}, "q": {"v": 1}}
+    query: data.test.r
+    want_result: [{"z": {"c": 1}}, {"q": {"c": 1}}]
+
+  - note: complete-rule-else-after-undefined-iterations
+    modules:
+      - |
+        package test
+        import rego.v1
+        else_used := x.v if { some x in input.none } else := 2
+        else_unused := x.v if { some x in input.part } else := 2
+        a.b.c := x.v if { some x in input.none } else := 3
+        r := [else_used, else_unused, a]
+    input: {"none": [{}, {}], "part": [{}, {"v": 1}]}
+    query: data.test.r
+    want_result: [2, 1, {"b": {"c": 3}}]
+
+  - note: complete-rule-conflict-across-undefined
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := x.v if some x in input.xs
+    input: {"xs": [{"v": 2}, {}, {"v": 1}]}
+    query: data.test.r
+    error: "multiple outputs"
+
+  - note: head-iteration-over-empty-collection
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains input.xs[_]
+        e := input.xs[_] if true else := 5
+        r := [s, e]
+    input: {"xs": []}
+    query: data.test.r
+    want_result: [{set!: []}, 5]
+
+  - note: chained-bodies-keep-head-value
+    modules:
+      - |
+        package test
+        import rego.v1
+        first_fails := input.v if { false } { true }
+        undefined_head := input.a.v if { true } { true }
+        empty_loop := input.xs[_] if { true } { true }
+        bool_head if { false } { true }
+        a.b.c := input.v if { false } { true }
+        default dflt := 0
+        dflt := input.a.v if { false } { true }
+        compr := [w | w := v * 10; input.xs2[_] = v] if { input.flag; v := 2 } { true }
+      - |
+        package out
+        import rego.v1
+        r := [t.first_fails, t.bool_head, object.get(t, "undefined_head", "u"), object.get(t, "empty_loop", "u"), t.a.b.c, t.dflt, t.compr] if t := data.test
+    input: {"v": 7, "a": {}, "xs": [], "xs2": [1, 2]}
+    query: data.out.r
+    want_result: [7, true, "u", "u", 7, 0, [10, 20]]
+
+  - note: chained-bodies-keep-head-value-v0
+    modules:
+      - |
+        package test
+        r = input.v { false } { true }
+    input: {"v": 7}
+    query: data.test.r
+    want_result: 7
+
+  - note: with-replaces-input-of-partial-rules
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains x.v if some x in input.xs
+        o[k] := v * 2 if some k, v in input.o
+        r := [y, z] if {
+          y := s with input.xs as [{}, {"v": 7}, {}]
+          z := o with input.o as {"a": "x", "b": 2}
+        }
+    input: {"xs": [], "o": {}}
+    query: data.test.r
+    strict: false
+    want_result: [{set!: [7]}, {"b": 4}]
+
+  - note: strict-missing-field-is-not-an-error
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains x.v if some x in input.xs
+        o[i] := x.v if some i, x in input.xs
+        r := [s, o]
+    input: {"xs": [{}, {"v": 1}]}
+    query: data.test.r
+    want_result: [{set!: [1]}, {1: 1}]
+
+  - note: strict-partial-set-wrong-type
+    modules: ["package test\nimport rego.v1\ns contains x * 2 if some x in input.xs"]
+    input: {"xs": [1, "a"]}
+    query: data.test.s
+    error: "`mul` expects numeric argument"
+
+  - note: strict-ref-head-set-wrong-type
+    modules: ["package test\nimport rego.v1\na.b contains x * 2 if some x in input.xs"]
+    input: {"xs": ["a", 1]}
+    query: data.test.a
+    error: "`mul` expects numeric argument"
+
+  - note: strict-partial-object-wrong-type-value
+    modules: ["package test\nimport rego.v1\nr[k] := v + 1 if some k, v in input.o"]
+    input: {"o": {"a": 1, "b": "x", "c": null}}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-partial-object-wrong-type-key
+    modules: ["package test\nimport rego.v1\no[x + 1] := x if some x in input.xs"]
+    input: {"xs": [1, "a"]}
+    query: data.test.o
+    error: "`add` expects numeric argument"
+
+  - note: strict-complete-rule-wrong-type
+    modules: ["package test\nimport rego.v1\nr := x * 2 if some x in input.xs"]
+    input: {"xs": ["a", 1]}
+    query: data.test.r
+    error: "`mul` expects numeric argument"

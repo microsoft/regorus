@@ -844,6 +844,13 @@ impl Interpreter {
             return Ok(Value::Undefined);
         }
 
+        // Like other builtins, operand type errors are undefined unless strict.
+        if !self.compiled_policy.strict_builtin_errors
+            && !matches!((&lhs_value, &rhs_value), (Value::Set(_), Value::Set(_)))
+        {
+            return Ok(Value::Undefined);
+        }
+
         match op {
             BinOp::Union => builtins::sets::union(lhs, rhs, lhs_value, rhs_value),
             BinOp::Intersection => builtins::sets::intersection(lhs, rhs, lhs_value, rhs_value),
@@ -861,6 +868,15 @@ impl Interpreter {
         let rhs_value = self.eval_expr(rhs)?;
 
         if lhs_value == Value::Undefined || rhs_value == Value::Undefined {
+            return Ok(Value::Undefined);
+        }
+
+        // Like other builtins, operand type errors are undefined unless strict.
+        let types_ok = matches!(
+            (op, &lhs_value, &rhs_value),
+            (_, Value::Number(_), Value::Number(_)) | (ArithOp::Sub, Value::Set(_), Value::Set(_))
+        );
+        if !types_ok && !self.compiled_policy.strict_builtin_errors {
             return Ok(Value::Undefined);
         }
 
@@ -1983,22 +1999,20 @@ impl Interpreter {
                     ctx_mut.output_constness_determined = true;
                 }
 
+                // An undefined head contributes nothing; values produced by
+                // other iterations are kept.
                 if output == Value::Undefined || !comps_defined {
-                    ctx_mut.rule_value = Value::Undefined;
                     return Ok(false);
                 }
 
                 if is_set {
-                    // Ensure that set rule is created even if the element is undefined.
-                    let set = ctx_mut
+                    ctx_mut
                         .rule_value
                         .as_object_mut()?
-                        .get_or_insert_with(Value::from_array(comps), Value::new_set);
-                    if output != Value::Undefined {
-                        set.as_set_mut()?.insert(output);
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                        .get_or_insert_with(Value::from_array(comps), Value::new_set)
+                        .as_set_mut()?
+                        .insert(output);
+                    return Ok(true);
                 }
 
                 // Non-set rule.
@@ -2198,9 +2212,11 @@ impl Interpreter {
         let r = self.eval_output_expr_in_loop(&loops[..])?;
 
         let ctx = self.get_current_context()?;
-        ctx.output_expr
-            .as_ref()
-            .map_or_else(|| Ok(r), |_oe| Ok(ctx.rule_value != Value::Undefined))
+        if ctx.rule_ref.is_some() {
+            // The body succeeds only if some iteration produced a value.
+            return Ok(r || matches!(&ctx.rule_value, Value::Object(o) if !o.is_empty()));
+        }
+        Ok(ctx.output_expr.is_some() || r)
     }
 
     fn eval_stmts(&mut self, stmts: &[&LiteralStmt]) -> Result<bool> {
@@ -2259,16 +2275,11 @@ impl Interpreter {
             else {
                 bail!("internal error: missing binding plan for some..in expression");
             };
-            let value = self.eval_expr(collection)?;
-            if !matches!(
-                value,
-                Value::Array(_) | Value::Set(_) | Value::Object(_) | Value::Undefined
-            ) {
-                bail!(collection.span().error(
-                    format!("`some .. in collection` expects array/set/object. Got `{value}`")
-                        .as_str()
-                ));
-            }
+            // Iterating a non-collection yields no bindings.
+            let value = match self.eval_expr(collection)? {
+                value @ (Value::Array(_) | Value::Set(_) | Value::Object(_)) => value,
+                _ => Value::Undefined,
+            };
             Ok(StatementLoop {
                 position: self.statement_position(tail)?,
                 cursor: statement_cursor(value, &mut || {
@@ -3862,9 +3873,9 @@ impl Interpreter {
                     // value. Without one, OPA retains the head assignment.
                     let output_expr = body.assign.as_ref().map(|e| e.value.clone()).or_else(|| {
                         // Complete-rule `else if { ... }` has an implicit
-                        // boolean result. Partial rules retain their head
-                        // value so every independent body contributes it.
-                        if is_partial {
+                        // boolean result. Partial rules and chained
+                        // (non-else) rule bodies retain their head value.
+                        if is_partial || (ctx.rule_ref.is_some() && !body.is_else) {
                             ctx.output_expr.clone()
                         } else {
                             None

@@ -2614,10 +2614,10 @@ fn arithmetic_errors_are_reported() {
                 raised: false,
             },
             Event::Check {
-                kind: ConditionKind::Comparison,
-                operator: Some(Operator::Gt),
+                kind: ConditionKind::Existence,
+                operator: None,
                 left: Value::Undefined,
-                right: Some(v("1")),
+                right: None,
                 outcome: Undefined,
             },
             body_end(Failure, None),
@@ -2644,11 +2644,23 @@ fn arithmetic_errors_are_reported() {
     let policy = "package t\nallow if { y := input.s + 1 }\n";
     let r = run(policy, "data.t.allow", r#"{"s":"x"}"#);
     assert!(
-        matches!(&r.events()[1], Event::BuiltinError { name, raised: true, .. } if name == "plus"),
+        matches!(&r.events()[1], Event::BuiltinError { name, raised: false, .. } if name == "plus"),
         "{:?}",
         r.events()
     );
-    assert_eq!(r.events()[2], body_end(Failure, None));
+    assert!(
+        matches!(
+            &r.events()[2],
+            Event::Check {
+                kind: ConditionKind::Existence,
+                outcome: Undefined,
+                ..
+            }
+        ),
+        "{:?}",
+        r.events()
+    );
+    assert_eq!(r.events()[3], body_end(Failure, None));
 }
 
 #[test]
@@ -2843,7 +2855,7 @@ fn arithmetic_error_messages_name_operand_types() {
         for (expr, input, name, message) in cases {
             assert_eq!(
                 first_error(expr, input, strict),
-                error_event(name, message, true),
+                error_event(name, message, strict),
                 "{expr} {input} strict={strict}"
             );
         }

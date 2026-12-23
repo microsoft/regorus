@@ -89,28 +89,29 @@ cases:
     want_result:
       x: true
     
+  # Iterating a non-collection yields no bindings (OPA rejects these literal forms at compile time).
   - note: invalid-null
     data: {}
     modules: ["package test\nimport future.keywords\nx { some _ in null}"]
     query: data.test
-    error: "`some .. in collection` expects array/set/object."
+    want_result: {}
     
   - note: invalid-bool
     data: {}
     modules: ["package test\nimport future.keywords\nx { some _ in false}"]
     query: data.test
-    error: "`some .. in collection` expects array/set/object."
+    want_result: {}
     
   - note: invalid-number
     data: {}
     modules: ["package test\nimport future.keywords\nx { some _ in 0}"]
     query: data.test
-    error: "`some .. in collection` expects array/set/object."
+    want_result: {}
 
   - note: invalid-string
     data: {}
     modules: ["package test\nimport future.keywords\nx { some _ in \"\"}"]
     query: data.test
-    error: "`some .. in collection` expects array/set/object."
+    want_result: {}
     
     

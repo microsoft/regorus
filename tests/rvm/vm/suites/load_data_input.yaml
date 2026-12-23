@@ -191,7 +191,8 @@ cases:
       - "Load { dest: 1, literal_idx: 0 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot add Object(len=0) and 1"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add Object(len=0) and 1"
 
   - note: load_input_long_string_diagnostic
     description: Arithmetic errors summarize long input strings
@@ -202,7 +203,8 @@ cases:
       - "LoadTrue { dest: 1 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot add String(bytes=66) and true"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add String(bytes=66) and true"
 
   - note: load_input_bigint_diagnostic
     description: Arithmetic errors summarize computed big integers without decimal expansion
@@ -217,7 +219,8 @@ cases:
       - "LoadInput { dest: 1 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot add Number and true"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add Number and true"
 
   - note: load_input_in_comparison
     description: Compare input to literal object
