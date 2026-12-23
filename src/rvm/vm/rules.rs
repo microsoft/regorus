@@ -843,7 +843,28 @@ impl RegoVM {
             }
         }
 
-        if let Some(definition_bodies) = rule_info
+        // Independent bodies of partial rules accumulate their contributions.
+        // `else` bodies (and all complete/function rules) preserve
+        // first-success semantics.
+        let next_is_else = rule_info
+            .else_bodies
+            .get(frame_data.current_definition_index)
+            .and_then(|bodies| {
+                frame_data
+                    .current_body_index
+                    .checked_add(1)
+                    .and_then(|next_idx| bodies.get(next_idx))
+            })
+            .copied()
+            .unwrap_or(false);
+        let accumulates = matches!(
+            frame_data.rule_type,
+            RuleType::PartialSet | RuleType::PartialObject
+        ) && !next_is_else;
+
+        if accumulates {
+            self.increment_counter(&mut frame_data.current_body_index, "rule body index")?;
+        } else if let Some(definition_bodies) = rule_info
             .definitions
             .get(frame_data.current_definition_index)
         {

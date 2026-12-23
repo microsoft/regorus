@@ -1,0 +1,1008 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Independent bodies of partial set/object rules (`p contains x if { .. } { .. }`)
+# each contribute to the rule, unlike `else` bodies. Every case runs in both
+# RVM execution modes. Expected values verified against OPA v1.2.0.
+cases:
+  - note: set_independent_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_independent_bodies_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_undefined_body_between_successes_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.missing } { some x in input.arr }
+    query: data.test.s
+    want_result:
+      set!: [1, 3, 4]
+
+  - note: set_undefined_body_between_successes_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.missing } { some x in input.arr }
+    query: data.test.s
+    want_result:
+      set!: [1, 3, 4]
+
+  - note: set_first_body_undefined_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.missing } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [2]
+
+  - note: set_first_body_undefined_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.missing } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [2]
+
+  - note: set_all_bodies_undefined_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.missing } { x := input.nope }
+    query: data.test.s
+    want_result:
+      set!: []
+
+  - note: set_all_bodies_undefined_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.missing } { x := input.nope }
+    query: data.test.s
+    want_result:
+      set!: []
+
+  - note: set_without_input_run_to_completion
+    execution_mode: run-to-completion
+    modules:
+      - |
+        package test
+        s contains x if { x := 7 } { x := input.a } { x := 8 }
+    query: data.test.s
+    want_result:
+      set!: [7, 8]
+
+  - note: set_without_input_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package test
+        s contains x if { x := 7 } { x := input.a } { x := 8 }
+    query: data.test.s
+    want_result:
+      set!: [7, 8]
+
+  - note: set_empty_iteration_then_success_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { some x in input.empty } { x := 7 }
+    query: data.test.s
+    want_result:
+      set!: [7]
+
+  - note: set_empty_iteration_then_success_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { some x in input.empty } { x := 7 }
+    query: data.test.s
+    want_result:
+      set!: [7]
+
+  - note: set_duplicate_values_across_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := 1 } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_duplicate_values_across_bodies_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := 1 } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_type_error_body_is_undefined_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := upper(input.a) } { x := input.b } { x := lower(input.b) } { x := input.s }
+    query: data.test.s
+    want_result:
+      set!: [2, "str"]
+
+  - note: set_type_error_body_is_undefined_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := upper(input.a) } { x := input.b } { x := lower(input.b) } { x := input.s }
+    query: data.test.s
+    want_result:
+      set!: [2, "str"]
+
+  - note: set_loops_in_each_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { some x in input.arr } { some x in input.arr2 }
+    query: data.test.s
+    want_result:
+      set!: [3, 4, 5, 6]
+
+  - note: set_loops_in_each_body_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { some x in input.arr } { some x in input.arr2 }
+    query: data.test.s
+    want_result:
+      set!: [3, 4, 5, 6]
+
+  - note: set_bodies_reuse_local_names_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { y := input.a; x := y + 1 } { y := input.b; x := y * 10 }
+    query: data.test.s
+    want_result:
+      set!: [2, 20]
+
+  - note: set_bodies_reuse_local_names_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { y := input.a; x := y + 1 } { y := input.b; x := y * 10 }
+    query: data.test.s
+    want_result:
+      set!: [2, 20]
+
+  - note: set_not_and_every_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { not input.missing; x := "neg" } { every v in input.arr { v > 3 }; x := "big" } { every v in input.arr { v > 0 }; x := "pos" }
+    query: data.test.s
+    want_result:
+      set!: ["neg", "pos"]
+
+  - note: set_not_and_every_bodies_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { not input.missing; x := "neg" } { every v in input.arr { v > 3 }; x := "big" } { every v in input.arr { v > 0 }; x := "pos" }
+    query: data.test.s
+    want_result:
+      set!: ["neg", "pos"]
+
+  - note: set_comprehension_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := count([y | some y in input.arr]) } { x := [y | some y in input.arr; y > 3] }
+    query: data.test.s
+    want_result:
+      set!: [2, [4]]
+
+  - note: set_comprehension_bodies_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := count([y | some y in input.arr]) } { x := [y | some y in input.arr; y > 3] }
+    query: data.test.s
+    want_result:
+      set!: [2, [4]]
+
+  - note: set_undefined_in_loop_and_comprehension_bodies_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "arr": [3, 4], "arr2": [5, 6]}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { some y in input.arr; x := upper(y) } { some x in input.arr2 } { x := [upper(y) | some y in input.arr] } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2, 5, 6, []]
+
+  - note: set_undefined_in_loop_and_comprehension_bodies_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "arr": [3, 4], "arr2": [5, 6]}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { some y in input.arr; x := upper(y) } { some x in input.arr2 } { x := [upper(y) | some y in input.arr] } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2, 5, 6, []]
+
+  - note: set_function_call_bodies_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        f(v) := upper(v)
+        s contains y if { y := f(input.s) } { y := f(input.a) } { y := f("x") }
+    query: data.test.s
+    want_result:
+      set!: ["STR", "X"]
+
+  - note: set_function_call_bodies_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        f(v) := upper(v)
+        s contains y if { y := f(input.s) } { y := f(input.a) } { y := f("x") }
+    query: data.test.s
+    want_result:
+      set!: ["STR", "X"]
+
+  - note: set_not_and_defaults_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        default allow := false
+        allow if { s[2]; not s[3] }
+        default deny := false
+        deny if not s[2]
+        res := [allow, deny]
+    query: data.test.res
+    want_result:
+      [true, false]
+
+  - note: set_not_and_defaults_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        default allow := false
+        allow if { s[2]; not s[3] }
+        default deny := false
+        deny if not s[2]
+        res := [allow, deny]
+    query: data.test.res
+    want_result:
+      [true, false]
+
+  - note: set_consumed_by_else_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        two := "two" if { s[2] } else := "none"
+        nine := "nine" if { s[9] } else := "none"
+        res := [two, nine]
+    query: data.test.res
+    want_result:
+      ["two", "none"]
+
+  - note: set_consumed_by_else_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        two := "two" if { s[2] } else := "none"
+        nine := "nine" if { s[9] } else := "none"
+        res := [two, nine]
+    query: data.test.res
+    want_result:
+      ["two", "none"]
+
+  - note: set_consumed_by_comprehensions_and_set_rule_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        t contains y if { some x in s; y := x + 100 } { y := 0 }
+        res := [count([x | some x in s]), {y | some x in s; y := x * 2}, t]
+    query: data.test.res
+    want_result:
+      - 2
+      - set!: [2, 4]
+      - set!: [0, 101, 102]
+
+  - note: set_consumed_by_comprehensions_and_set_rule_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.b }
+        t contains y if { some x in s; y := x + 100 } { y := 0 }
+        res := [count([x | some x in s]), {y | some x in s; y := x * 2}, t]
+    query: data.test.res
+    want_result:
+      - 2
+      - set!: [2, 4]
+      - set!: [0, 101, 102]
+
+  - note: set_multiple_definitions_and_modules_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := 1 } { x := input.missing }
+        s contains x if { x := input.missing } { x := 2 }
+      - |
+        package test
+        s contains x if { x := input.nope } { x := 3 } { x := 4 }
+    query: data.test.s
+    want_result:
+      set!: [1, 2, 3, 4]
+
+  - note: set_multiple_definitions_and_modules_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := 1 } { x := input.missing }
+        s contains x if { x := input.missing } { x := 2 }
+      - |
+        package test
+        s contains x if { x := input.nope } { x := 3 } { x := 4 }
+    query: data.test.s
+    want_result:
+      set!: [1, 2, 3, 4]
+
+  - note: set_ref_head_path_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        a.b.s contains x if { x := input.a } { x := input.b }
+    query: data.test.a.b.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_ref_head_path_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        a.b.s contains x if { x := input.a } { x := input.b }
+    query: data.test.a.b.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_nested_package_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test.nested
+        s contains x if { x := input.a } { x := input.b }
+    query: data.test.nested.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_nested_package_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test.nested
+        s contains x if { x := input.a } { x := input.b }
+    query: data.test.nested.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_imported_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package lib
+        s contains x if { x := input.a } { x := input.b }
+      - |
+        package test
+        import data.lib
+        import data.lib.s as alias
+        import input.arr
+        t contains x if { some x in arr } { x := 0 }
+        res := [lib.s, alias, t]
+    query: data.test.res
+    want_result:
+      - set!: [1, 2]
+      - set!: [1, 2]
+      - set!: [0, 3, 4]
+
+  - note: set_imported_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package lib
+        s contains x if { x := input.a } { x := input.b }
+      - |
+        package test
+        import data.lib
+        import data.lib.s as alias
+        import input.arr
+        t contains x if { some x in arr } { x := 0 }
+        res := [lib.s, alias, t]
+    query: data.test.res
+    want_result:
+      - set!: [1, 2]
+      - set!: [1, 2]
+      - set!: [0, 3, 4]
+
+  - note: v0_set_independent_bodies_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        r[x] { x := input.a } { x := input.missing } { x := input.b }
+    query: data.test.r
+    want_result:
+      set!: [1, 2]
+
+  - note: v0_set_independent_bodies_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        r[x] { x := input.a } { x := input.missing } { x := input.b }
+    query: data.test.r
+    want_result:
+      set!: [1, 2]
+
+  - note: v0_set_with_future_keywords_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        import future.keywords.in
+        r[x] { some x in input.arr } { x := input.b }
+    query: data.test.r
+    want_result:
+      set!: [2, 3, 4]
+
+  - note: v0_set_with_future_keywords_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        import future.keywords.in
+        r[x] { some x in input.arr } { x := input.b }
+    query: data.test.r
+    want_result:
+      set!: [2, 3, 4]
+
+  - note: object_independent_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_independent_bodies_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_undefined_body_between_successes_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "m"; v := input.missing } { some k, v in input.obj }
+    query: data.test.o
+    want_result:
+      a: 1
+      c: 3
+      d: 4
+
+  - note: object_undefined_body_between_successes_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "m"; v := input.missing } { some k, v in input.obj }
+    query: data.test.o
+    want_result:
+      a: 1
+      c: 3
+      d: 4
+
+  - note: object_all_bodies_undefined_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.missing } { k := input.nope; v := 1 }
+    query: data.test.o
+    want_result:
+      {}
+
+  - note: object_all_bodies_undefined_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.missing } { k := input.nope; v := 1 }
+    query: data.test.o
+    want_result:
+      {}
+
+  - note: object_undefined_key_and_type_error_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := input.missing; v := 1 } { k := "x"; v := upper(input.a) } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_undefined_key_and_type_error_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: false
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := input.missing; v := 1 } { k := "x"; v := upper(input.a) } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_same_key_same_value_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := 1 } { k := "a"; v := input.a } { k := "c"; v := 3 }
+    query: data.test.o
+    want_result:
+      a: 1
+      c: 3
+
+  - note: object_same_key_same_value_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := 1 } { k := "a"; v := input.a } { k := "c"; v := 3 }
+    query: data.test.o
+    want_result:
+      a: 1
+      c: 3
+
+  - note: object_structured_values_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := {"v": v} if { k := "a"; v := input.a } { k := "b"; v := [x | some x in input.arr] }
+    query: data.test.o
+    want_result:
+      a: {v: 1}
+      b: {v: [3, 4]}
+
+  - note: object_structured_values_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := {"v": v} if { k := "a"; v := input.a } { k := "b"; v := [x | some x in input.arr] }
+    query: data.test.o
+    want_result:
+      a: {v: 1}
+      b: {v: [3, 4]}
+
+  - note: object_ref_head_path_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        p.q[k] := v if { k := "a"; v := input.a } { k := "b"; v := input.b }
+    query: data.test.p.q
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_ref_head_path_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        p.q[k] := v if { k := "a"; v := input.a } { k := "b"; v := input.b }
+    query: data.test.p.q
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_multiple_modules_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "z"; v := input.missing }
+      - |
+        package test
+        o[k] := v if { k := "b"; v := input.b } { k := "c"; v := 3 }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+      c: 3
+
+  - note: object_multiple_modules_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := input.a } { k := "z"; v := input.missing }
+      - |
+        package test
+        o[k] := v if { k := "b"; v := input.b } { k := "c"; v := 3 }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+      c: 3
+
+  - note: v0_object_independent_bodies_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] = v { k := "a"; v := input.a } { k := "m"; v := input.missing } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: v0_object_independent_bodies_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] = v { k := "a"; v := input.a } { k := "m"; v := input.missing } { k := "b"; v := input.b }
+    query: data.test.o
+    want_result:
+      a: 1
+      b: 2
+
+  - note: object_conflicting_values_across_bodies_run_to_completion
+    # TODO(#719): regorus silently overwrites conflicting keys instead of
+    # erroring when the same key is produced with different values.
+    skip: true
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := 1 } { k := "a"; v := input.b }
+    query: data.test.o
+    want_error: "conflict"
+
+  - note: object_conflicting_values_across_bodies_suspendable
+    # TODO(#719): regorus silently overwrites conflicting keys instead of
+    # erroring when the same key is produced with different values.
+    skip: true
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        o[k] := v if { k := "a"; v := 1 } { k := "a"; v := input.b }
+    query: data.test.o
+    want_error: "conflict"
+
+  - note: complete_else_chain_first_success_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        c := x if { x := input.a } else := 7
+        r := x if { x := input.missing } else := 5
+        e := x if { x := input.missing } else := y if { y := input.missing } else := 9
+        res := [c, r, e]
+    query: data.test.res
+    want_result:
+      [1, 5, 9]
+
+  - note: complete_else_chain_first_success_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        c := x if { x := input.a } else := 7
+        r := x if { x := input.missing } else := 5
+        e := x if { x := input.missing } else := y if { y := input.missing } else := 9
+        res := [c, r, e]
+    query: data.test.res
+    want_result:
+      [1, 5, 9]
+
+  - note: complete_bodies_same_value_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        q := x if { x := input.a } { x := 1 } { x := input.missing }
+    query: data.test.q
+    want_result: 1
+
+  - note: complete_bodies_same_value_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        q := x if { x := input.a } { x := 1 } { x := input.missing }
+    query: data.test.q
+    want_result: 1
+
+  - note: complete_bodies_conflict_run_to_completion
+    # TODO: both engines keep the first body's value; OPA raises
+    # eval_conflict_error for differing values across bodies.
+    skip: true
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        p := x if { x := input.a } { x := input.b }
+    query: data.test.p
+    want_error: "conflict"
+
+  - note: complete_bodies_conflict_suspendable
+    # TODO: both engines keep the first body's value; OPA raises
+    # eval_conflict_error for differing values across bodies.
+    skip: true
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        p := x if { x := input.a } { x := input.b }
+    query: data.test.p
+    want_error: "conflict"
+
+  - note: function_else_chain_run_to_completion
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        f(y) := y if { y > 10 } else := 0
+        res := [f(1), f(20)]
+    query: data.test.res
+    want_result:
+      [0, 20]
+
+  - note: function_else_chain_suspendable
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        f(y) := y if { y > 10 } else := 0
+        res := [f(1), f(20)]
+    query: data.test.res
+    want_result:
+      [0, 20]
+
+  - note: set_strict_builtin_errors_undefined_body_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.missing } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_strict_builtin_errors_undefined_body_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := input.a } { x := input.missing } { x := input.b }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+
+  - note: set_strict_builtin_errors_run_to_completion
+    # TODO(#945): the RVM absorbs builtin errors in rule bodies even when strict.
+    skip: true
+    execution_mode: run-to-completion
+    strict_builtin_errors: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := upper(input.a) } { x := input.b }
+    query: data.test.s
+    want_error: "upper: operand 1 must be string"
+
+  - note: set_strict_builtin_errors_suspendable
+    # TODO(#945): the RVM absorbs builtin errors in rule bodies even when strict.
+    skip: true
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        s contains x if { x := upper(input.a) } { x := input.b }
+    query: data.test.s
+    want_error: "upper: operand 1 must be string"
+
+  - note: complete_and_function_later_body_value_run_to_completion
+    # TODO: both engines ignore the head value for bodies after the first;
+    # OPA evaluates every body against the same head.
+    skip: true
+    execution_mode: run-to-completion
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        q := x if { x := input.missing } { x := 2 }
+        h(y) := y if { y > 10 } { y < 0 }
+        res := [q, h(-1), h(20)]
+    query: data.test.res
+    want_result:
+      [2, -1, 20]
+
+  - note: complete_and_function_later_body_value_suspendable
+    # TODO: both engines ignore the head value for bodies after the first;
+    # OPA evaluates every body against the same head.
+    skip: true
+    execution_mode: suspendable
+    input: {"a": 1, "b": 2, "s": "str", "arr": [3, 4], "arr2": [5, 6], "empty": [], "obj": {"c": 3, "d": 4}}
+    modules:
+      - |
+        package test
+        q := x if { x := input.missing } { x := 2 }
+        h(y) := y if { y > 10 } { y < 0 }
+        res := [q, h(-1), h(20)]
+    query: data.test.res
+    want_result:
+      [2, -1, 20]

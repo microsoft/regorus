@@ -1,0 +1,46 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Interpreter-only coverage (`with` and multi-key ref heads are not supported by
+# the RVM compiler) for partial rules whose independent bodies each contribute.
+# Expected values verified against OPA v1.2.0.
+cases:
+  - note: with-over-partial-set-with-multiple-bodies
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains x if { x := input.a } { x := input.b }
+        res := [x, y] if {
+          x := s with input.a as 10
+          y := s with input as {}
+        }
+    input: {"a": 1, "b": 2}
+    query: data.test.res
+    want_result:
+      - set!: [2, 10]
+      - set!: []
+
+  - note: with-over-partial-object-with-multiple-bodies
+    modules:
+      - |
+        package test
+        import rego.v1
+        o[k] := v if { k := "a"; v := input.a } { k := "b"; v := input.b }
+        res := x if { x := o with input.b as 20 }
+    input: {"a": 1, "b": 2}
+    query: data.test.res
+    want_result:
+      a: 1
+      b: 20
+
+  - note: multi-key-ref-head-with-multiple-bodies
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[k1][k2] := v if { k1 := "x"; k2 := "y"; v := input.a } { k1 := "x"; k2 := "z"; v := input.b }
+    input: {"a": 1, "b": 2}
+    query: data.test.p
+    want_result:
+      x: {y: 1, z: 2}
