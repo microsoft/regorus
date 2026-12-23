@@ -137,3 +137,320 @@ cases:
       many!:
         - {y: 1, z: [1]}
         - {y: 2, z: [2]}
+
+  - note: bindings of several assignments
+    modules: []
+    rego_v0: false
+    query: "x := 1; y := x + 1"
+    want_result: {x: 1, y: 2}
+
+  - note: bindings of a some declaration
+    data: {a: [1, 2, 3]}
+    modules: []
+    rego_v0: false
+    query: "some i; data.a[i] > 1"
+    want_result:
+      many!:
+        - {i: 1}
+        - {i: 2}
+
+  - note: wildcards are not bound
+    data: {a: [1, 2]}
+    modules: []
+    query: "x = data.a[_]"
+    want_result:
+      many!:
+        - {x: 1}
+        - {x: 2}
+
+  - note: later expression filters loop rows
+    data: {a: [1, 2, 3]}
+    modules: []
+    query: "data.a[i] = x; x > 1"
+    want_result:
+      many!:
+        - {i: 1, x: 2}
+        - {i: 2, x: 3}
+
+  - note: later expression fails for every loop row
+    data: {a: [1, 2, 3]}
+    modules: []
+    query: "data.a[i] = x; x > 5"
+    no_result: true
+
+  - note: later expression undefined
+    modules: []
+    rego_v0: false
+    query: "x := 1; input.missing"
+    no_result: true
+
+  - note: filter between nested loops
+    data: {a: [1, 2, 3], b: ["p", "q"]}
+    modules: []
+    query: "data.a[i] = x; x != 2; data.b[j] = y"
+    want_result:
+      many!:
+        - {i: 0, j: 0, x: 1, y: "p"}
+        - {i: 0, j: 1, x: 1, y: "q"}
+        - {i: 2, j: 0, x: 3, y: "p"}
+        - {i: 2, j: 1, x: 3, y: "q"}
+
+  - note: inner loop empty for some outer rows
+    data: {o: {a: [1, 2], b: []}}
+    modules: []
+    query: "data.o[k] = arr; arr[_] = v"
+    want_result:
+      many!:
+        - {arr: [1, 2], k: "a", v: 1}
+        - {arr: [1, 2], k: "a", v: 2}
+
+  - note: comprehension bound in a query
+    data: {a: [1, 2, 3]}
+    modules: []
+    rego_v0: false
+    query: "xs := [x | some x in data.a; x > 1]"
+    want_result: {xs: [2, 3]}
+
+  - note: comprehension reads a loop variable
+    data: {a: [1, 2, 3]}
+    modules: []
+    query: "data.a[i] = x; ys := [y | y := data.a[_]; y < x]"
+    want_result:
+      many!:
+        - {i: 0, x: 1, ys: []}
+        - {i: 1, x: 2, ys: [1]}
+        - {i: 2, x: 3, ys: [1, 2]}
+
+  - note: empty comprehension followed by a check
+    data: {a: [1, 2]}
+    modules: []
+    query: "xs := [x | x := data.a[_]; x > 9]; count(xs) == 0"
+    want_result: {xs: []}
+
+  - note: every filters loop rows
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 3]; every y in [2] { y > x }"
+    want_result: {x: 1}
+
+  - note: every over an empty collection followed by a loop
+    modules: []
+    rego_v0: false
+    query: "every y in [] { y > 0 }; some x in [1, 2]"
+    want_result:
+      many!:
+        - {x: 1}
+        - {x: 2}
+
+  - note: negation filters loop rows
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; not x == 1"
+    want_result: {x: 2}
+
+  - note: single expression with an output variable
+    data: {a: [1, 2]}
+    modules: []
+    query: "data.a[i] == 2"
+    want_result: {i: 1}
+
+  - note: assignment from undefined
+    modules: []
+    rego_v0: false
+    query: "x := input.nope"
+    no_result: true
+
+  - note: loop over a partial set rule
+    modules:
+      - |
+        package t
+        import rego.v1
+        s contains x if some x in [1, 2, 3]
+    rego_v0: false
+    query: "data.t.s[x]; x > 1"
+    want_result:
+      many!:
+        - {x: 2}
+        - {x: 3}
+
+  - note: some-in over an undefined collection after an assignment
+    modules: []
+    rego_v0: false
+    query: "y := 1; some x in input.nope"
+    no_result: true
+
+  - note: undefined expression after a loop
+    data: {a: [1, 2]}
+    modules: []
+    query: "data.a[i] = x; input.nope; y := 1"
+    no_result: true
+
+  - note: loop filter v0
+    data: {a: [1, 2, 3]}
+    modules: []
+    rego_v0: true
+    query: "x = data.a[_]; x >= 2; y = x * 10"
+    want_result:
+      many!:
+        - {x: 2, y: 20}
+        - {x: 3, y: 30}
+
+  - note: builtin error in a later expression non-strict
+    modules: []
+    strict: false
+    rego_v0: false
+    query: "x := 1; y := to_number(\"a\")"
+    no_result: true
+
+  - note: builtin error in a later expression strict
+    modules: []
+    rego_v0: false
+    query: "x := 1; y := to_number(\"a\")"
+    error: "to_number"
+
+  - note: with does not apply to later expressions when input is undefined
+    modules: []
+    rego_v0: false
+    query: "x := input.v with input as {\"v\": 3}; y := input.v"
+    no_result: true
+
+  - note: with does not apply to later expressions
+    modules: []
+    rego_v0: false
+    input: {v: 1}
+    query: "x := input.v with input as {\"v\": 3}; y := input.v"
+    want_result: {x: 3, y: 1}
+
+  - note: every after a loop followed by an expression
+    data: {a: [[1, 2], [3, 0]]}
+    modules: []
+    rego_v0: false
+    query: "some i; arr := data.a[i]; every v in arr { v > 0 }; n := count(arr)"
+    want_result: {arr: [1, 2], i: 0, n: 2}
+
+  - note: comprehension with a nested loop inside a loop
+    data: {a: [1, 2], b: [10, 20]}
+    modules: []
+    rego_v0: false
+    query: "some x in data.a; s := {z | some y in data.b; z := x + y}"
+    want_result:
+      many!:
+        - {s: {set!: [11, 21]}, x: 1}
+        - {s: {set!: [12, 22]}, x: 2}
+
+  - note: loop over keys and values of an object rule
+    modules:
+      - |
+        package t
+        import rego.v1
+        o[k] := v if some k, v in {"a": 1, "b": 2}
+    rego_v0: false
+    query: "some k, v in data.t.o; v > 1"
+    want_result: {k: "b", v: 2}
+
+  - note: false rule value followed by an expression
+    modules:
+      - |
+        package t
+        import rego.v1
+        p := false
+    rego_v0: false
+    query: "data.t.p; x := 1"
+    no_result: true
+
+  - note: false rule value as the only expression
+    modules:
+      - |
+        package t
+        import rego.v1
+        p := false
+    rego_v0: false
+    query: "data.t.p"
+    want_result: false
+
+  - note: assignment of false
+    modules: []
+    rego_v0: false
+    query: "x := false"
+    want_result: {x: false}
+
+  - note: assignment of false after another assignment
+    modules: []
+    rego_v0: false
+    query: "y := 1; x := false"
+    want_result: {x: false, y: 1}
+
+  - note: every inside nested loops
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; some y in [1, 2]; every z in [x] { z == y }"
+    want_result:
+      many!:
+        - {x: 1, y: 1}
+        - {x: 2, y: 2}
+
+  - note: negation followed by a failing expression
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; not x == 2; x == 2"
+    no_result: true
+
+  - note: with on a rule does not apply to later expressions
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1
+        u := r + 1
+    rego_v0: false
+    query: "x := data.t.u with data.t.r as 10; y := data.t.u"
+    want_result: {x: 11, y: 2}
+
+  - note: stacked input and data with in a query
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [input.a, data.d.b]
+        v := y if { y := r with input.a as 1 with data.d.b as 2 }
+        w := r
+    input: {a: "ia"}
+    data: {d: {b: "db"}}
+    query: "x := data.t.v; y := data.t.w"
+    rego_v0: false
+    want_result: {x: [1, 2], y: ["ia", "db"]}
+
+  - note: unbound variable as the only expression
+    modules: []
+    query: "x"
+    error: "unsafe"
+
+  - note: unbound variable in a later expression
+    modules: []
+    rego_v0: false
+    query: "x := 1; y := z + x"
+    error: "unsafe"
+
+  - note: variable bound by unification in a later expression
+    modules: []
+    rego_v0: false
+    query: "y := x + 1; x = 2"
+    want_result: {x: 2, y: 3}
+
+  - note: variable bound only inside a comprehension
+    modules: []
+    rego_v0: false
+    query: "xs := [x | x := 1]; x == 1"
+    error: "unsafe"
+
+  - note: variable bound only inside every
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 1 }; v == 1"
+    error: "unsafe"
+
+  - note: assignment after a use of the variable
+    modules: []
+    rego_v0: false
+    query: "count(xs) == 2; xs := [1, 2]"
+    error: "xs"

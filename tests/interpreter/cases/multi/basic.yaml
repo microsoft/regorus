@@ -60,3 +60,158 @@ cases:
         a.b.d = 2
     query: data.test
     want_result: {a: {b: {c: 1, d: 2}}, y: {c: 1, d: 2}}
+
+  - note: complete-rule-split-across-modules-conflict
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1 if input.a
+      - |
+        package t
+        import rego.v1
+        r := 2 if input.b
+    input: {a: true, b: true}
+    query: data.t.r
+    error: conflict
+
+  - note: partial-object-split-across-modules-conflict
+    modules:
+      - |
+        package t
+        import rego.v1
+        o[k] := 1 if some k in input.a
+      - |
+        package t
+        import rego.v1
+        o[k] := 2 if k := "x"
+    input: {a: ["x"]}
+    query: data.t.o
+    error: conflict
+
+  - note: function-split-across-modules-conflict
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(_) := 1
+      - |
+        package t
+        import rego.v1
+        f(_) := 2
+        out := f(0)
+    query: data.t.out
+    error: functions must not produce multiple outputs
+
+  - note: default-function-and-definitions-across-modules-use-own-imports
+    modules:
+      - |
+        package t
+        import rego.v1
+        import data.cfg.k
+        f(2) := k
+      - |
+        package t
+        import rego.v1
+        default f(_) := "D"
+      - |
+        package t
+        import rego.v1
+        import data.cfg.other as k
+        f(1) := k
+        out := [f(1), f(2), f(3)]
+    data: {cfg: {k: "K", other: "O"}}
+    query: data.t.out
+    want_result: ["O", "K", "D"]
+
+  - note: package-query-rules-of-every-kind-split-across-modules
+    modules:
+      - |
+        package t
+        import rego.v1
+        s contains 1
+        default d := "dflt"
+        r := 1 if input.x == 1
+        else := 2 if input.x == 2
+      - |
+        package t
+        import rego.v1
+        s contains 2
+        o[k] := 1 if k := "a"
+        f(x) := x
+      - |
+        package t
+        import rego.v1
+        o[k] := 2 if k := "b"
+        g := [f(1), count(s), o.a]
+    input: {x: 2}
+    query: data.t
+    want_result: {d: "dflt", g: [1, 2, 1], o: {a: 1, b: 2}, r: 2, s: {set!: [1, 2]}}
+
+  - note: package-query-default-and-function-split-across-modules-v0
+    rego_v0: true
+    modules:
+      - |
+        package t
+        default d = 0
+        f(1) = "one"
+      - |
+        package t
+        d = 5 { input.x }
+        f(2) = "two"
+        g = [f(1), f(2), d]
+    input: {x: true}
+    query: data.t
+    want_result: {d: 5, g: ["one", "two", 5]}
+
+  - note: package-query-nested-packages-split-across-modules
+    modules:
+      - |
+        package a.b
+        import rego.v1
+        c := data.a.d + 1
+      - |
+        package a
+        import rego.v1
+        d := 2
+      - |
+        package a.b
+        import rego.v1
+        e := c * 10
+    query: data.a
+    want_result: {b: {c: 3, e: 30}, d: 2}
+
+  - note: query-loop-over-partial-set-split-across-modules
+    modules:
+      - |
+        package t
+        import rego.v1
+        s contains x if some x in [1, 2]
+      - |
+        package t
+        import rego.v1
+        s contains x if some x in [3]
+    rego_v0: false
+    query: "some x in data.t.s; x > 1"
+    want_result:
+      many!:
+        - {x: 2}
+        - {x: 3}
+
+  - note: package-query-default-in-later-module-read-by-earlier-module
+    modules:
+      - |
+        package t
+        import rego.v1
+        a := b
+      - |
+        package t
+        import rego.v1
+        b := 1 if input.x
+      - |
+        package t
+        import rego.v1
+        default b := 0
+    input: {}
+    query: data.t
+    want_result: {a: 0, b: 0}

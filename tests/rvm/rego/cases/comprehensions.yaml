@@ -359,3 +359,125 @@ cases:
     query: data.t.out
     want_result:
       set!: [[1, 2]]
+
+  - note: set_comprehension_in_rule_head_ref
+    modules:
+      - |
+        package t
+        out[{y | some y in input.s}] := "hv"
+        r := [[k, v] | some k, v in out]
+    input: {s: [2, 1, 2]}
+    query: data.t.r
+    want_result: [[{set!: [1, 2]}, "hv"]]
+
+  - note: comprehension_in_rule_head_ref_v0
+    rego_v0: true
+    modules:
+      - |
+        package t
+        out[[y | y := s[_]]] = "v" { s := input.s }
+        r = [[k, v] | v := out[k]]
+    input: {s: [1, 2]}
+    query: data.t.r
+    want_result: [[[1, 2], "v"]]
+
+  - note: comprehension_in_rule_head_ref_loop_body
+    modules:
+      - |
+        package t
+        out[[y | some y in input[k]]] := k if some k in ["a", "b"]
+        r := [[key, v] | some key, v in out]
+    input: {a: [1], b: [2, 3]}
+    query: data.t.r
+    want_result: [[[1], "a"], [[2, 3], "b"]]
+
+  - note: comprehension_in_rule_head_ref_calls_function
+    modules:
+      - |
+        package t
+        dbl(x) := x * 2
+        out[[dbl(y) | some y in input.s]] := true
+        r := [k | some k, _ in out]
+    input: {s: [1, 2]}
+    query: data.t.r
+    want_result: [[2, 4]]
+
+  - note: comprehension_in_rule_head_ref_undefined_collection
+    modules:
+      - |
+        package t
+        out[[y | some y in input.missing]] := 1
+        r := [[k, v] | some k, v in out]
+    input: {}
+    query: data.t.r
+    want_result: [[[], 1]]
+
+  - note: object_comprehension_in_rule_head_ref
+    modules:
+      - |
+        package t
+        out[{k: v | some k, v in input.o}] := "x"
+        r := [k | some k, _ in out]
+    input: {o: {a: 1}}
+    query: data.t.r
+    want_result: [{a: 1}]
+
+  - note: comprehension_in_rule_head_ref_rules_share_key
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := 1 if input.p
+        out[[y | some y in input.s]] := 1 if input.q
+        r := [[k, v] | some k, v in out]
+    input: {s: [1], p: true, q: true}
+    query: data.t.r
+    want_result: [[[1], 1]]
+
+  - note: comprehension_in_rule_head_ref_across_modules
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := "a"
+      - |
+        package t
+        out[[y | some y in input.u]] := "b"
+        r := [[k, v] | some k, v in out]
+    input: {s: [1], u: [2]}
+    query: data.t.r
+    want_result: [[[1], "a"], [[2], "b"]]
+
+  - note: set_comprehension_in_rule_head_ref_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        out[{y | some y in input.s}] := "hv"
+        r := [[k, v] | some k, v in out]
+    input: {s: [2, 1, 2]}
+    query: data.t.r
+    want_result: [[{set!: [1, 2]}, "hv"]]
+
+  - note: comprehension_in_rule_head_ref_loop_body_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        out[[y | some y in input[k]]] := k if some k in ["a", "b"]
+        r := [[key, v] | some key, v in out]
+    input: {a: [1], b: [2, 3]}
+    query: data.t.r
+    want_result: [[[1], "a"], [[2, 3], "b"]]
+
+  - note: comprehension_in_rule_head_ref_across_modules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := "a"
+      - |
+        package t
+        out[[y | some y in input.u]] := "b"
+        r := [[k, v] | some k, v in out]
+    input: {s: [1], u: [2]}
+    query: data.t.r
+    want_result: [[[1], "a"], [[2], "b"]]
