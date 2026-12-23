@@ -1267,6 +1267,11 @@ fn import_alias_span(import: &Import) -> Option<Span> {
         return Some(alias.clone());
     }
 
+    // `future.keywords` and `rego.v1` imports do not bind a name.
+    if matches!(get_root_var(&import.refr).ok()?.text(), "future" | "rego") {
+        return None;
+    }
+
     match import.refr.as_ref() {
         RefDot { field, .. } => Some(field.0.clone()),
         RefBrack { index, .. } => match index.as_ref() {

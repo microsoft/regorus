@@ -1703,7 +1703,7 @@ fn operation_iteration_text_keeps_contains_calls() -> anyhow::Result<()> {
 
 #[test]
 fn operation_iteration_text_keeps_indirect_and_multiline_calls() -> anyhow::Result<()> {
-    for expression in ["input.a|f\n(input.b)", "input.a|data.test[\"f\"] (input.b)"] {
+    for expression in ["input.a|f(\ninput.b)", "input.a|data.test[\"f\"] (input.b)"] {
         let provenance = provenance(
             &alloc::format!("package test\nimport rego.v1\nf(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
             &["data.test.allow"],

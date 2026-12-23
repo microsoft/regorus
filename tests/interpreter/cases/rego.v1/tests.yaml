@@ -505,3 +505,74 @@ cases:
         p
     query: data.test
     error: "rule must have a body or assignment"
+
+  - note: invalid-partial-set-without-contains
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        q[1]
+    query: data.test
+    error: "`contains` keyword is required for partial set rules"
+
+  - note: invalid-partial-set-string-key-without-contains
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        q["a"]
+        p := 1
+    query: data.test
+    error: "`contains` keyword is required for partial set rules"
+
+  - note: invalid-input-shadowed-by-function-arg
+    data: {}
+    modules:
+      - |
+        package test
+        f(input) := 1
+    query: data.test
+    error: input cannot be shadowed
+
+  - note: invalid-data-shadowed-by-function-arg-in-array
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f([data]) := 1
+    query: data.test
+    error: data cannot be shadowed
+
+  - note: invalid-input-shadowed-by-function-arg-in-object
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f({"k": input}) := 1
+    query: data.test
+    error: input cannot be shadowed
+
+  - note: invalid-input-shadowed-by-default-function-arg
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(input) := 1
+    query: data.test
+    error: input cannot be shadowed
+
+  - note: function-arg-named-like-input
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(inputs) := inputs
+        p := f(2)
+    query: data.test.p
+    want_result: 2

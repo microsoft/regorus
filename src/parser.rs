@@ -446,7 +446,15 @@ impl<'source> Parser<'source> {
         if comps.len() >= 2 && comps[0].text() == "future" && comps[1].text() == "keywords" {
             match comps.len().saturating_sub(2) {
                 1 if comps.len() >= 3 => {
-                    self.set_future_keyword(comps[2].text(), &Some(comps[2].clone()))?
+                    let kw = &comps[2];
+                    if !FUTURE_KEYWORDS.contains(&kw.text()) {
+                        return Err(self.source.error(
+                            kw.line,
+                            kw.col,
+                            "invalid future keyword, must be one of: {contains, every, if, in}",
+                        ));
+                    }
+                    self.set_future_keyword(kw.text(), &Some(kw.clone()))?
                 }
                 0 => {
                     let span = &comps[1];
@@ -665,6 +673,7 @@ impl<'source> Parser<'source> {
         let mut token = self.tok.clone();
         let mut nesting = 0_usize;
         let mut previous_end = token.1.start;
+        let mut previous_line = token.1.line;
         let mut operand = true;
         let mut unary = false;
         let mut field = false;
@@ -739,7 +748,7 @@ impl<'source> Parser<'source> {
                         }
                         nesting = 1;
                     }
-                    "(" if suffix && possible_fcn => {
+                    "(" if suffix && possible_fcn && token.1.line == previous_line => {
                         nesting = 1;
                         possible_fcn = false;
                     }
@@ -758,6 +767,7 @@ impl<'source> Parser<'source> {
                 }
             }
             previous_end = token.1.end;
+            previous_line = token.1.line;
             token = lexer.next_token()?;
         }
     }
@@ -1127,6 +1137,8 @@ impl<'source> Parser<'source> {
                         eidx: self.next_eidx(),
                     };
                 }
+                // A `(` on a new line starts a new literal, not call arguments.
+                "(" if possible_fcn && self.line != self.tok.1.line => break,
                 "(" if possible_fcn => {
                     self.next_token()?;
                     let mut args = vec![];
@@ -1977,6 +1989,23 @@ impl<'source> Parser<'source> {
         Ok(components)
     }
 
+    // Function arguments must not shadow `input` or `data` (v0 and v1).
+    fn check_arg_shadowing(arg: &Expr) -> Result<()> {
+        match arg {
+            Expr::Var { span, .. } if matches!(span.text(), "input" | "data") => {
+                bail!(span.error(&format!("{} cannot be shadowed", span.text())))
+            }
+            Expr::Array { items, .. } => items
+                .iter()
+                .try_for_each(|item| Self::check_arg_shadowing(item)),
+            Expr::Object { fields, .. } => fields.iter().try_for_each(|(_, key, value)| {
+                Self::check_arg_shadowing(key)?;
+                Self::check_arg_shadowing(value)
+            }),
+            _ => Ok(()),
+        }
+    }
+
     pub fn parse_rule_head(&mut self) -> Result<RuleHead> {
         let mut span = self.tok.1.clone();
 
@@ -2003,6 +2032,9 @@ impl<'source> Parser<'source> {
                     }
                 }
                 self.expect(")", "while parsing function rule args")?;
+                for arg in &args {
+                    Self::check_arg_shadowing(arg)?;
+                }
                 let assign = self.parse_rule_assign()?;
 
                 span.end = self.end;
@@ -2027,13 +2059,16 @@ impl<'source> Parser<'source> {
                 let assign = self.parse_rule_assign()?;
                 span.end = self.end;
 
-                // Determine whether to create a set or a compr
-                let is_set_follower = !self.is_keyword(self.token_text())
-                    && !self.is_imported_future_keyword(self.token_text());
+                // Determine whether to create a set or a compr. A head that
+                // ends its line is a complete v0 set rule unless `if` follows.
+                let next = self.token_text();
+                let is_set_follower = (self.tok.1.line != self.line && next != "if")
+                    || (!self.is_keyword(next) && !self.is_imported_future_keyword(next));
                 if assign.is_none() && is_set_follower {
                     match rule_ref.as_ref() {
+                        // v1 requires `contains` for partial set rules.
                         Expr::RefBrack { refr, index, .. }
-                            if matches!(refr.as_ref(), Expr::Var { .. }) =>
+                            if !self.rego_v1 && matches!(refr.as_ref(), Expr::Var { .. }) =>
                         {
                             // Adjust the expression counter since we are discarding the RefBrack expression.
                             self.eidx -= 1;
@@ -2263,6 +2298,9 @@ impl<'source> Parser<'source> {
             if self.token_text() != ")" {
                 loop {
                     let arg = self.parse_ident()?;
+                    if matches!(arg.text(), "input" | "data") {
+                        bail!(arg.error(&format!("{} cannot be shadowed", arg.text())));
+                    }
                     if arg.text() != "_" && args.iter().any(|a: &Span| *a.text() == *arg.text()) {
                         bail!(arg.error("repeating parameter name"));
                     }
@@ -2326,14 +2364,18 @@ impl<'source> Parser<'source> {
         span.end = self.end;
 
         if let RuleHead::Set { .. } = &head {
-            if let Some(RuleBody { span, .. }) = bodies.get(1) {
+            if let Some(RuleBody { span, .. }) = bodies.iter().find(|b| b.is_else) {
                 bail!(span.error("else cannot be used with set rules"));
             }
         }
 
         if self.rego_v1 && bodies.is_empty() {
             match &head {
-                RuleHead::Compr { assign, .. } if assign.is_none() => {
+                RuleHead::Compr { refr, assign, .. } if assign.is_none() => {
+                    if matches!(refr.as_ref(), Expr::RefBrack { refr, .. } if matches!(refr.as_ref(), Expr::Var { .. }))
+                    {
+                        bail!(span.error("`contains` keyword is required for partial set rules"));
+                    }
                     bail!(span.error("rule must have a body or assignment"));
                 }
                 RuleHead::Set { refr, key, .. } if key.is_none() => {
@@ -2383,20 +2425,7 @@ impl<'source> Parser<'source> {
             };
 
             if shadow {
-                return Err(self.source.error(
-                    import.span.line,
-                    import.span.col,
-                    format!(
-                        "import shadows following import defined earlier:{}",
-                        self.source.message(
-                            imp.span.line,
-                            imp.span.col,
-                            "",
-                            "this import is shadowed"
-                        )
-                    )
-                    .as_str(),
-                ));
+                return Err(self.import_shadow_error(&import, imp));
             }
         }
 
@@ -2406,8 +2435,52 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn parse_imports(&mut self) -> Result<Vec<Import>> {
-        let mut imports = vec![];
+    fn import_shadow_error(&self, import: &Import, shadowed: &Import) -> anyhow::Error {
+        self.source.error(
+            import.span.line,
+            import.span.col,
+            format!(
+                "import shadows following import defined earlier:{}",
+                self.source.message(
+                    shadowed.span.line,
+                    shadowed.span.col,
+                    "",
+                    "this import is shadowed"
+                )
+            )
+            .as_str(),
+        )
+    }
+
+    // Rego v1 rejects imports that bind the same name, whether the name comes
+    // from an alias or from the last path component.
+    fn check_v1_import_names(&self, imports: &[Import]) -> Result<()> {
+        let mut seen: BTreeMap<String, (&Import, bool)> = BTreeMap::new();
+        for import in imports {
+            let comps = Self::get_path_ref_components(&import.refr)?;
+            let is_keyword_import =
+                matches!(comps.first().map(|c| c.text()), Some("future" | "rego"));
+            let name = match (&import.r#as, comps.last()) {
+                (Some(alias), _) => alias.text().to_string(),
+                (None, Some(last)) => last.text().to_string(),
+                (None, None) => continue,
+            };
+            match seen.get(&name) {
+                // Clashes between `future.keywords` and `rego.v1` imports are
+                // checked while parsing them.
+                Some((_, true)) if is_keyword_import => (),
+                Some((shadowed, _)) => return Err(self.import_shadow_error(import, shadowed)),
+                None => {
+                    seen.insert(name, (import, is_keyword_import));
+                    // Guard import bookkeeping against allocator limits.
+                    check_memory_limit()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_imports(&mut self, imports: &mut Vec<Import>) -> Result<()> {
         while self.token_text() == "import" {
             let mut span = self.tok.1.clone();
             self.next_token()?;
@@ -2427,6 +2500,12 @@ impl<'source> Parser<'source> {
                 if comps.len() == 2 && comps[0].text() == "rego" && comps[1].text() == "v1" {
                     self.turn_on_rego_v1(&Some(span.clone()))?;
                     true
+                } else if comps[0].text() == "rego" {
+                    return Err(self.source.error(
+                        comps[0].line,
+                        comps[0].col,
+                        &format!("invalid import `{}`, must be `rego.v1`", refr.span().text()),
+                    ));
                 } else {
                     self.handle_import_future_keywords(&comps)?
                 };
@@ -2463,11 +2542,11 @@ impl<'source> Parser<'source> {
                     refr,
                     r#as: var,
                 },
-                &mut imports,
+                imports,
             )?;
         }
 
-        Ok(imports)
+        Ok(())
     }
 
     fn parse_string_literal(&mut self) -> Result<String> {
@@ -2515,8 +2594,10 @@ impl<'source> Parser<'source> {
     }
 
     pub fn parse(&mut self) -> Result<Module> {
+        let initial = self.clone();
         let package = self.parse_package()?;
-        let imports = self.parse_imports()?;
+        let mut imports = vec![];
+        self.parse_imports(&mut imports)?;
 
         let target = self.parse_target_rule()?;
         if target.is_some() {
@@ -2525,15 +2606,31 @@ impl<'source> Parser<'source> {
 
         let mut policy = vec![];
         while self.tok.0 != TokenKind::Eof {
-            policy.push(Ref::new(self.parse_rule()?));
-            // Guard policy rule accumulation against allocator limits.
-            check_memory_limit()?;
+            // Imports may follow rules, except in modules that declare a target.
+            if target.is_none() && self.token_text() == "import" {
+                let was_v1 = self.rego_v1;
+                self.parse_imports(&mut imports)?;
+                if !was_v1 && self.rego_v1 {
+                    // `import rego.v1` applies to the whole module.
+                    *self = initial;
+                    self.turn_on_rego_v1(&None)?;
+                    return self.parse();
+                }
+            } else {
+                policy.push(Ref::new(self.parse_rule()?));
+                // Guard policy rule accumulation against allocator limits.
+                check_memory_limit()?;
+            }
             if self.token_text() == "__target__" {
                 bail!(self
                     .tok
                     .1
                     .error("__target__ must be defined before any rules"));
             }
+        }
+
+        if self.rego_v1 {
+            self.check_v1_import_names(&imports)?;
         }
 
         let m = Module {
@@ -2656,9 +2753,9 @@ mod lookahead_tests {
             ("`a`\n`b` = x", false, false),
             ("[1]\n[2] = x", false, false),
             ("(true)\n(true) = x", false, false),
-            ("f\n(1) = x", false, true),
-            ("f[\"x\"]\n(1) = x", false, true),
-            ("f[(\"x\")]\n(1) = x", false, true),
+            ("f\n(1) = x", false, false),
+            ("f[\"x\"]\n(1) = x", false, false),
+            ("f[(\"x\")]\n(1) = x", false, false),
             ("f[(\"x\")](1) | true]", true, false),
             ("f[1]\n(1) = x", false, false),
             ("f().g\n(1) = x", false, false),

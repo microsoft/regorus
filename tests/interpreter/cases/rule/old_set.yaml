@@ -29,3 +29,15 @@ cases:
       x:
         set!: ["a"]
         
+
+  - note: bodiless-set-head-followed-by-if-on-next-line
+    data: {}
+    modules:
+      - |
+        package test
+        import future.keywords.if
+        s["a"]
+        if { true }
+    query: data.test.s
+    want_result:
+      a: true

@@ -151,3 +151,41 @@ cases:
     query: data.test.main
     want_result:
       set!: []
+  - note: v0_partial_set_with_multiple_bodies
+    rego_v0: true
+    modules:
+      - |
+        package test
+        r[x] { x := 1 } { x := 2 } { x := input.missing }
+    query: data.test.r
+    want_result:
+      set!: [1, 2]
+  - note: partial_set_contains_with_multiple_bodies
+    modules:
+      - |
+        package test
+        s contains x if { x := 1 } { x := 2 } { x := input.missing }
+    query: data.test.s
+    want_result:
+      set!: [1, 2]
+  - note: v0_bodiless_set_rule_followed_by_default_on_next_line
+    rego_v0: true
+    modules:
+      - |
+        package test
+        s["a"]
+        default x = 1
+    query: data.test.s
+    want_result:
+      set!: ["a"]
+  - note: v0_bodiless_set_rule_followed_by_import_on_next_line
+    rego_v0: true
+    modules:
+      - |
+        package test
+        t["b"]
+        import data.test.t as u
+        v := u
+    query: data.test.v
+    want_result:
+      set!: ["b"]
