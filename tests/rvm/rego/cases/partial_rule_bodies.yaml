@@ -1006,3 +1006,895 @@ cases:
     query: data.test.res
     want_result:
       [2, -1, 20]
+
+  # Loops in a rule head are hoisted again for every body, including later
+  # independent bodies and else bodies.
+  - note: set_head_loop_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_in_later_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_in_third_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_in_third_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_in_every_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { true } { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_in_every_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { true } { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_nested_loops_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains [input.values[_], input.arr[_]] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [[1,3],[1,4],[2,3],[2,4]]
+
+  - note: set_head_nested_loops_in_later_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains [input.values[_], input.arr[_]] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [[1,3],[1,4],[2,3],[2,4]]
+
+  - note: set_head_loop_with_body_vars_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains [y, input.values[_]] if { y := "a" } { y := "b" }
+    query: data.test.s
+    want_result:
+      set!: [["a",1],["a",2],["b",1],["b",2]]
+
+  - note: set_head_loop_with_body_vars_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains [y, input.values[_]] if { y := "a" } { y := "b" }
+    query: data.test.s
+    want_result:
+      set!: [["a",1],["a",2],["b",1],["b",2]]
+
+  - note: set_head_and_body_loops_in_each_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] + y if { y := 10 } { some y in input.arr }
+    query: data.test.s
+    want_result:
+      set!: [4,5,6,11,12]
+
+  - note: set_head_and_body_loops_in_each_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] + y if { y := 10 } { some y in input.arr }
+    query: data.test.s
+    want_result:
+      set!: [4,5,6,11,12]
+
+  - note: set_head_loop_body_iteration_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { input.values[_] > 5 } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_body_iteration_in_later_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { input.values[_] > 5 } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_every_in_bodies_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { every x in input.arr { x > 3 } } { every x in input.arr { x > 0 } }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_every_in_bodies_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { every x in input.arr { x > 3 } } { every x in input.arr { x > 0 } }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_field_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"objs": [{"k": "x"}, {"k": "y"}]}
+    modules:
+      - |
+        package test
+        s contains input.objs[_].k if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: ["x","y"]
+
+  - note: set_head_loop_field_in_later_body_suspendable
+    execution_mode: suspendable
+    input: {"objs": [{"k": "x"}, {"k": "y"}]}
+    modules:
+      - |
+        package test
+        s contains input.objs[_].k if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: ["x","y"]
+
+  - note: set_head_loop_multiple_definitions_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        s contains input.arr[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2,3,4]
+
+  - note: set_head_loop_multiple_definitions_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        s contains input.arr[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2,3,4]
+
+  - note: set_head_loop_multiple_modules_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+      - |
+        package test
+        s contains input.arr[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2,3,4]
+
+  - note: set_head_loop_multiple_modules_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+      - |
+        package test
+        s contains input.arr[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2,3,4]
+
+  - note: set_head_loop_consumers_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        has_two if { s[2] }
+        default has_three := false
+        has_three if { s[3] }
+        r := [count(s), sort([x | some x in s]), has_two, has_three]
+    query: data.test.r
+    want_result:
+      [2,[1,2],true,false]
+
+  - note: set_head_loop_consumers_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        has_two if { s[2] }
+        default has_three := false
+        has_three if { s[3] }
+        r := [count(s), sort([x | some x in s]), has_two, has_three]
+    query: data.test.r
+    want_result:
+      [2,[1,2],true,false]
+
+  - note: set_head_loop_strict_run_to_completion
+    execution_mode: run-to-completion
+    strict_builtin_errors: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: set_head_loop_strict_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: object_head_key_loop_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := input.values[0] if { false } { true }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: object_head_key_loop_in_later_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := input.values[0] if { false } { true }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: object_head_key_loop_value_from_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := x if { x := 1; false } { x := 2 }
+    query: data.test.o
+    want_result:
+      {"a":2,"b":2}
+
+  - note: object_head_key_loop_value_from_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := x if { x := 1; false } { x := 2 }
+    query: data.test.o
+    want_result:
+      {"a":2,"b":2}
+
+  - note: object_head_key_loop_in_each_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := x if { x := 1; input.arr[0] == 3 } { x := 1 }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: object_head_key_loop_in_each_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] := x if { x := 1; input.arr[0] == 3 } { x := 1 }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: complete_head_loop_with_else_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p := input.single[_] if { false } else := input.other[_] if { true }
+    query: data.test.p
+    want_result:
+      7
+
+  - note: complete_head_loop_with_else_body_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p := input.single[_] if { false } else := input.other[_] if { true }
+    query: data.test.p
+    want_result:
+      7
+
+  - note: complete_head_loops_in_else_chain_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p := input.single[_] if { false } else := input.other[_] if { false } else := [input.single[_], input.other[_]] if { true }
+    query: data.test.p
+    want_result:
+      [9,7]
+
+  - note: complete_head_loops_in_else_chain_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p := input.single[_] if { false } else := input.other[_] if { false } else := [input.single[_], input.other[_]] if { true }
+    query: data.test.p
+    want_result:
+      [9,7]
+
+  - note: complete_else_consumes_set_with_head_loop_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        p := count(s) if { false } else := input.other[_] if { count(s) == 2 }
+    query: data.test.p
+    want_result:
+      7
+
+  - note: complete_else_consumes_set_with_head_loop_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s contains input.values[_] if { false } { true }
+        p := count(s) if { false } else := input.other[_] if { count(s) == 2 }
+    query: data.test.p
+    want_result:
+      7
+
+  - note: function_else_body_with_head_loop_run_to_completion
+    execution_mode: run-to-completion
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        f(x) := input.single[_] if { x == 1 } else := input.other[_] if { true }
+        r := [f(1), f(2)]
+    query: data.test.r
+    want_result:
+      [9,7]
+
+  - note: function_else_body_with_head_loop_suspendable
+    execution_mode: suspendable
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        f(x) := input.single[_] if { x == 1 } else := input.other[_] if { true }
+        r := [f(1), f(2)]
+    query: data.test.r
+    want_result:
+      [9,7]
+
+  - note: v0_set_head_loop_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s[input.values[_]] { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: v0_set_head_loop_in_later_body_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        s[input.values[_]] { false } { true }
+    query: data.test.s
+    want_result:
+      set!: [1,2]
+
+  - note: v0_object_head_key_loop_in_later_body_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] = 1 { false } { true }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: v0_object_head_key_loop_in_later_body_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        o[input.keys[_]] = 1 { false } { true }
+    query: data.test.o
+    want_result:
+      {"a":1,"b":1}
+
+  - note: v0_complete_head_loop_with_else_body_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p = input.single[_] { false } else = input.other[_] { true }
+    query: data.test.p
+    want_result:
+      7
+
+  - note: v0_complete_head_loop_with_else_body_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"values": [1, 2], "keys": ["a", "b"], "arr": [3, 4], "single": [9], "other": [7]}
+    modules:
+      - |
+        package test
+        p = input.single[_] { false } else = input.other[_] { true }
+    query: data.test.p
+    want_result:
+      7
+
+  # A complete rule or function body whose loops match nothing produces no
+  # value, so evaluation continues with the next body or else branch.
+  - note: complete_loop_without_match_then_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_loop_without_match_then_later_body_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_loop_without_match_then_later_body_with_default_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        default p := false
+        p if { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_loop_without_match_then_later_body_with_default_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        default p := false
+        p if { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_some_in_without_match_then_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { some k in input.ks; k == "c" } { input.xs[_] > 2 }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_some_in_without_match_then_later_body_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { some k in input.ks; k == "c" } { input.xs[_] > 2 }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_every_then_loop_without_match_then_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { every x in input.xs { x > 5 } } { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_every_then_loop_without_match_then_later_body_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { every x in input.xs { x > 5 } } { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: complete_all_bodies_loops_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        default p := false
+        p if { input.xs[_] > 5 } { some k in input.ks; k == "c" }
+    query: data.test.p
+    want_result:
+      false
+
+  - note: complete_all_bodies_loops_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        default p := false
+        p if { input.xs[_] > 5 } { some k in input.ks; k == "c" }
+    query: data.test.p
+    want_result:
+      false
+
+  - note: complete_else_after_loop_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p := 1 if { input.xs[_] > 5 } else := 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: complete_else_after_loop_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p := 1 if { input.xs[_] > 5 } else := 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: complete_else_chain_after_loops_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p := x if { some x in input.xs; x > 5 } else := 1 if { some k in input.ks; k == "c" } else := 2
+    query: data.test.p
+    want_result:
+      2
+
+  - note: complete_else_chain_after_loops_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p := x if { some x in input.xs; x > 5 } else := 1 if { some k in input.ks; k == "c" } else := 2
+    query: data.test.p
+    want_result:
+      2
+
+  - note: complete_else_after_comprehension_index_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { [1 | input.xs[_] > 5][_] } else := 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: complete_else_after_comprehension_index_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p if { [1 | input.xs[_] > 5][_] } else := 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: function_else_after_loop_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        f(a) := 1 if { input.xs[_] > a } else := 0
+        r := [f(1), f(5)]
+    query: data.test.r
+    want_result:
+      [1,0]
+
+  - note: function_else_after_loop_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        f(a) := 1 if { input.xs[_] > a } else := 0
+        r := [f(1), f(5)]
+    query: data.test.r
+    want_result:
+      [1,0]
+
+  - note: function_loop_without_match_then_later_body_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        f(a) if { input.xs[_] > a } { a == 7 }
+        r := [f(1), f(7)]
+    query: data.test.r
+    want_result:
+      [true,true]
+
+  - note: function_loop_without_match_then_later_body_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        f(a) if { input.xs[_] > a } { a == 7 }
+        r := [f(1), f(7)]
+    query: data.test.r
+    want_result:
+      [true,true]
+
+  - note: v0_complete_loop_without_match_then_later_body_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: v0_complete_loop_without_match_then_later_body_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p { input.xs[_] > 5 } { true }
+    query: data.test.p
+    want_result:
+      true
+
+  - note: v0_complete_else_after_loop_without_match_run_to_completion
+    execution_mode: run-to-completion
+    rego_v0: true
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p = 1 { input.xs[_] > 5 } else = 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: v0_complete_else_after_loop_without_match_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    input: {"xs": [1, 2, 3], "ks": ["a", "b"]}
+    modules:
+      - |
+        package test
+        p = 1 { input.xs[_] > 5 } else = 3
+    query: data.test.p
+    want_result:
+      3
+
+  - note: complete_loop_without_match_consumed_by_not_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        q if { input.xs[_] > 5 } { input.ys[_] == 4 }
+        default t := false
+        t if { not q }
+        r := [q, t]
+    query: data.test.r
+    want_result:
+      [true,false]
+
+  - note: complete_loop_without_match_consumed_by_not_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        q if { input.xs[_] > 5 } { input.ys[_] == 4 }
+        default t := false
+        t if { not q }
+        r := [q, t]
+    query: data.test.r
+    want_result:
+      [true,false]
+
+  - note: function_definitions_with_else_after_loop_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if { input.xs[_] > x } else := 0
+        f(x) := 0 if { x > 10 }
+        r := [f(1), f(5), f(20)]
+    query: data.test.r
+    want_result:
+      [1,0,0]
+
+  - note: function_definitions_with_else_after_loop_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if { input.xs[_] > x } else := 0
+        f(x) := 0 if { x > 10 }
+        r := [f(1), f(5), f(20)]
+    query: data.test.r
+    want_result:
+      [1,0,0]
+
+  - note: function_destructuring_else_after_loop_without_match_run_to_completion
+    execution_mode: run-to-completion
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        f([a, b]) := a if { input.xs[_] > b } else := b
+        r := [f([1, 2]), f([1, 9])]
+    query: data.test.r
+    want_result:
+      [1,9]
+
+  - note: function_destructuring_else_after_loop_without_match_suspendable
+    execution_mode: suspendable
+    input: {"xs": [1, 2, 3], "ys": [2, 4]}
+    modules:
+      - |
+        package test
+        f([a, b]) := a if { input.xs[_] > b } else := b
+        r := [f([1, 2]), f([1, 9])]
+    query: data.test.r
+    want_result:
+      [1,9]

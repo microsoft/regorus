@@ -899,6 +899,45 @@ fn interpreter_compile_checks_memory_before_publishing_cow_clone() {
     );
 }
 
+#[test]
+fn late_rego_v1_import_reparse_releases_first_pass() {
+    let mut guard = LimitGuard::lock();
+    let rules: String = (0..4000)
+        .map(|i| format!("rule_{i} := {{\"index\": {i}, \"values\": [{i}, \"value_{i}\"]}}\n"))
+        .collect();
+
+    // Memory held by a module parsed in a single pass.
+    regorus::flush_thread_memory_counters();
+    let before = global_allocation_stats_snapshot().allocated as u64;
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "early.rego".to_string(),
+            format!("package limit\nimport rego.v1\n{rules}"),
+        )
+        .expect("add module with early rego.v1 import");
+    regorus::flush_thread_memory_counters();
+    let single_pass = (global_allocation_stats_snapshot().allocated as u64).saturating_sub(before);
+    drop(engine);
+
+    // A late `import rego.v1` in v0 mode reparses the module; the discarded
+    // first pass must not stay alive during the reparse.
+    let late = format!("package limit\n{rules}import rego.v1\n");
+    let mut engine = Engine::new();
+    engine.set_rego_v0(true);
+    regorus::flush_thread_memory_counters();
+    guard.set_with_additional_budget(single_pass.saturating_add(single_pass / 2));
+    let result = engine.add_policy("late.rego".to_string(), late);
+    guard.disable_limit();
+    result.expect("reparse fits in the budget of a single pass");
+    assert_eq!(
+        engine
+            .eval_rule("data.limit.rule_3999".to_string())
+            .expect("evaluate reparsed module")["index"],
+        Value::from(3999)
+    );
+}
+
 #[cfg(feature = "rvm")]
 fn memory_budget(limit: u64) -> MemoryBudgetConfig {
     MemoryBudgetConfig {
