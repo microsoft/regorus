@@ -759,6 +759,7 @@ struct TestCase {
     want_result: Option<ValueOrVec>,
     want_prints: Option<Vec<String>>,
     no_result: Option<bool>,
+    rego_v0: Option<bool>,
     skip: Option<bool>,
     error: Option<String>,
     traces: Option<bool>,
@@ -852,8 +853,6 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
     std::println!("running {file}");
 
-    let v0 = !file.contains("bindings.yaml");
-
     for case in test.cases {
         std::print!("case {} ", case.note);
         if case.skip == Some(true) {
@@ -873,6 +872,7 @@ fn yaml_test_impl(file: &str) -> Result<()> {
         }
 
         let enable_tracing = case.traces.is_some() && case.traces.unwrap();
+        let v0 = case.rego_v0.unwrap_or(!file.contains("bindings.yaml"));
 
         let is_target_test = file.contains("target");
 
@@ -932,7 +932,11 @@ fn yaml_test_impl(file: &str) -> Result<()> {
                         }
                     }
                 }
-                _ if case.no_result == Some(true) => (),
+                _ if case.no_result == Some(true) => {
+                    if !results.is_empty() {
+                        bail!("expected no results, got {results:?}");
+                    }
+                }
                 _ => bail!("eval succeeded and did not produce any errors"),
             },
             Err(actual) => match &case.error {

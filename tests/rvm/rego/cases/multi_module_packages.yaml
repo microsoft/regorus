@@ -1,0 +1,1149 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: function_definitions_across_modules
+    modules:
+      - |
+        package ex
+        multi(1, x) := x
+      - |
+        package ex
+        multi(2, x) := y if { y := x + 1 }
+        r := [multi(1, 5), multi(2, 2)]
+    query: data.ex.r
+    want_result: [5, 3]
+
+  - note: function_definition_uses_imports_of_its_module
+    modules:
+      - |
+        package ex
+        multi(1, x) := x
+      - |
+        package ex
+        import data.lib.k
+        multi(2, x) := y if { y := x + k }
+        r := [multi(1, 5), multi(2, 2)]
+      - |
+        package lib
+        k := 10
+    query: data.ex.r
+    want_result: [5, 12]
+
+  - note: package_rule_reads_rule_of_later_module
+    modules:
+      - |
+        package test
+        x := 1
+      - |
+        package test
+        a := b
+      - |
+        package test
+        b := 2
+      - |
+        package q
+        all := data.test
+    query: data.q.all
+    want_result: {a: 2, b: 2, x: 1}
+
+  - note: package_rule_reads_default_of_later_module
+    rego_v0: true
+    modules:
+      - |
+        package test
+        x = 1
+      - |
+        package test
+        a = b
+      - |
+        package test
+        default b = -6
+      - |
+        package q
+        all = data.test
+    query: data.q.all
+    want_result: {a: -6, b: -6, x: 1}
+
+  # Imports are scoped to the module that declares them: modules of the same
+  # package may bind an alias to different targets.
+  - note: imports_are_scoped_to_their_module
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) := k
+      - |
+        package ex
+        import data.b as k
+        f(2) := k
+        r := [f(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: aliased_calls_use_imports_of_their_module
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) := k.g(0)
+      - |
+        package ex
+        import data.b as k
+        f(2) := k.g(0)
+        r := [f(1), f(2)]
+      - |
+        package a
+        g(_) := "A"
+      - |
+        package b
+        g(_) := "B"
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_in_value_rules
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        x := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        y := k
+        r := [x, y]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_in_partial_set_rule
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        s contains k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        s contains k
+    data: {a: "A", b: "B"}
+    query: data.ex.s
+    want_result: {set!: ["A", "B"]}
+
+  - note: module_imports_in_partial_object_rule
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        o[key] := k if key := "one"
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        o[key] := k if key := "two"
+        r := o
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: {one: "A", two: "B"}
+
+  - note: module_imports_without_alias
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a
+        f(1) := a.v
+      - |
+        package ex
+        import rego.v1
+        import data.x.a
+        f(2) := a.v
+        r := [f(1), f(2)]
+    data: {a: {v: 1}, x: {a: {v: 2}}}
+    query: data.ex.r
+    want_result: [1, 2]
+
+  - note: module_imports_of_virtual_documents
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.p1 as k
+        f(1) := k.v
+      - |
+        package ex
+        import rego.v1
+        import data.p2 as k
+        f(2) := k.v
+        r := [f(1), f(2)]
+      - |
+        package p1
+        import rego.v1
+        v := 1
+      - |
+        package p2
+        import rego.v1
+        v := 2
+    query: data.ex.r
+    want_result: [1, 2]
+
+  - note: module_import_of_missing_document_is_undefined
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.missing as k
+        f(1) := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        f(2) := k
+        r := [x | some i in [1, 2]; x := f(i)]
+    data: {b: "B"}
+    query: data.ex.r
+    want_result: ["B"]
+
+  - note: module_import_alias_shadows_builtin_namespace_only_in_its_module
+    modules:
+      - |
+        package ex
+        import rego.v1
+        f(1) := json.marshal([1])
+      - |
+        package ex
+        import rego.v1
+        import data.lib as json
+        f(2) := json.marshal([1])
+        r := [f(1), f(2)]
+      - |
+        package lib
+        import rego.v1
+        marshal(_) := "lib"
+    query: data.ex.r
+    want_result: ["[1]", "lib"]
+
+  - note: module_imports_in_else_branches
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(x) := k if { x == 1 } else := "none"
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        g(x) := k if { x == 1 } else := "none"
+        r := [f(1), g(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B", "none"]
+
+  - note: module_imports_in_comprehensions
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        xs := [v | some v in k]
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        ys := [v | some v in k]
+        r := [xs, ys]
+    data: {a: [1, 2], b: [3]}
+    query: data.ex.r
+    want_result: [[1, 2], [3]]
+
+  - note: module_imports_under_negation
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        na if { not k == "B" }
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        nb if { not k == "A" }
+        r := [na, nb]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: [true, true]
+
+  - note: module_imports_v0
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) = k
+      - |
+        package ex
+        import data.b as k
+        f(2) = k
+        r = [f(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_strict_builtin_errors
+    strict_builtin_errors: true
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(1) := upper(k)
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        f(2) := upper(k)
+        r := [f(1), f(2)]
+    data: {a: "a", b: "b"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_import_alias_is_not_visible_in_sibling_module
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(1) := k
+      - |
+        package ex
+        import rego.v1
+        f(2) := k
+        r := [f(1), f(2)]
+    data: {a: "A"}
+    query: data.ex.r
+    want_error: "Undefined variable: 'k'"
+
+  # Suspendable-mode variants of the module-scoped import cases above.
+  - note: imports_are_scoped_to_their_module_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) := k
+      - |
+        package ex
+        import data.b as k
+        f(2) := k
+        r := [f(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: aliased_calls_use_imports_of_their_module_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) := k.g(0)
+      - |
+        package ex
+        import data.b as k
+        f(2) := k.g(0)
+        r := [f(1), f(2)]
+      - |
+        package a
+        g(_) := "A"
+      - |
+        package b
+        g(_) := "B"
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_in_value_rules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        x := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        y := k
+        r := [x, y]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_in_partial_set_rule_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        s contains k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        s contains k
+    data: {a: "A", b: "B"}
+    query: data.ex.s
+    want_result: {set!: ["A", "B"]}
+
+  - note: module_imports_in_partial_object_rule_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        o[key] := k if key := "one"
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        o[key] := k if key := "two"
+        r := o
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: {one: "A", two: "B"}
+
+  - note: module_imports_without_alias_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a
+        f(1) := a.v
+      - |
+        package ex
+        import rego.v1
+        import data.x.a
+        f(2) := a.v
+        r := [f(1), f(2)]
+    data: {a: {v: 1}, x: {a: {v: 2}}}
+    query: data.ex.r
+    want_result: [1, 2]
+
+  - note: module_imports_of_virtual_documents_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.p1 as k
+        f(1) := k.v
+      - |
+        package ex
+        import rego.v1
+        import data.p2 as k
+        f(2) := k.v
+        r := [f(1), f(2)]
+      - |
+        package p1
+        import rego.v1
+        v := 1
+      - |
+        package p2
+        import rego.v1
+        v := 2
+    query: data.ex.r
+    want_result: [1, 2]
+
+  - note: module_import_of_missing_document_is_undefined_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.missing as k
+        f(1) := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        f(2) := k
+        r := [x | some i in [1, 2]; x := f(i)]
+    data: {b: "B"}
+    query: data.ex.r
+    want_result: ["B"]
+
+  - note: module_import_alias_shadows_builtin_namespace_only_in_its_module_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        f(1) := json.marshal([1])
+      - |
+        package ex
+        import rego.v1
+        import data.lib as json
+        f(2) := json.marshal([1])
+        r := [f(1), f(2)]
+      - |
+        package lib
+        import rego.v1
+        marshal(_) := "lib"
+    query: data.ex.r
+    want_result: ["[1]", "lib"]
+
+  - note: module_imports_in_else_branches_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(x) := k if { x == 1 } else := "none"
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        g(x) := k if { x == 1 } else := "none"
+        r := [f(1), g(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B", "none"]
+
+  - note: module_imports_in_comprehensions_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        xs := [v | some v in k]
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        ys := [v | some v in k]
+        r := [xs, ys]
+    data: {a: [1, 2], b: [3]}
+    query: data.ex.r
+    want_result: [[1, 2], [3]]
+
+  - note: module_imports_under_negation_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        na if { not k == "B" }
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        nb if { not k == "A" }
+        r := [na, nb]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: [true, true]
+
+  - note: module_imports_v0_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        import data.a as k
+        f(1) = k
+      - |
+        package ex
+        import data.b as k
+        f(2) = k
+        r = [f(1), f(2)]
+    data: {a: "A", b: "B"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_imports_strict_builtin_errors_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(1) := upper(k)
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        f(2) := upper(k)
+        r := [f(1), f(2)]
+    data: {a: "a", b: "b"}
+    query: data.ex.r
+    want_result: ["A", "B"]
+
+  - note: module_import_alias_is_not_visible_in_sibling_module_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        f(1) := k
+      - |
+        package ex
+        import rego.v1
+        f(2) := k
+        r := [f(1), f(2)]
+    data: {a: "A"}
+    query: data.ex.r
+    want_error: "Undefined variable: 'k'"
+
+  # An import binds only in its own module: in sibling modules of the same
+  # package its alias is an ordinary local variable.
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+        pa2 := y if { y := k }
+      - |
+        package ex
+        import rego.v1
+        p := y if { y := k; k = 1 }
+        q contains y if { y := k; k = 2 }
+        o[k2] := y if { y := k; k = 3; k2 := "a" }
+        fn(x) := y if { y := k; k = x }
+        pf := fn(4)
+        c := [y | y := k; k = 5]
+        e if { every x in [6] { k := x; k == 6 } }
+        out := {"p": p, "q": q, "o": o, "pf": pf, "c": c, "e": e, "pa": pa, "pa2": pa2}
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, o: {a: 3}, pf: 4, c: [5], e: true, pa: 50, pa2: 50}
+
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_v0
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        p = y { y := k; k = 1 }
+        q[y] { y := k; k = 2 }
+        fn(x) = y { y := k; k = x }
+        pf = fn(4)
+        out = {"p": p, "q": q, "pf": pf, "pa": pa}
+      - |
+        package ex
+        import data.lib.k
+        pa = k
+      - |
+        package lib
+        k = 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, pf: 4, pa: 50}
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+        pa2 := y if { y := k }
+      - |
+        package ex
+        import rego.v1
+        p := y if { y := k; k = 1 }
+        q contains y if { y := k; k = 2 }
+        o[k2] := y if { y := k; k = 3; k2 := "a" }
+        fn(x) := y if { y := k; k = x }
+        pf := fn(4)
+        c := [y | y := k; k = 5]
+        e if { every x in [6] { k := x; k == 6 } }
+        out := {"p": p, "q": q, "o": o, "pf": pf, "c": c, "e": e, "pa": pa, "pa2": pa2}
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, o: {a: 3}, pf: 4, c: [5], e: true, pa: 50, pa2: 50}
+
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_v0_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        p = y { y := k; k = 1 }
+        q[y] { y := k; k = 2 }
+        fn(x) = y { y := k; k = x }
+        pf = fn(4)
+        out = {"p": p, "q": q, "pf": pf, "pa": pa}
+      - |
+        package ex
+        import data.lib.k
+        pa = k
+      - |
+        package lib
+        k = 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, pf: 4, pa: 50}
+
+  - note: complete_rule_split_across_modules
+    modules:
+      - |
+        package t
+        r := 1 if input.a
+      - |
+        package t
+        r := 2 if input.b
+        out := r
+    input: {b: true}
+    query: data.t.out
+    want_result: 2
+
+  - note: complete_rule_split_across_modules_same_value
+    modules:
+      - |
+        package t
+        r := 1 if input.a
+      - |
+        package t
+        r := 1 if input.b
+        out := r
+    input: {a: true, b: true}
+    query: data.t.out
+    want_result: 1
+
+  - note: partial_set_split_across_modules
+    modules:
+      - |
+        package t
+        s contains x if some x in input.a
+      - |
+        package t
+        s contains "b" if input.b
+        out := s
+    input: {a: [1, 2], b: true}
+    query: data.t.out
+    want_result:
+      set!: [1, 2, "b"]
+
+  - note: partial_object_split_across_modules
+    modules:
+      - |
+        package t
+        o[k] := 1 if some k in input.a
+      - |
+        package t
+        o[k] := 2 if k := "z"
+        out := o
+    input: {a: ["x", "y"]}
+    query: data.t.out
+    want_result: {x: 1, y: 1, z: 2}
+
+  - note: default_and_rule_in_different_modules
+    modules:
+      - |
+        package t
+        default r := 0
+      - |
+        package t
+        r := 1 if input.a
+        out := [r]
+    input: {a: true}
+    query: data.t.out
+    want_result: [1]
+
+  - note: default_and_rule_in_different_modules_body_undefined
+    modules:
+      - |
+        package t
+        default r := 0
+      - |
+        package t
+        r := 1 if input.a
+        out := [r]
+    input: {}
+    query: data.t.out
+    want_result: [0]
+
+  - note: function_else_and_definition_in_different_modules
+    modules:
+      - |
+        package t
+        f(x) := "a" if x == 1
+        else := "b" if x == 2
+      - |
+        package t
+        f(x) := "c" if x == 3
+        out := [f(1), f(2), f(3)]
+    query: data.t.out
+    want_result: ["a", "b", "c"]
+
+  - note: else_rule_and_plain_rule_in_different_modules
+    modules:
+      - |
+        package t
+        r := 1 if input.x == 1
+        else := 2 if input.x == 2
+      - |
+        package t
+        r := 3 if input.x == 3
+        out := [r]
+    input: {x: 2}
+    query: data.t.out
+    want_result: [2]
+
+  - note: package_read_with_rules_of_several_modules
+    modules:
+      - |
+        package t
+        s contains 1
+        default d := "dflt"
+      - |
+        package t
+        s contains 2
+        o[k] := 1 if k := "a"
+      - |
+        package t
+        o[k] := 2 if k := "b"
+        f(x) := x
+      - |
+        package q
+        all := data.t
+    query: data.q.all
+    want_result: {d: "dflt", o: {a: 1, b: 2}, s: {set!: [1, 2]}}
+
+  - note: package_read_skips_functions
+    modules:
+      - |
+        package t
+        f(x) := x
+      - |
+        package t
+        default d := false
+      - |
+        package q
+        all := data.t
+    query: data.q.all
+    want_result: {d: false}
+
+  - note: cross_package_reference_to_split_package
+    modules:
+      - |
+        package a
+        x := 1
+      - |
+        package b
+        y := data.a.z + data.a.x
+      - |
+        package a
+        z := 10
+    query: data.b.y
+    want_result: 11
+
+  - note: import_of_split_package
+    modules:
+      - |
+        package a
+        x := 1
+      - |
+        package b
+        import data.a
+        y := object.keys(a)
+      - |
+        package a
+        z := 10
+    query: data.b.y
+    want_result:
+      set!: ["x", "z"]
+
+  - note: module_input_import_alias
+    modules:
+      - |
+        package t
+        import input.left as side
+        l := side
+      - |
+        package t
+        import input.right as side
+        r := side
+        out := [l, r]
+    input: {left: "L", right: "R"}
+    query: data.t.out
+    want_result: ["L", "R"]
+
+  - note: nested_packages_across_modules
+    modules:
+      - |
+        package a.b
+        c := 1
+      - |
+        package a
+        d := 2
+      - |
+        package q
+        all := data.a
+    query: data.q.all
+    want_result: {b: {c: 1}, d: 2}
+
+  - note: split_partial_set_and_function_v0
+    rego_v0: true
+    modules:
+      - |
+        package t
+        s[x] { x := input.a[_] }
+        f(1) = "one"
+      - |
+        package t
+        s["b"] { input.b }
+        f(2) = "two"
+        out = [s, f(1), f(2)]
+    input: {a: [1], b: true}
+    query: data.t.out
+    want_result: [{set!: [1, "b"]}, "one", "two"]
+
+  - note: function_split_across_modules_body_fails_in_one
+    modules:
+      - |
+        package t
+        f(x) := to_number(x) if x == "a"
+      - |
+        package t
+        f(x) := 1 if x == "b"
+        out := [f("b")]
+    query: data.t.out
+    want_result: [1]
+
+  - note: rules_read_package_rules_of_other_modules
+    modules:
+      - |
+        package t
+        a := data.t.b + 1
+      - |
+        package t
+        b := 1
+        c := count(data.t.s)
+      - |
+        package t
+        s contains 1
+        s contains 2
+        out := [a, c]
+    query: data.t.out
+    want_result: [2, 2]
+
+  - note: partial_set_split_across_modules_under_negation
+    modules:
+      - |
+        package t
+        s contains "a" if input.a
+      - |
+        package t
+        s contains "b" if input.b
+        out contains "p" if not s["a"]
+        out contains "q" if not s["b"]
+    input: {a: true}
+    query: data.t.out
+    want_result:
+      set!: ["q"]
+
+  - note: default_and_else_in_different_modules_v0
+    rego_v0: true
+    modules:
+      - |
+        package t
+        default r = "d"
+      - |
+        package t
+        r = 1 { input.x == 1 } else = 2 { input.x == 2 }
+        out = [r]
+    input: {x: 2}
+    query: data.t.out
+    want_result: [2]
+
+  - note: comprehension_over_split_partial_set
+    modules:
+      - |
+        package t
+        s contains x if some x in [1, 2]
+      - |
+        package t
+        s contains x if some x in [2, 3]
+        out := [y | some x in s; x > 1; y := x * 2]
+    query: data.t.out
+    want_result: [4, 6]
+
+  - note: every_over_split_partial_set
+    modules:
+      - |
+        package t
+        s contains 1
+      - |
+        package t
+        s contains 2
+        out contains "p" if every x in s { x > 0 }
+        out contains "q" if every x in s { x > 1 }
+    query: data.t.out
+    want_result:
+      set!: ["p"]
+
+  - note: partial_set_split_across_modules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        s contains x if some x in input.a
+      - |
+        package t
+        s contains "b" if input.b
+        out := s
+    input: {a: [1, 2], b: true}
+    query: data.t.out
+    want_result:
+      set!: [1, 2, "b"]
+
+  - note: partial_object_split_across_modules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        o[k] := 1 if some k in input.a
+      - |
+        package t
+        o[k] := 2 if k := "z"
+        out := o
+    input: {a: ["x", "y"]}
+    query: data.t.out
+    want_result: {x: 1, y: 1, z: 2}
+
+  - note: function_else_and_definition_in_different_modules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        f(x) := "a" if x == 1
+        else := "b" if x == 2
+      - |
+        package t
+        f(x) := "c" if x == 3
+        out := [f(1), f(2), f(3)]
+    query: data.t.out
+    want_result: ["a", "b", "c"]
+
+  - note: package_read_with_rules_of_several_modules_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        s contains 1
+        default d := "dflt"
+      - |
+        package t
+        s contains 2
+        o[k] := 1 if k := "a"
+      - |
+        package t
+        o[k] := 2 if k := "b"
+        f(x) := x
+      - |
+        package q
+        all := data.t
+    query: data.q.all
+    want_result: {d: "dflt", o: {a: 1, b: 2}, s: {set!: [1, 2]}}
+
+  - note: module_input_import_alias_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        import input.left as side
+        l := side
+      - |
+        package t
+        import input.right as side
+        r := side
+        out := [l, r]
+    input: {left: "L", right: "R"}
+    query: data.t.out
+    want_result: ["L", "R"]
+
+  - note: split_partial_set_and_function_v0_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules:
+      - |
+        package t
+        s[x] { x := input.a[_] }
+        f(1) = "one"
+      - |
+        package t
+        s["b"] { input.b }
+        f(2) = "two"
+        out = [s, f(1), f(2)]
+    input: {a: [1], b: true}
+    query: data.t.out
+    want_result: [{set!: [1, "b"]}, "one", "two"]
+
+  - note: default_and_else_in_different_modules_v0_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules:
+      - |
+        package t
+        default r = "d"
+      - |
+        package t
+        r = 1 { input.x == 1 } else = 2 { input.x == 2 }
+        out = [r]
+    input: {x: 2}
+    query: data.t.out
+    want_result: [2]
+
+  - note: partial_set_split_across_modules_with_own_imports
+    modules:
+      - |
+        package t
+        import input.xs as items
+        s contains x if some x in items
+      - |
+        package t
+        import input.ys as items
+        s contains x if some x in items
+        out := s
+    input: {xs: [1], ys: [2]}
+    query: data.t.out
+    want_result:
+      set!: [1, 2]
+
+  - note: partial_set_split_across_modules_with_own_imports_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package t
+        import input.xs as items
+        s contains x if some x in items
+      - |
+        package t
+        import input.ys as items
+        s contains x if some x in items
+        out := s
+    input: {xs: [1], ys: [2]}
+    query: data.t.out
+    want_result:
+      set!: [1, 2]

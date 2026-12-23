@@ -239,6 +239,8 @@ pub struct Analyzer {
     functions: FunctionTable,
     current_module_path: String,
     current_module_index: u32,
+    // Import alias -> import path (e.g. `lib` -> `data.lib`) of the current module.
+    current_imports: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +263,7 @@ impl Analyzer {
             functions: FunctionTable::new(),
             current_module_path: String::default(),
             current_module_index: 0,
+            current_imports: BTreeMap::new(),
         }
     }
 
@@ -294,6 +297,7 @@ impl Analyzer {
         query: &Ref<Query>,
     ) -> Result<Schedule> {
         self.add_rules_and_aliases(modules)?;
+        self.functions = gather_functions(modules)?;
 
         // Pre-allocate capacity for all modules based on their num_queries
         for (module_index, m) in modules.iter().enumerate() {
@@ -335,13 +339,6 @@ impl Analyzer {
                 };
                 scope.unscoped.insert(var);
             }
-
-            for import in &m.imports {
-                // Ensure default alias imports (e.g. import data.pkg.mod) are visible to this scope.
-                if let Some(alias_span) = import_alias_span(import) {
-                    scope.unscoped.insert(alias_span.source_str());
-                }
-            }
         }
 
         Ok(())
@@ -349,12 +346,24 @@ impl Analyzer {
 
     fn analyze_module(&mut self, m: &Module) -> Result<()> {
         let path = get_path_string(&m.package.refr, Some("data"))?;
-        let scope = match self.packages.get(&path) {
-            Some(s) => s,
+        let mut scope = match self.packages.get(&path) {
+            Some(s) => s.clone(),
             _ => bail!("internal error: package scope missing"),
         };
+        // Imports, including default aliases (e.g. `mod` for `import data.pkg.mod`),
+        // bind only in the module that declares them.
+        self.current_imports.clear();
+        for import in &m.imports {
+            if let Some(alias_span) = import_alias_span(import) {
+                scope.unscoped.insert(alias_span.source_str());
+                if let Ok(path) = get_path_string(&import.refr, None) {
+                    self.current_imports
+                        .insert(alias_span.text().to_string(), path);
+                }
+            }
+        }
         self.current_module_path = path;
-        self.scopes.push(scope.clone());
+        self.scopes.push(scope);
         for r in &m.policy {
             self.analyze_rule(r)?;
         }
@@ -378,6 +387,10 @@ impl Analyzer {
                     }
                     RuleHead::Func { .. } => false,
                 };
+                let head_refr = match head {
+                    RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. } => Some(refr),
+                    RuleHead::Func { .. } => None,
+                };
                 for (idx, b) in bodies.iter().enumerate() {
                     let use_head_output = idx == 0 || (is_partial && b.assign.is_none());
                     let (body_key, body_value) = if use_head_output {
@@ -385,11 +398,20 @@ impl Analyzer {
                     } else {
                         (None, b.assign.as_ref().map(|assign| assign.value.clone()))
                     };
-                    self.analyze_query(body_key, body_value, &b.query, Scope::default())?;
+                    self.analyze_rule_query(
+                        head_refr,
+                        body_key,
+                        body_value,
+                        &b.query,
+                        Scope::default(),
+                    )?;
                 }
 
                 if bodies.is_empty() {
                     let mut scope = Scope::default();
+                    if let Some(refr) = head_refr {
+                        self.analyze_value_expr(refr, &mut scope)?;
+                    }
                     if let Some(key) = key {
                         self.analyze_value_expr(&key, &mut scope)?;
                     }
@@ -919,6 +941,70 @@ impl Analyzer {
         key: Option<Ref<Expr>>,
         value: Option<Ref<Expr>>,
         query: &Ref<Query>,
+        scope: Scope,
+    ) -> Result<()> {
+        self.analyze_rule_query(None, key, value, query, scope)
+    }
+
+    /// True if the target of a `with` names a user function (possibly
+    /// default-only, through an import alias or by its short name) or a
+    /// builtin, rather than a document under `input` or `data`.
+    fn is_function_target(&self, refr: &Ref<Expr>) -> Result<bool> {
+        let Some(path) = get_static_path_string(refr)? else {
+            return Ok(false);
+        };
+        let Some((root, suffix)) = split_canonical_path_root(&path) else {
+            return Ok(false);
+        };
+        let import = match root {
+            "input" => return Ok(false),
+            "data" => None,
+            _ => self.current_imports.get(root),
+        };
+        if let Some(import) = import {
+            return Ok(self.functions.contains_key(&format!("{import}{suffix}")));
+        }
+        if root == "data" {
+            return Ok(self.functions.contains_key(&path));
+        }
+        if self
+            .functions
+            .contains_key(&format!("{}.{path}", self.current_module_path))
+        {
+            return Ok(true);
+        }
+        // A rule of the current package (e.g. `concat := 5`) shadows a
+        // like-named builtin.
+        let root_is_rule = self
+            .packages
+            .get(&self.current_module_path)
+            .is_some_and(|scope| scope.unscoped.iter().any(|v| v.text() == root));
+        Ok(!root_is_rule
+            && (path == "print" || crate::builtins::BUILTINS.contains_key(path.as_str())))
+    }
+
+    /// A `with` replacement that names a builtin (e.g. `upper`, `json.marshal`)
+    /// whose root no variable, rule or import binds refers to that builtin.
+    fn is_builtin_replacement(expr: &Ref<Expr>, scope: &Scope) -> Result<bool> {
+        let Some(path) = get_static_path_string(expr)? else {
+            return Ok(false);
+        };
+        let root = get_root_var(expr)?;
+        Ok(!scope.locals.contains_key(&root)
+            && !scope.unscoped.contains(&root)
+            && !scope.inputs.contains(&root)
+            && crate::builtins::BUILTINS.contains_key(path.as_str()))
+    }
+
+    /// Analyze a query; for a rule body, `head_refr` is the rule's head ref,
+    /// whose comprehensions (e.g. `out[[y | ...]]`) are evaluated after the
+    /// body, like its key and value.
+    fn analyze_rule_query(
+        &mut self,
+        head_refr: Option<&Ref<Expr>>,
+        key: Option<Ref<Expr>>,
+        value: Option<Ref<Expr>>,
+        query: &Ref<Query>,
         mut scope: Scope,
     ) -> Result<()> {
         let empty_str = query.span.source_str().clone_empty();
@@ -931,6 +1017,11 @@ impl Analyzer {
             let mut with_mods_used_vars = vec![];
             let mut with_mods_comprs = vec![];
             for wm in &stmt.with_mods {
+                if self.is_function_target(&wm.refr)?
+                    && Self::is_builtin_replacement(&wm.r#as, &scope)?
+                {
+                    continue;
+                }
                 let (mut used_vars, mut comprs) = Self::gather_used_vars_comprs_index_vars(
                     &wm.r#as,
                     &mut scope,
@@ -1165,6 +1256,9 @@ impl Analyzer {
         };
 
         // Output expressions are evaluated after the query body.
+        if let Some(refr) = head_refr {
+            self.analyze_output_expr(refr, &mut scope)?;
+        }
         if let Some(key) = &key {
             self.analyze_output_expr(key, &mut scope)?;
         }

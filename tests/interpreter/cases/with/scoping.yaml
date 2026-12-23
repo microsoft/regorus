@@ -1,0 +1,1655 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: with-on-some-in-does-not-apply-to-later-statements
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in [1] with input.flag as true; input.flag]
+    query: data.t.r
+    want_result: []
+
+  - note: with-on-some-in-later-statement-sees-original-input
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in [1] with input.flag as true; input.flag]
+    input: {flag: 1}
+    query: data.t.r
+    want_result: [1]
+
+  - note: with-on-some-in-applies-to-its-collection
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in input.xs with input.xs as [1, 2]]
+    query: data.t.r
+    want_result: [1, 2]
+
+  - note: with-function-replacement-conflict-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        cf := 1 if true
+        cf := 2 if true
+        fx(_) := 0
+        hcall := fx(1)
+        v := y if { y := hcall with fx as cf }
+    query: data.t.v
+    error: conflicts
+
+  - note: with-function-replacement-undefined
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(_) := 0
+        hcall := fx(1)
+        v := y if { y := hcall with fx as input.missing }
+    input: {}
+    query: data.t.v
+    no_result: true
+
+  - note: with-function-replacement-function
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(_) := 0
+        gx(_) := 5
+        hcall := fx(1)
+        v := y if { y := hcall with fx as gx }
+    query: data.t.v
+    want_result: 5
+
+  - note: with-full-path-target-replaces-short-name-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+        v := y if { y := hcall with data.t.fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-replaces-full-path-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := data.t.fx(1)
+        v := y if { y := hcall with fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-replaces-short-name-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+        v := y if { y := hcall with fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-names-the-function-of-its-own-package
+    modules:
+      - |
+        package lib
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+      - |
+        package t
+        import rego.v1
+        import data.lib
+        fx(a) := "local"
+        v := y if { y := data.lib.hcall with data.lib.fx as 7 }
+        w := y if { y := data.lib.hcall with fx as 8 }
+    query: data.t
+    want_result: {v: 7, w: "real"}
+
+  - note: not-with-undefined-operand-OPA-INCOMPATIBLE
+    # Like `not` without `with`: OPA v1.2.0 hoists the undefined operand out of
+    # the negation (open-policy-agent/opa#8387), so `p` is undefined there.
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x == 1
+        p if not f(input.m) with input.z as "x"
+        q if not f(input.m)
+    input: {}
+    query: data.t
+    want_result: {p: true, q: true}
+
+  - note: not-with-supplies-operand
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x == 1
+        p if not f(input.m) with input.m as 1
+        q if not f(input.m) with input.m as 2
+    input: {}
+    query: data.t
+    want_result: {q: true}
+
+  - note: with-imported-function-replaced-by-default-only-function
+    modules:
+      - |
+        package real
+        import rego.v1
+        double(x) := 2 * x
+      - |
+        package mock
+        import rego.v1
+        default repl(_) := 99
+      - |
+        package rules
+        import rego.v1
+        import data.mock
+        main := y if {
+          y := data.real.double(1) with data.real.double as mock.repl
+        }
+    query: data.rules.main
+    want_result: 99
+
+  - note: with-replaces-default-only-function
+    modules:
+      - |
+        package lib
+        import rego.v1
+        default dfl(_) := 1
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+        main := y if { y := lib.dfl("a") with lib.dfl as 7 }
+    query: data.rules.main
+    want_result: 7
+
+  - note: with-replaces-function-with-default
+    modules:
+      - |
+        package lib
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := x if x == "a"
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+        main := y if { y := lib.dfl("a") with lib.dfl as 7 }
+    query: data.rules.main
+    want_result: 7
+
+  - note: with-replacement-import-alias-before-local-function
+    modules:
+      - |
+        package real
+        import rego.v1
+        double(x) := 2 * x
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package rules
+        import rego.v1
+        import data.other as repl
+        repl.fake(x) := x
+        main := y if {
+          y := data.real.double(5) with data.real.double as repl.fake
+        }
+    query: data.rules.main
+    want_result: 1005
+
+  # A default-only replacement function is evaluated in the module that
+  # declares it, not in the module of the replaced call.
+  - note: with-replacement-default-function-evaluates-in-its-module
+    modules:
+      - |
+        package mock
+        import rego.v1
+        default repl(_) := [99 | true; true]
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: [99]
+
+  - note: with-replacement-default-function-reads-rules-of-its-package
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: ["mock"]
+
+  - note: with-replacement-default-function-reads-imports-of-its-module
+    data: {cfg: {v: 5}}
+    modules:
+      - |
+        package mock
+        import rego.v1
+        import data.cfg as c
+        default repl(_) := [v | v := c.v]
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: [5]
+
+  - note: with-replacement-default-function-v0
+    rego_v0: true
+    modules:
+      - |
+        package mock
+        k = "mock"
+        default repl(_) = [v | v := k]
+      - |
+        package test
+        k = "test"
+        f(x) = x
+        main = y { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: ["mock"]
+
+  - note: with-replacement-default-function-under-not-and-else
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        r := "neg" if { not f(0) == ["mock"] with f as data.mock.repl } else := "pos"
+    query: data.test.r
+    want_result: "pos"
+
+  - note: with-replacement-default-function-in-partial-set-and-comprehension
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        s contains y if {
+          some x in [1, 2]
+          y := f(x) with f as data.mock.repl
+        }
+        a := [y | some x in [1, 2]; y := f(x) with f as data.mock.repl]
+    query: data.test
+    want_result:
+      k: "test"
+      s: {set!: [["mock"]]}
+      a: [["mock"], ["mock"]]
+
+  # The default fallback must not run when a definition of the replacement
+  # applies, and the caller's module must be restored afterwards.
+  - note: with-replacement-default-function-restores-caller-module
+    data: {cfg: {v: 1}}
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+        repl(2) := ["two"]
+      - |
+        package test
+        import rego.v1
+        import data.cfg as c
+        f(x) := x
+        main := [y, z, c.v] if {
+          y := f(1) with f as data.mock.repl
+          z := f(2) with f as data.mock.repl
+        }
+    query: data.test.main
+    want_result: [["mock"], ["two"], 1]
+
+  # A leading import alias in a function replacement names the aliased
+  # target even when a rule of the current package shares the alias.
+  - note: with-replacement-import-alias-before-local-value-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-before-local-object-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl := {"fake": 7}
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-nested-path
+    modules:
+      - |
+        package other.sub
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.sub.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.sub.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-to-default-function
+    modules:
+      - |
+        package other
+        import rego.v1
+        default fake(_) := 42
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 42
+
+  - note: with-replacement-import-alias-v0
+    rego_v0: true
+    modules:
+      - |
+        package other
+        fake(x) = y { y := 1000 + x }
+      - |
+        package test
+        import data.other as repl
+        repl.fake = 7
+        f(x) = x
+        main = y { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-under-not-and-else
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        r := "neg" if { not f(1) == 7 with f as repl.fake } else := "pos"
+    query: data.test.r
+    want_result: "neg"
+
+  - note: with-replacement-import-alias-in-partial-set
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        s contains y if {
+          some x in [1, 2]
+          y := f(x) with f as repl.fake
+        }
+    query: data.test.s
+    want_result: {set!: [1001, 1002]}
+
+  - note: with-replacement-local-variable-shadows-import-alias
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        f(x) := x
+        main := y if {
+          repl := {"fake": 5}
+          y := f(1) with f as repl.fake
+        }
+    query: data.test.main
+    want_result: 5
+
+  - note: with-replacement-import-alias-to-value-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake := 9
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 9
+
+  # Imports are scoped to their module: a sibling module of the same
+  # package that lacks the import sees the package rule instead.
+  - note: with-replacement-alias-of-sibling-module-is-not-visible
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+      - |
+        package test
+        import rego.v1
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 7
+
+  # An undefined operand under `not ... with` is evaluated only once.
+  - note: with-negated-undefined-rule-operand-is-evaluated-once
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if {
+          print("u")
+          false
+        }
+        r if { not u == true with input.x as 1 }
+    query: data.test.r
+    want_result: true
+    want_prints: ["rego_0:4: u"]
+
+  - note: with-negated-undefined-ref-operands
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if false
+        a if { not input.missing == 1 with input.x as 1 }
+        b if { not u == true with input.x as 1 }
+        c if { not data.test.u == true with input.x as 1 }
+        d if { not input.missing.y == input.x with input.x as 1 }
+    query: data.test
+    want_result: {a: true, b: true, c: true, d: true}
+
+  - note: with-negated-undefined-operand-is-not-reused-across-iterations
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[1] := 1
+        r := [x | some x in [2, 1]; not p[x] == 1 with input.y as 1]
+    query: data.test.r
+    want_result: [2]
+
+  - note: with-negated-undefined-operand-in-else
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if false
+        r := 1 if { not u == true with input.x as 1 } else := 2
+        s := 1 if { not input.x == 1 with input.x as 1 } else := 2
+    query: data.test
+    want_result: {r: 1, s: 2}
+
+  - note: with-negated-undefined-operand-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        u { false }
+        r { not u == true with input.x as 1 }
+    query: data.test.r
+    want_result: true
+
+  - note: with-builtin-replacement-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := 2 if x == "z"
+        p1 := y if { y := dfl("a") with dfl as upper }
+        p2 := y if { y := dfl("z") with dfl as upper }
+        p3 := y if { y := dfl("a") with dfl as json.marshal }
+        p4 := y if { y := data.test.dfl("a") with data.test.dfl as upper }
+        p5 := y if { y := dfl("a") }
+    query: data.test
+    want_result: {p1: "A", p2: "Z", p3: "\"a\"", p4: "A", p5: 1}
+
+  - note: with-builtin-replacement-error-does-not-fall-back-to-default
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        p := y if { y := dfl(1) with dfl as upper }
+    query: data.test.p
+    error: "`upper` expects string argument"
+
+  - note: with-function-replacement-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := 2 if x == "z"
+        g(x) := 5 if x == "b"
+        p1 := y if { y := dfl("a") with dfl as g }
+        p2 := y if { y := dfl("b") with dfl as g }
+        p3 := y if { y := dfl("z") with dfl as g }
+        p4 := y if { y := data.test.dfl("a") with dfl as g }
+        p5 := y if { y := dfl("a") with data.test.dfl as g }
+        p6 := y if { y := dfl("a") with dfl as data.test.g }
+        p7 := y if { y := dfl("a") with dfl as 42 }
+    query: data.test
+    want_result: {p2: 5, p7: 42}
+
+  - note: with-replacement-uses-its-own-defaults
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        default dfl(_) := 1
+        g(x) := 5 if x == "b"
+        default h(_) := 7
+        h(x) := 8 if x == "b"
+        default k(_) := 9
+        p1 := y if { y := dfl("a") with dfl as h }
+        p2 := y if { y := dfl("b") with dfl as h }
+        p3 := y if { y := dfl("a") with dfl as k }
+        p4 := y if { y := g("a") with g as dfl }
+        p5 := y if { y := dfl("a") with dfl as lib.dl }
+        p6 := y if { y := dfl("a") with dfl as lib.g }
+        p7 := y if { y := upper("a") with upper as g }
+        p8 := y if { y := upper("a") with upper as k }
+      - |
+        package lib
+        import rego.v1
+        g(x) := 6 if x == "b"
+        default dl(_) := 11
+    query: data.test
+    want_result: {p1: 7, p2: 8, p3: 9, p4: 1, p5: 11, p8: 9}
+
+  - note: with-replacement-ignores-defaults-of-replaced-function-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default dfl(_) = 1
+        g(x) = 5 { x == "b" }
+        p1 = y { y := dfl("a") with dfl as g }
+        p2 = y { y := dfl("a") with dfl as upper }
+        p3 = y { y := dfl("b") with dfl as g }
+    query: data.test
+    want_result: {p2: "A", p3: 5}
+
+  - note: with-replacement-in-query-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        g(x) := 5 if x == "b"
+    query: "x := data.test.dfl(\"a\") with data.test.dfl as upper; y := [z | z := data.test.dfl(\"a\") with data.test.dfl as data.test.g]"
+    want_result: {x: "A", y: []}
+
+  - note: with-default-only-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_, _) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-default-only-replacement-with-fewer-parameters
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(a, b) := a
+        default g(_) := 99
+        p := y if { y := f(1, 2) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 2, expected 1"
+
+  - note: with-default-and-ordinary-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_, _) := 99
+        g(a, b) := 1 if false
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-ordinary-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        g(a, b) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-builtin-replaced-by-default-only-function-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_, _) := 99
+        p := y if { y := upper("a") with upper as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-default-only-replacement-matching-arity
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    want_result: 99
+
+  - note: with-dynamic-ref-replacement-is-a-value
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p1 := y if { y := f(1) with f as repl[input.key].fake }
+        p2 := y if { y := f(1) with f as repl[input.missing].fake }
+        p3 := y if { y := f(1) with f as repl["cfg"].fake }
+        p4 := y if { y := f(1) with f as repl["fake"] }
+        p5 := y if { k := "fake"; y := f(1) with f as repl[k] }
+        p6 := y if { y := f(1) with f as data.lib[input.key].fake }
+        p7 := y if { y := f(1) with f as repl.fake }
+        p8 := y if { y := f(1) with f as repl[input.fk] }
+        p9 := y if { y := f(1) with f as repl.arr[0] }
+        p10 := y if { some k in ["cfg"]; y := f(1) with f as repl[k].fake }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        cfg := {"fake": 7}
+        arr := [3]
+    input: {key: "cfg", fk: "fake"}
+    query: data.test
+    want_result: {p1: 7, p3: 7, p4: 1001, p6: 7, p7: 1001, p9: 3, p10: 7}
+
+  - note: with-dynamic-ref-replacement-error-propagates
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p := y if { y := f(1) with f as repl[input.k].fake }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        bad := {"fake": 1} if true
+        bad := {"fake": 2} if true
+    input: {k: "bad"}
+    query: data.test.p
+    error: "conflicts"
+
+  - note: with-replacement-rooted-at-local-is-a-value
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        import data.other
+        f(x) := x
+        g(x) := 5
+        p1 := y if { repl := {}; y := f(1) with f as repl.fake }
+        p2 := y if { repl := {"fake": 3}; y := f(1) with f as repl.fake }
+        p3 := y if { y := f(1) with f as repl.fake }
+        p4 := y if { other := {}; y := f(1) with f as other.fake }
+        fn(repl) := y if { y := f(1) with f as repl.fake }
+        p5 := fn({})
+        p6 := y if { json := {}; y := f(1) with f as json.marshal }
+        p7 := y if { g := 4; y := f(1) with f as g }
+        p8 := [y | repl := {}; y := f(1) with f as repl.fake]
+        p9 := y if { other := {"fake": 9}; y := f(1) with f as other.fake }
+        p10 := y if { repl := {}; y := f(1) with f as repl.dl }
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+        default dl(_) := 11
+    query: data.test
+    want_result: {p2: 3, p3: 1001, p7: 4, p8: [], p9: 9}
+
+  - note: with-builtin-replaced-by-builtin
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { y := upper("a") with upper as lower }
+        q := y if { y := count([1]) with count as sum }
+    query: data.test
+    want_result: {p: "a", q: 1}
+
+  - note: with-builtin-name-as-data-replacement-is-unsafe
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { y := input.x with input.x as upper }
+    query: data.test.p
+    error: "variable `upper` is unsafe"
+
+  - note: with-on-some-in-key-value-pattern
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [[k, v, input.o] | some k, v in input.o with input.o as {"a": 1}]
+    input: {o: "orig"}
+    query: data.t.r
+    want_result: [["a", 1, "orig"]]
+
+  - note: with-on-some-in-data-does-not-apply-to-later-statements
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [[x, data.d] | some x in data.d with data.d as [7]]
+    data: {d: [1]}
+    query: data.t.r
+    want_result: [[7, [1]]]
+
+  - note: with-on-some-in-pattern-reads-replaced-input
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some [x, input.v] in [[1, 2], [3, 4]] with input.v as 4]
+    input: {v: 2}
+    query: data.t.r
+    want_result: [3]
+
+  - note: with-on-outer-some-in-does-not-apply-to-inner-some-in
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [[x, y] | some x in input.a with input.a as [1, 2]; some y in input.a]
+    input: {a: [9]}
+    query: data.t.r
+    want_result: [[1, 9], [2, 9]]
+
+  - note: with-on-some-in-in-function-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(n) := [[x, input.n] | some x in input.xs with input.xs as [n]]
+        r := f(5)
+    input: {n: "orig", xs: [0]}
+    query: data.t.r
+    want_result: [[5, "orig"]]
+
+  - note: with-on-some-in-in-partial-set-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        s contains [x, input.k] if {
+          some x in input.xs with input.xs as [1, 2]
+          x > 1
+        }
+    input: {k: "k", xs: [5]}
+    query: data.t.s
+    want_result:
+      set!: [[2, "k"]]
+
+  - note: with-on-some-in-in-every-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        p if every z in [1, 2] {
+          some x in input.xs with input.xs as [z]
+          x == z
+          input.xs == [0]
+        }
+    input: {xs: [0]}
+    query: data.t.p
+    want_result: true
+
+  - note: with-function-replacement-on-some-in-collection
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+        g(x) := x + 100
+        r := [[x, f(1)] | some x in [f(1)] with f as g]
+    query: data.t.r
+    want_result: [[101, 1]]
+
+  - note: with-short-target-of-imported-package-function
+    modules:
+      - |
+        package lib
+        import rego.v1
+        fx(a) := "real"
+      - |
+        package t
+        import rego.v1
+        import data.lib
+        h := lib.fx(1)
+        v := y if { y := h with lib.fx as "mock" }
+    query: data.t.v
+    want_result: "mock"
+
+  - note: with-builtin-replaced-by-function
+    modules:
+      - |
+        package t
+        import rego.v1
+        mycount(_) := 42
+        h := count([1])
+        v := y if { y := h with count as mycount }
+    query: data.t.v
+    want_result: 42
+
+  - note: with-short-target-replaced-by-function-of-other-package
+    modules:
+      - |
+        package lib
+        import rego.v1
+        g(a) := concat("-", ["lib", a])
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        h := fx("x")
+        v := y if { y := h with fx as data.lib.g }
+    query: data.t.v
+    want_result: "lib-x"
+
+  - note: with-stacked-function-and-input-replacements
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := a
+        gx(a) := [a, input.k]
+        h := fx(1)
+        v := y if { y := h with fx as gx with input.k as "mock" }
+    input: {k: "orig"}
+    query: data.t.v
+    want_result: [1, "mock"]
+
+  - note: with-stacked-function-replacements-are-not-chained
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "f"
+        gx(a) := "g"
+        hx(a) := "h"
+        c := fx(1)
+        v := y if { y := c with fx as gx with gx as hx }
+    query: data.t.v
+    want_result: "g"
+
+  - note: with-function-replacement-in-function-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        h := fx(1)
+        caller(_) := y if { y := h with fx as "mock" }
+        v := [caller(0), h]
+    query: data.t.v
+    want_result: ["mock", "real"]
+
+  - note: with-function-replacement-in-comprehension
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := a
+        h(x) := fx(x)
+        v := [y | some x in [1, 2]; y := h(x) with fx as "m"]
+    query: data.t.v
+    want_result: ["m", "m"]
+
+  - note: with-function-replacement-in-else-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        h := fx(1)
+        v := 1 if { input.never } else := y if { y := h with fx as "mock" }
+    input: {}
+    query: data.t.v
+    want_result: "mock"
+
+  - note: with-function-replacement-in-every-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := 0
+        h(a) := fx(a)
+        p if every x in [1, 2] { h(x) == x with fx as input.id }
+        q if every x in [1, 2] { h(x) == 0 }
+    input: {}
+    query: data.t
+    want_result: {q: true}
+
+  - note: with-function-replacement-under-not-is-restored
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        h := fx(1)
+        v := h if { not h == "mock" with fx as "other" }
+    query: data.t.v
+    want_result: "real"
+
+  - note: with-function-replacement-under-not
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := true
+        gx(a) := false
+        p if not fx(1) with fx as gx
+        q if not fx(1)
+    query: data.t
+    want_result: {p: true}
+
+  - note: with-input-replacement-conflict-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        cf := 1 if true
+        cf := 2 if true
+        r := input.x
+        v := y if { y := r with input.x as cf }
+    query: data.t.v
+    error: conflicts
+
+  - note: with-function-replacement-partial-object-conflict-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        o[k] := 1 if k := "a"
+        o[k] := 2 if k := "a"
+        fx(_) := 0
+        h := fx(1)
+        v := y if { y := h with fx as o }
+    query: data.t.v
+    error: conflict
+
+  - note: with-replacement-conflict-under-not-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        cf := 1 if true
+        cf := 2 if true
+        r := input.x
+        p if { not r with input.x as cf }
+    query: data.t.p
+    error: conflict
+
+  - note: with-strict-builtin-error-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := to_number(input.x)
+        v := y if { y := r with input.x as "bad" }
+    input: {x: "7"}
+    query: data.t.v
+    error: to_number
+
+  - note: with-input-restored-after-non-strict-error-under-not
+    strict: false
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := to_number(input.x)
+        v := input.x if { not r with input.x as "bad" }
+    input: {x: "1"}
+    query: data.t.v
+    want_result: "1"
+
+  - note: with-input-restored-after-non-strict-error-in-comprehension
+    strict: false
+    modules:
+      - |
+        package t
+        import rego.v1
+        v := [input.x, [y | y := to_number(input.x) with input.x as "bad"], input.x]
+    input: {x: "1"}
+    query: data.t.v
+    want_result: ["1", [], "1"]
+
+  - note: with-rule-restored-after-non-strict-error
+    strict: false
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := to_number(input.x)
+        v := [a, b] if {
+          a := [y | y := r with input.x as "bad"]
+          b := r
+        }
+    input: {x: "7"}
+    query: data.t.v
+    want_result: [[], 7]
+
+  - note: with-nested-input-path
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := input.a
+        v := y if { y := r with input.a.b.c as 1 }
+    input: {a: {x: 2}}
+    query: data.t.v
+    want_result: {b: {c: 1}, x: 2}
+
+  - note: with-overlapping-input-paths
+    modules:
+      - |
+        package t
+        import rego.v1
+        v := y if { y := input with input.a as {"b": 1} with input.a.c as 2 }
+    input: {a: {z: 0}, q: 1}
+    query: data.t.v
+    want_result: {a: {b: 1, c: 2}, q: 1}
+
+  - note: with-input-path-then-whole-input
+    modules:
+      - |
+        package t
+        import rego.v1
+        v := y if { y := input with input.a as 1 with input as {"b": 2} }
+        w := y if { y := input with input as {"b": 2} with input.a as 1 }
+    input: {c: 3}
+    query: data.t
+    want_result: {v: {b: 2}, w: {a: 1, b: 2}}
+
+  - note: with-undefined-input-replacement
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := input.x
+        v := 1 if { r with input.x as input.nope }
+        w := 2 if { not r with input.x as input.nope }
+    input: {x: true}
+    query: data.t
+    want_result: {r: true}
+
+  - note: with-undefined-data-replacement
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := data.d.k
+        v := 1 if { r with data.d.k as input.nope }
+        w := 2 if { not r with data.d.k as input.nope }
+    data: {d: {k: true}}
+    query: data.t
+    want_result: {r: true}
+
+  - note: with-data-path-overlapping-rules
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1
+        s := 2
+      - |
+        package u
+        import rego.v1
+        v := y if { y := data.t with data.t.r as 10 }
+        w := y if { y := data.t with data.t.n.m as 3 }
+    query: data.u
+    want_result: {v: {r: 10, s: 2}, w: {n: {m: 3}, r: 1, s: 2}}
+
+  - note: with-data-subtree-below-rule
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := data.d.x
+        v := y if { y := r with data.d as {"x": 5} }
+    data: {d: {x: 1}}
+    query: data.t.v
+    want_result: 5
+
+  - note: with-partial-set-rule-replacement
+    modules:
+      - |
+        package t
+        import rego.v1
+        s contains 1
+        s contains 2
+        n := count(s)
+        v := [y, n] if { y := n with data.t.s as {"a", "b", "c"} }
+    query: data.t.v
+    want_result: [3, 2]
+
+  - note: with-data-rule-replacement-seen-by-partial-set
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [1, 2]
+        s contains x * 10 if some x in r
+        v := y if { y := s with data.t.r as [3] }
+    query: data.t.v
+    want_result:
+      set!: [30]
+
+  - note: with-replacement-evaluated-before-override
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := input.x
+        v := y if { y := r with input.x as r }
+    input: {x: 1}
+    query: data.t.v
+    want_result: 1
+
+  - note: with-input-per-every-iteration
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := input.v * 2
+        p if every x in [1, 2, 3] { r == x * 2 with input.v as x }
+    query: data.t.p
+    want_result: true
+
+  - note: with-data-in-else-body
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := data.d.k
+        v := 1 if { r == "never" } else := y if { y := r with data.d.k as "m" }
+    data: {d: {k: "orig"}}
+    query: data.t.v
+    want_result: "m"
+
+  - note: with-in-function-body-restored-between-calls
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := input.k
+        f(x) := y if { y := [x, r] with input.k as x }
+        v := [f(1), r, f(2)]
+    input: {k: "o"}
+    query: data.t.v
+    want_result: [[1, 1], "o", [2, 2]]
+
+  - note: with-input-in-function-v0
+    rego_v0: true
+    modules:
+      - |
+        package t
+        f(x) = y { y := input.k }
+        v = y { y := f(1) with input.k as 5 }
+    query: data.t.v
+    want_result: 5
+
+  - note: with-data-rule-replaced-by-rule-of-sibling-module
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1
+        u := r + 1
+      - |
+        package t
+        import rego.v1
+        other := 41
+        v := y if { y := u with data.t.r as other }
+    query: data.t.v
+    want_result: 42
+
+  - note: with-function-replaced-by-function-of-sibling-module
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := 1
+        h := fx(0)
+      - |
+        package t
+        import rego.v1
+        gx(a) := 2
+        v := y if { y := h with fx as gx }
+    query: data.t.v
+    want_result: 2
+
+  - note: with-function-split-across-modules
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(1) := "one"
+      - |
+        package t
+        import rego.v1
+        fx(2) := "two"
+        h := [fx(1), fx(2)]
+        v := y if { y := h with fx as "m" }
+    query: data.t
+    want_result: {h: ["one", "two"], v: ["m", "m"]}
+
+  - note: with-function-replaced-by-import-alias-function
+    modules:
+      - |
+        package lib.strs
+        import rego.v1
+        up(s) := upper(s)
+      - |
+        package t
+        import rego.v1
+        import data.lib.strs
+        fx(s) := s
+        h := fx("a")
+        v := y if { y := h with fx as strs.up }
+    query: data.t.v
+    want_result: "A"
+
+  - note: with-data-path-of-package-split-across-modules
+    modules:
+      - |
+        package lib
+        import rego.v1
+        k := 1
+      - |
+        package lib
+        import rego.v1
+        j := k + 1
+      - |
+        package t
+        import rego.v1
+        v := y if { y := data.lib with data.lib.k as 5 }
+    query: data.t.v
+    want_result: {j: 6, k: 5}
+
+  - note: with-short-and-full-targets-of-function-split-across-modules
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+      - |
+        package t
+        import rego.v1
+        h := fx(1)
+        v := y if { y := h with fx as "mock" }
+        w := y if { y := h with data.t.fx as "full" }
+    query: data.t
+    want_result: {h: "real", v: "mock", w: "full"}
+
+  - note: with-value-replaces-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 1
+        p if { f("x", 8) with f as 7 }
+        q if { f("x", 7) with f as 7 }
+        r := v if { f("x", v) with f as 7 }
+    query: data.test
+    want_result: {q: true, r: 7}
+
+  - note: with-value-replaces-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { f("x", 8) with f as 7 }
+        q if { f("x", 7) with f as 7 }
+        r := v if { f("x", v) with f as 7 }
+    query: data.test
+    want_result: {q: true, r: 7}
+
+  - note: with-default-only-replacement-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_) := 5
+        p if { f(1, 5) with f as g }
+        q if { f(1, 1) with f as g }
+        r := v if { f(1, v) with f as g }
+    query: data.test
+    want_result: {p: true, r: 5}
+
+  - note: with-replaced-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 1
+        g(x) := x * 10
+        p := v if { f(2, v) with f as g }
+        q if { f(2, 1) with f as g }
+    query: data.test
+    want_result: {p: 20}
+
+  - note: with-builtin-replaced-by-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := "G"
+        p := v if { upper("a", v) with upper as g }
+        q if { upper("a", "A") with upper as g }
+    query: data.test
+    want_result: {p: "G"}
+
+  - note: with-builtin-name-as-input-replacement-in-module-free-query
+    modules: []
+    query: "input.x with input.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-data-replacement-in-module-free-query
+    modules: []
+    query: "y := data.x with data.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-input-replacement-in-query-with-policies
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+    query: "y := input.x with input.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1
+    query: "y := data.t.r with data.t.r as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-function-replacement-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+        default g(_) := 1
+    query: "y := data.t.f(\"a\") with data.t.f as upper; z := data.t.g(\"b\") with data.t.g as upper"
+    want_result: {y: "A", z: "B"}
+
+  - note: with-builtin-name-as-input-replacement-in-function-with-other-definition
+    strict: false
+    modules:
+      - |
+        package test
+        import rego.v1
+        h(x) := y if { y := input.x with input.x as upper }
+        h(x) := 5
+        p := h(1)
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-by-short-name
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1
+        p := y if { y := r with r as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-by-full-path
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1
+        p := y if { y := data.test.r with data.test.r as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-imported-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.cfg
+        p := y if { y := cfg.a with cfg.a as upper }
+    data: {cfg: {a: 1}}
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-imported-input-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        import input.x as ix
+        p := y if { y := ix with ix as upper }
+    input: {x: 1}
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-function-replacement-by-every-spelling
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        import data.lib.k as kk
+        f(x) := x
+        default g(_) := 0
+        a.b(x) := x
+        p1 := y if { y := f("a") with f as upper }
+        p2 := y if { y := f("a") with data.test.f as upper }
+        p3 := y if { y := g("a") with g as upper }
+        p4 := y if { y := lib.k("a") with lib.k as upper }
+        p5 := y if { y := kk("a") with kk as upper }
+        p6 := y if { y := a.b("a") with a.b as upper }
+        p7 := y if { y := lower("A") with lower as upper }
+        p8 := y if { y := data.lib.k("a") with data.lib.k as upper }
+      - |
+        package lib
+        import rego.v1
+        k(x) := x
+    query: data.test
+    want_result: {a: {}, p1: "A", p2: "A", p3: "A", p4: "A", p5: "A", p6: "A", p7: "A", p8: "A"}
+
+  - note: with-builtin-name-shadowed-by-local-as-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { upper := 3; y := input.x with input.x as upper }
+    query: data.test.p
+    want_result: 3
+
+  - note: with-builtin-name-shadowed-by-rule-as-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        upper := 4
+        p := y if { y := input.x with input.x as upper }
+    query: data.test.p
+    want_result: 4
+
+  - note: with-builtin-name-as-input-replacement-under-not
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { not input.x with input.x as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-nested-input-replacement-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p = y { y := input.a.b with input.a.b as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-raw-string-key-names-replacement-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p1 := y if { y := f(1) with f as repl[`fake`] }
+        p2 := y if { y := f(1) with f as data.lib[`fake`] }
+        p3 := y if { y := f(1) with f as repl[`cfg`].fake }
+        p4 := y if { y := f(1) with f as repl[`cfg`][`fake`] }
+        p5 := y if { y := f(1) with f as repl["fake"] }
+        p6 := y if { y := f(1) with f as repl.arr[0] }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        cfg := {"fake": 7}
+        arr := [3]
+    query: data.test
+    want_result: {p1: 1001, p2: 1001, p3: 7, p4: 7, p5: 1001, p6: 3}
+
+  - note: with-raw-string-key-names-replacement-function-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+    query: "y := data.t.f(1) with data.t.f as data.lib[`fake`]"
+    want_result: {y: 1001}
+
+  - note: with-builtin-name-as-replacement-of-rule-named-like-builtin
+    modules:
+      - |
+        package test
+        import rego.v1
+        concat := 5
+        p if { true with concat as upper }
+    query: data.test
+    error: "upper"
+
+  - note: with-builtin-name-as-replacement-of-rule-named-like-builtin-namespace
+    modules:
+      - |
+        package test
+        import rego.v1
+        json := {"marshal": 1}
+        p if { true with json.marshal as upper }
+    query: data.test
+    error: "upper"

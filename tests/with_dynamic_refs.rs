@@ -542,7 +542,7 @@ fn with_terms_are_recomputed_between_iterations_and_after_undefined_results() {
 }
 
 #[test]
-fn undefined_with_terms_stop_before_later_errors_and_before_negation() {
+fn undefined_with_terms_stop_before_later_errors() {
     let mut engine = Engine::new();
     engine
         .add_policy(
@@ -551,34 +551,38 @@ fn undefined_with_terms_stop_before_later_errors_and_before_negation() {
         )
         .unwrap();
     engine.set_strict_builtin_errors(true);
+    let query = "[data.probe.u(1), data.probe.bad(0)] with input.unused as 0";
+    assert!(
+        engine
+            .eval_query(query.into(), false)
+            .unwrap()
+            .result
+            .is_empty(),
+        "{query}"
+    );
+    assert!(
+        engine
+            .eval_query(format!("before := 1; {query}"), false)
+            .unwrap()
+            .result
+            .is_empty(),
+        "before := 1; {query}"
+    );
+    // A negated statement behaves as it does without `with`: an undefined
+    // operand makes the negation succeed.
     for query in [
-        "[data.probe.u(1), data.probe.bad(0)] with input.unused as 0",
         "not [data.probe.u(1), data.probe.bad(0)] with input.unused as 0",
         "not [input.missing] with input.unused as 0",
         "not is_number(input.missing) with input.unused as 0",
+        "not data.probe.u(1) with input.unused as 0",
     ] {
-        assert!(
-            engine
-                .eval_query(query.into(), false)
-                .unwrap()
-                .result
-                .is_empty(),
-            "{query}"
-        );
-        assert!(
-            engine
-                .eval_query(format!("before := 1; {query}"), false)
-                .unwrap()
-                .result
-                .is_empty(),
-            "before := 1; {query}"
+        assert_query(&mut engine, query, &[true.into()]);
+        assert_query(
+            &mut engine,
+            &format!("before := 1; {query}"),
+            &[true.into(), true.into()],
         );
     }
-    assert_query(
-        &mut engine,
-        "not data.probe.u(1) with input.unused as 0",
-        &[true.into()],
-    );
 }
 
 #[test]

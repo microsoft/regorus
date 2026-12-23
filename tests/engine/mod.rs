@@ -653,16 +653,17 @@ fn dynamic_namespace_with_failure_restores_default_module_context() -> Result<()
     let entrypoint: Rc<str> = "data.framework.result".into();
     let compiled = engine.compile_with_entrypoint(&entrypoint)?;
     let input = Value::from_json_str(r#"{"namespace":"target"}"#)?;
-    assert_eq!(
-        compiled.eval_with_input(input.clone())?,
-        Value::from("fallback")
-    );
+    // The conflict raised while evaluating the replacement is reported.
+    let err = compiled
+        .eval_with_input(input.clone())
+        .expect_err("a conflict in the with replacement must be reported");
+    assert!(err.to_string().contains("conflict"), "{err}");
 
     engine.set_input(input);
-    assert_eq!(
-        engine.eval_rule(entrypoint.to_string())?,
-        Value::from("fallback")
-    );
+    let err = engine
+        .eval_rule(entrypoint.to_string())
+        .expect_err("a conflict in the with replacement must be reported");
+    assert!(err.to_string().contains("conflict"), "{err}");
 
     let followup = engine.eval_query("data.framework.f(7)".to_string(), false)?;
     assert_eq!(
@@ -1612,6 +1613,43 @@ fn extension_with_state() -> Result<()> {
     );
 
     assert_eq!(r.result[0].expressions[0].value.as_i64()?, 7);
+
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn negated_with_evaluates_undefined_operand_once() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let extension_calls = Arc::clone(&calls);
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "test.rego".to_string(),
+        r#"package test
+        u if { probe(1) == 2 }
+        r if { not u == true with input.x as 1 }
+        "#
+        .to_string(),
+    )?;
+    engine.add_extension(
+        "probe".to_string(),
+        1,
+        Box::new(move |_| {
+            extension_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::from(1))
+        }),
+    )?;
+
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string())?,
+        Value::from(true)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     Ok(())
 }
