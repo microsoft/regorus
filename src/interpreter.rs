@@ -170,6 +170,16 @@ pub fn is_evaluation_limit_error(error: &anyhow::Error) -> bool {
             .is_some()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RuleDataConflict(String);
+
+// Errors that must propagate even where evaluation errors are otherwise
+// discarded, e.g. by another function definition in non-strict mode.
+fn is_fatal_error(error: &anyhow::Error) -> bool {
+    is_evaluation_limit_error(error) || error.downcast_ref::<RuleDataConflict>().is_some()
+}
+
 // Cleanup must not downgrade an existing fatal error. Conversely, a cleanup
 // limit is fatal even if evaluation produced only an ordinary error. Keep
 // secondary failures as context, including when evaluation itself succeeded.
@@ -224,6 +234,8 @@ pub struct Interpreter {
     contexts: Vec<Context>,
 
     processed: BTreeSet<Ref<Rule>>,
+    // Functions checked for conflicts with base data in this evaluation.
+    data_conflict_checked_functions: BTreeSet<Ref<Rule>>,
     processed_paths: Value,
     rule_values: RuleValues,
     active_rules: Vec<Ref<Rule>>,
@@ -264,6 +276,7 @@ impl Clone for Interpreter {
             // The following fields always get cleared during an evaluation.
             // Hence, they need not be copied.
             processed: BTreeSet::default(),
+            data_conflict_checked_functions: BTreeSet::default(),
             processed_paths: Value::new_object(),
             loop_var_values: ExprLookup::new(),
             scopes: Vec::default(),
@@ -347,6 +360,7 @@ impl Interpreter {
             loop_var_values: Lookup::default(),
 
             processed: BTreeSet::default(),
+            data_conflict_checked_functions: BTreeSet::default(),
             processed_paths: Value::new_object(),
             rule_values: BTreeMap::default(),
             active_rules: Vec::default(),
@@ -398,6 +412,7 @@ impl Interpreter {
             loop_var_values: Lookup::default(),
 
             processed: BTreeSet::default(),
+            data_conflict_checked_functions: BTreeSet::default(),
             processed_paths: Value::new_object(),
             rule_values: BTreeMap::default(),
             active_rules: Vec::default(),
@@ -504,6 +519,7 @@ impl Interpreter {
 
     pub fn set_init_data(&mut self, data: Value) {
         self.init_data = data;
+        self.data_conflict_checked_functions.clear();
     }
 
     pub const fn get_init_data(&self) -> &Value {
@@ -558,6 +574,7 @@ impl Interpreter {
     pub fn clean_internal_evaluation_state(&mut self) {
         self.data = self.init_data.clone();
         self.processed.clear();
+        self.data_conflict_checked_functions.clear();
         self.processed_paths = Value::new_object();
         self.ensure_loop_var_values_capacity();
         self.scopes = vec![Scope::new()];
@@ -1439,7 +1456,7 @@ impl Interpreter {
 
                     if target_is_function {
                         match self.eval_expr(&wm.r#as) {
-                            Err(error) if is_evaluation_limit_error(&error) => return Err(error),
+                            Err(error) if is_fatal_error(&error) => return Err(error),
                             Ok(v) if v != Value::Undefined => {
                                 // Function replaced by value.
                                 function_overrides.push((target, FunctionModifier::Value(v)));
@@ -3066,11 +3083,14 @@ impl Interpreter {
         let fcns = fcns_rules.clone();
 
         if let (Some(rule), Some(module)) = (fcns.first(), &fcn_module) {
-            if let Err(e) = self.check_rule_data_conflict(module, rule) {
-                if let Some(with_functions) = with_functions_saved {
-                    self.with_functions = with_functions;
+            if !self.data_conflict_checked_functions.contains(rule) {
+                if let Err(e) = self.check_rule_data_conflict(module, rule) {
+                    if let Some(with_functions) = with_functions_saved {
+                        self.with_functions = with_functions;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+                self.data_conflict_checked_functions.insert(rule.clone());
             }
         }
 
@@ -3166,7 +3186,7 @@ impl Interpreter {
                     // the error is swallowed below in non-strict mode.
                     self.set_current_module(prev_module)?;
                     self.scopes = scopes;
-                    if is_evaluation_limit_error(&e) {
+                    if is_fatal_error(&e) {
                         if let Some(with_functions) = with_functions_saved {
                             self.with_functions = with_functions;
                         }
@@ -3248,13 +3268,16 @@ impl Interpreter {
                             .get_rule_module(rule)
                             .and_then(|module| self.check_rule_data_conflict(&module, rule))
                         {
-                            errors.push(e);
-                            continue;
+                            self.scopes = scopes;
+                            if let Some(with_functions) = with_functions_saved {
+                                self.with_functions = with_functions;
+                            }
+                            return Err(e);
                         }
                         if let Rule::Default { value, .. } = rule.as_ref() {
                             match self.eval_expr(value) {
                                 Ok(v) => results.push(v),
-                                Err(e) if is_evaluation_limit_error(&e) => {
+                                Err(e) if is_fatal_error(&e) => {
                                     self.scopes = scopes;
                                     if let Some(with_functions) = with_functions_saved {
                                         self.with_functions = with_functions;
@@ -4156,6 +4179,8 @@ impl Interpreter {
         self.check_execution_time()?;
         self.input = Value::Undefined;
         self.data = Value::Undefined;
+        // The default is folded into the program, which may run against other data.
+        self.init_data = Value::new_object();
         self.ensure_loop_var_values_capacity();
 
         let default_rules = self.compiled_policy.default_rules.get(rule_path).cloned();
@@ -4752,6 +4777,20 @@ impl Interpreter {
                         | Expr::Number { value, .. }
                         | Expr::Bool { value, .. }
                         | Expr::Null { value, .. } => Some(value.clone()),
+                        // `- 1` is the same key as `-1`.
+                        Expr::UnaryExpr { expr: operand, .. } => match operand.as_ref() {
+                            Expr::Number {
+                                value: Value::Number(n),
+                                span,
+                                ..
+                            } if !span.text().starts_with('-') => {
+                                crate::number::Number::from(0_u64)
+                                    .sub(n)
+                                    .ok()
+                                    .map(Value::Number)
+                            }
+                            _ => None,
+                        },
                         _ => None,
                     });
                     refr
@@ -4790,6 +4829,10 @@ impl Interpreter {
                 .collect::<Vec<_>>()
                 .join("."))
         };
+        let conflict = |message: String| -> anyhow::Error {
+            let error = Self::get_rule_refr(rule).span().error(&message);
+            RuleDataConflict(error.to_string()).into()
+        };
         let mut data = &self.init_data;
         for (depth, key) in path.iter().enumerate() {
             data = match data {
@@ -4797,13 +4840,13 @@ impl Interpreter {
                     Some(value) => value,
                     None => return Ok(()),
                 },
-                _ => bail!(Self::get_rule_refr(rule).span().error(&format!(
+                _ => return Err(conflict(format!(
                     "Conflict: rule defines subpaths under '{}' but data provides a non-object value at this path",
                     join(path.get(..depth).unwrap_or_default())?
                 ))),
             };
         }
-        bail!(Self::get_rule_refr(rule).span().error(&format!(
+        Err(conflict(format!(
             "Conflict: rule defines path '{}' but data also provides this path",
             join(&path)?
         )))
@@ -4871,8 +4914,11 @@ impl Interpreter {
                 )));
             }
             let mixed = |f: fn(&TreeRule<'_>) -> bool| rules.iter().any(f) && !rules.iter().all(f);
+            // A multi-value rule with a ground ref is a set; one with a longer ref is an object.
+            let multi = |is_set: bool| rules.iter().any(|r| r.multi && r.ground == is_set);
             if mixed(|r| r.multi)
                 || mixed(|r| r.ground && !r.multi)
+                || (multi(true) && multi(false))
                 || rules.iter().any(|r| r.arity != first.arity)
             {
                 bail!(span.error(&format!("conflicting rules {} found", name(path)?)));

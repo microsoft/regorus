@@ -776,9 +776,14 @@ impl<'a> Compiler<'a> {
                             message: format!("invalid registered rule path '{rule_path}'"),
                         })?;
                 let package_path = package_parts.to_vec();
-                self.program
-                    .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
-                    .map_err(CompilerError::from)?;
+                if rule_param_count.is_some() {
+                    self.program
+                        .add_function_to_tree(&package_path, rule_name, rule_index as usize)
+                } else {
+                    self.program
+                        .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
+                }
+                .map_err(CompilerError::from)?;
             }
 
             self.register_counter = saved_register_counter;

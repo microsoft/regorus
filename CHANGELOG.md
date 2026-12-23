@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(parser)* [**breaking**] Reject direct negated assignment (`not x := value`) and negated unification (`not x = value`), including previously accepted OPA-compatible policies. For negated equality, migrate `not input.kind = "Pod"` to `not input.kind == "Pod"`. Positive bindings inside nested comprehensions and `every` bodies remain supported. See the [grammar restriction](docs/grammar.md).
 - *(rego)* [**breaking**] Like OPA, reject default values that are not constants (references, calls, variables) when the policy is parsed, and reject multiple default rules, conflicting rule kinds, a function and a rule with the same name, and a rule path that overlaps another rule or a package when the policy is prepared.
-- *(interpreter)* [**breaking**] A rule or function whose path conflicts with base data reports a conflict error, as in the RVM, instead of letting the data win. The conflict is reported when the rule is evaluated, not when the policy is loaded as in OPA. The RVM now also reports base data at the path of a function.
+- *(interpreter)* [**breaking**] A rule or function whose path conflicts with base data reports a conflict error, as in the RVM, instead of letting the data win. The conflict is reported when the rule is evaluated, not when the policy is loaded as in OPA. The RVM now also reports base data at the path of a function when the function is called or its path is read.
+- *(rvm)* Bump the program serialization format to v7, which records functions in the rule tree. Version 6 programs still load.
 
 ### Fixed
 

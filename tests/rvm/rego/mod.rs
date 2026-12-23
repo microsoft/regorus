@@ -437,6 +437,10 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let mut engine = Engine::new();
         engine.set_rego_v0(case.rego_v0 == Some(true));
+        // The interpreter is strict unless the case sets the strictness for both engines.
+        if let Some(strict) = case.strict_builtin_errors {
+            engine.set_strict_builtin_errors(strict);
+        }
         let mut parse_error = None;
         for (idx, module) in case.modules.iter().enumerate() {
             if let Err(error) = engine.add_policy(format!("rego_{idx}"), module.clone()) {
@@ -1594,6 +1598,42 @@ fn registered_host_await_vm_reuses_after_instruction_limit() -> Result<()> {
         vm.execution_state(),
         ExecutionState::Completed { result } if result == &Value::from("host-response")
     ));
+
+    Ok(())
+}
+
+// Defaults are folded into the program at compile time, independently of the
+// base data present then: the program may run against other data.
+#[test]
+fn default_folding_ignores_compile_time_base_data() -> Result<()> {
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "test.rego".to_string(),
+        "package test\ndefault p := 7\ndefault q := 8\nq := 1 if input.x\ndefault s.t := 9\n"
+            .to_string(),
+    )?;
+    engine.add_data(Value::from_json_str(
+        r#"{"test": {"p": 5, "q": 5, "s": {"t": 5}}}"#,
+    )?)?;
+    let data = engine.get_data();
+
+    for (entrypoint, value) in [("data.test.p", 7), ("data.test.q", 8), ("data.test.s.t", 9)] {
+        let compiled = engine.compile_with_entrypoint(&entrypoint.into())?;
+        let program = Compiler::compile_from_policy(&compiled, &[entrypoint])?;
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = RegoVM::new();
+            vm.load_program(program.clone());
+            vm.set_execution_mode(mode);
+            let error = vm.set_data(data.clone()).unwrap_err().to_string();
+            assert!(error.contains("Conflict: rule defines path"), "{error}");
+            vm.set_data(Value::new_object())?;
+            assert_eq!(
+                vm.execute_entry_point_by_name(entrypoint)?,
+                Value::from(value),
+                "{entrypoint} {mode:?}"
+            );
+        }
+    }
 
     Ok(())
 }

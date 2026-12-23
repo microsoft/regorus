@@ -8,6 +8,20 @@ use super::execution_model::ExecutionMode;
 use super::machine::RegoVM;
 
 impl RegoVM {
+    /// Base data at the path of a function conflicts with it. This is checked
+    /// when the function is called or its path is read, not in `set_data`.
+    pub(super) fn check_function_data_conflict(&self, rule_index: usize) -> Result<()> {
+        let Some(path) = self.function_paths.get(&rule_index) else {
+            return Ok(());
+        };
+        crate::rvm::program::Program::check_function_data_conflict(path, &self.data).map_err(
+            |message| VmError::RuleDataConflict {
+                message,
+                pc: self.pc,
+            },
+        )
+    }
+
     pub(super) fn execute_function_call(&mut self, params_index: u16) -> Result<()> {
         let params = self
             .program
@@ -39,6 +53,8 @@ impl RegoVM {
                 return Ok(());
             }
         }
+
+        self.check_function_data_conflict(usize::from(params.func_rule_index))?;
 
         let call_result = match self.execution_mode {
             ExecutionMode::RunToCompletion => {

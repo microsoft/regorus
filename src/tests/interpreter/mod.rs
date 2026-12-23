@@ -254,6 +254,68 @@ fn rule_data_conflict_is_reported_when_the_rule_is_evaluated() {
     );
 }
 
+// The conflict must not be discarded like other errors, also in non-strict mode.
+// Only the given rule is evaluated so that the conflict is reached through `with`
+// or a default function. The RVM supports neither.
+#[test]
+fn rule_data_conflict_is_not_discarded_by_with_or_default_functions() {
+    let policies = [
+        (
+            "p := 1\nf(x) := x\nr := x if { x := f(1) with f as p }\n",
+            r#"{"test": {"p": 5}}"#,
+        ),
+        (
+            "default f(_) := 0\ng(x) := f(x)\ng(_) := true\nr := g(0)\n",
+            r#"{"test": {"f": 1}}"#,
+        ),
+        ("default f(_) := 0\nr := f(0)\n", r#"{"test": {"f": 1}}"#),
+    ];
+    for (policy, data) in policies {
+        for strict in [true, false] {
+            let mut engine = Engine::new();
+            engine.set_strict_builtin_errors(strict);
+            engine
+                .add_policy("test.rego".to_string(), format!("package test\n{policy}"))
+                .unwrap();
+            engine
+                .add_data(Value::from_json_str(data).unwrap())
+                .unwrap();
+            let error = engine.eval_rule("data.test.r".to_string()).unwrap_err();
+            assert!(
+                error.to_string().contains("Conflict: rule defines path"),
+                "{policy} strict={strict}: {error}"
+            );
+        }
+    }
+}
+
+// Functions are checked once per evaluation; data added later must be checked again.
+#[test]
+fn function_data_conflict_is_checked_after_data_changes() {
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "test.rego".to_string(),
+            "package test\nf(x) := x\nr := f(1)\n".to_string(),
+        )
+        .unwrap();
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"g": 1}}"#).unwrap())
+        .unwrap();
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string()).unwrap(),
+        Value::from(1)
+    );
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"f": 1}}"#).unwrap())
+        .unwrap();
+    let error = engine.eval_rule("data.test.r".to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("Conflict: rule defines path"),
+        "{error}"
+    );
+}
+
 mod timer_test_support {
     use super::{ExecutionTimerTestConfig, TimeSourceTestConfig};
     #[cfg(any(test, not(feature = "std")))]

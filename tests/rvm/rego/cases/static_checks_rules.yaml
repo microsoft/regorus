@@ -140,6 +140,63 @@ cases:
     query: data.test.p
     want_error: rule data.test.p conflicts with [data.test.p.a]
 
+  # OPA v1.2.0 accepts the next layouts but cannot evaluate them; newer OPA
+  # versions reject them.
+  - note: partial_set_with_set_of_sets
+    modules:
+      - |
+        package test
+        p contains 1
+        p[k] contains 2 if k := "a"
+        z := 1
+    query: data.test.z
+    want_error: conflicting rules data.test.p found
+
+  - note: set_of_sets_with_partial_set
+    modules:
+      - |
+        package test
+        p[k] contains 2 if k := "a"
+        p contains 1
+        z := 1
+    query: data.test.z
+    want_error: conflicting rules data.test.p found
+
+  - note: partial_set_with_set_of_sets_across_modules
+    modules:
+      - |
+        package test
+        p contains 1
+      - |
+        package test
+        p[k] contains 2 if k := "a"
+        z := 1
+    query: data.test.z
+    want_error: conflicting rules data.test.p found
+
+  - note: nested_partial_set_with_set_of_sets
+    modules:
+      - |
+        package test
+        p.q contains 1
+        p.q[k] contains 2 if k := "a"
+        z := 1
+    query: data.test.z
+    want_error: conflicting rules data.test.p.q found
+
+  - note: v0_partial_set_with_set_of_sets
+    rego_v0: true
+    modules:
+      - |
+        package test
+        import future.keywords.contains
+        import future.keywords.if
+        p contains 1
+        p[k] contains 2 if k := "a"
+        z = 1
+    query: data.test.z
+    want_error: conflicting rules data.test.p found
+
   - note: function_and_rule
     modules:
       - |
@@ -487,6 +544,15 @@ cases:
         p.q contains 2
         p.r := 1
     query: data.test.p.q
+    want_result: {"set!": [1, 2]}
+
+  - note: partial_sets_with_and_without_body
+    modules:
+      - |
+        package test
+        p contains 1
+        p contains x if x := 2
+    query: data.test.p
     want_result: {"set!": [1, 2]}
 
   - note: else_chains
