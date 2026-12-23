@@ -48,7 +48,7 @@ cases:
       value: 7
       function: 9
       hoisted: [false, false]
-      some: [true, true]
+      some: []
       restored: [false, false]
       nested: [[false, 2], [false, 3], [false, 2], [false, 3]]
       original: false

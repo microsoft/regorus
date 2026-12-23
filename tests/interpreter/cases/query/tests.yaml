@@ -24,3 +24,95 @@ cases:
     modules: []
     query: "1 == 2; 1 == 1"
     no_result: true
+
+  - note: multi-expression query whose first expression is false
+    input: {n: 3}
+    modules: []
+    query: "input.n == 5; qout := 1"
+    no_result: true
+
+  - note: multi-expression query whose first expression is true
+    input: {n: 5}
+    modules: []
+    query: "input.n == 5; qout := 1"
+    want_result: {qout: 1}
+
+  - note: multi-expression query with a failing middle expression
+    modules: []
+    query: "x := 1; 1 == 2; y := 2"
+    no_result: true
+
+  - note: failing negation followed by an expression
+    modules: []
+    query: "not true; x := 1"
+    no_result: true
+
+  - note: succeeding negation followed by an expression
+    modules: []
+    query: "not false; x := 1"
+    want_result: {x: 1}
+
+  - note: failing negation as the only expression
+    modules: []
+    query: "not true"
+    no_result: true
+
+  - note: failing every followed by an expression
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 2 }; y := 1"
+    no_result: true
+
+  - note: succeeding every followed by an expression
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 1 }; y := 1"
+    want_result: {y: 1}
+
+  - note: failing every as the only expression
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 2 }"
+    no_result: true
+
+  - note: some-in followed by a filter
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; x == 2"
+    want_result: {x: 2}
+
+  - note: bindings of nested loops
+    data: {a: [1, 2], b: ["x"]}
+    modules: []
+    query: "data.a[i] = x; data.b[j] = y"
+    want_result:
+      many!:
+        - {i: 0, j: 0, x: 1, y: "x"}
+        - {i: 1, j: 0, x: 2, y: "x"}
+
+  - note: bindings of a variable assigned before a loop
+    data: {a: [1, 2]}
+    modules: []
+    query: "k := 7; data.a[i] = x"
+    want_result:
+      many!:
+        - {i: 0, k: 7, x: 1}
+        - {i: 1, k: 7, x: 2}
+
+  - note: bindings of nested some-in loops
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; some y in [3]"
+    want_result:
+      many!:
+        - {x: 1, y: 3}
+        - {x: 2, y: 3}
+
+  - note: expressions of nested some-in loops
+    modules: []
+    rego_v0: false
+    query: "some _ in [1, 2]; some _ in [3]"
+    want_result:
+      many!:
+        - [true, true]
+        - [true, true]

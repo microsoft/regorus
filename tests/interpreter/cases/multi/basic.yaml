@@ -30,3 +30,33 @@ cases:
         b: 1
       b:
         c: 1
+
+  - note: package-query-rule-reads-later-module
+    data: {}
+    modules:
+      - |
+        package test
+        x = 1
+      - |
+        package test
+        a = b
+      - |
+        package test
+        default b = -6
+    query: data.test
+    want_result: {a: -6, b: -6, x: 1}
+
+  - note: package-query-ref-head-prefix-split-across-modules
+    data: {}
+    modules:
+      - |
+        package test
+        a.b.c = 1
+      - |
+        package test
+        y = a.b
+      - |
+        package test
+        a.b.d = 2
+    query: data.test
+    want_result: {a: {b: {c: 1, d: 2}}, y: {c: 1, d: 2}}

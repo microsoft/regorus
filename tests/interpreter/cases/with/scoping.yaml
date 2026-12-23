@@ -1,0 +1,214 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: with-on-some-in-does-not-apply-to-later-statements
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in [1] with input.flag as true; input.flag]
+    query: data.t.r
+    want_result: []
+
+  - note: with-on-some-in-later-statement-sees-original-input
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in [1] with input.flag as true; input.flag]
+    input: {flag: 1}
+    query: data.t.r
+    want_result: [1]
+
+  - note: with-on-some-in-applies-to-its-collection
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := [x | some x in input.xs with input.xs as [1, 2]]
+    query: data.t.r
+    want_result: [1, 2]
+
+  - note: with-function-replacement-conflict-is-reported
+    modules:
+      - |
+        package t
+        import rego.v1
+        cf := 1 if true
+        cf := 2 if true
+        fx(_) := 0
+        hcall := fx(1)
+        v := y if { y := hcall with fx as cf }
+    query: data.t.v
+    error: conflicts
+
+  - note: with-function-replacement-undefined
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(_) := 0
+        hcall := fx(1)
+        v := y if { y := hcall with fx as input.missing }
+    input: {}
+    query: data.t.v
+    no_result: true
+
+  - note: with-function-replacement-function
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(_) := 0
+        gx(_) := 5
+        hcall := fx(1)
+        v := y if { y := hcall with fx as gx }
+    query: data.t.v
+    want_result: 5
+
+  - note: with-full-path-target-replaces-short-name-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+        v := y if { y := hcall with data.t.fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-replaces-full-path-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := data.t.fx(1)
+        v := y if { y := hcall with fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-replaces-short-name-call
+    modules:
+      - |
+        package t
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+        v := y if { y := hcall with fx as 7 }
+    query: data.t.v
+    want_result: 7
+
+  - note: with-short-target-names-the-function-of-its-own-package
+    modules:
+      - |
+        package lib
+        import rego.v1
+        fx(a) := "real"
+        hcall := fx(1)
+      - |
+        package t
+        import rego.v1
+        import data.lib
+        fx(a) := "local"
+        v := y if { y := data.lib.hcall with data.lib.fx as 7 }
+        w := y if { y := data.lib.hcall with fx as 8 }
+    query: data.t
+    want_result: {v: 7, w: "real"}
+
+  - note: not-with-undefined-operand-OPA-INCOMPATIBLE
+    # Like `not` without `with`: OPA v1.2.0 hoists the undefined operand out of
+    # the negation (open-policy-agent/opa#8387), so `p` is undefined there.
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x == 1
+        p if not f(input.m) with input.z as "x"
+        q if not f(input.m)
+    input: {}
+    query: data.t
+    want_result: {p: true, q: true}
+
+  - note: not-with-supplies-operand
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x == 1
+        p if not f(input.m) with input.m as 1
+        q if not f(input.m) with input.m as 2
+    input: {}
+    query: data.t
+    want_result: {q: true}
+
+  - note: with-imported-function-replaced-by-default-only-function
+    modules:
+      - |
+        package real
+        import rego.v1
+        double(x) := 2 * x
+      - |
+        package mock
+        import rego.v1
+        default repl(_) := 99
+      - |
+        package rules
+        import rego.v1
+        import data.mock
+        main := y if {
+          y := data.real.double(1) with data.real.double as mock.repl
+        }
+    query: data.rules.main
+    want_result: 99
+
+  - note: with-replaces-default-only-function
+    modules:
+      - |
+        package lib
+        import rego.v1
+        default dfl(_) := 1
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+        main := y if { y := lib.dfl("a") with lib.dfl as 7 }
+    query: data.rules.main
+    want_result: 7
+
+  - note: with-replaces-function-with-default
+    modules:
+      - |
+        package lib
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := x if x == "a"
+      - |
+        package rules
+        import rego.v1
+        import data.lib
+        main := y if { y := lib.dfl("a") with lib.dfl as 7 }
+    query: data.rules.main
+    want_result: 7
+
+  - note: with-replacement-import-alias-before-local-function
+    modules:
+      - |
+        package real
+        import rego.v1
+        double(x) := 2 * x
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package rules
+        import rego.v1
+        import data.other as repl
+        repl.fake(x) := x
+        main := y if {
+          y := data.real.double(5) with data.real.double as repl.fake
+        }
+    query: data.rules.main
+    want_result: 1005

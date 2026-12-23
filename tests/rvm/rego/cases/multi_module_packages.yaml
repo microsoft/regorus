@@ -1,0 +1,66 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: function_definitions_across_modules
+    modules:
+      - |
+        package ex
+        multi(1, x) := x
+      - |
+        package ex
+        multi(2, x) := y if { y := x + 1 }
+        r := [multi(1, 5), multi(2, 2)]
+    query: data.ex.r
+    want_result: [5, 3]
+
+  - note: function_definition_uses_imports_of_its_module
+    modules:
+      - |
+        package ex
+        multi(1, x) := x
+      - |
+        package ex
+        import data.lib.k
+        multi(2, x) := y if { y := x + k }
+        r := [multi(1, 5), multi(2, 2)]
+      - |
+        package lib
+        k := 10
+    query: data.ex.r
+    want_result: [5, 12]
+
+  - note: package_rule_reads_rule_of_later_module
+    modules:
+      - |
+        package test
+        x := 1
+      - |
+        package test
+        a := b
+      - |
+        package test
+        b := 2
+      - |
+        package q
+        all := data.test
+    query: data.q.all
+    want_result: {a: 2, b: 2, x: 1}
+
+  - note: package_rule_reads_default_of_later_module
+    rego_v0: true
+    modules:
+      - |
+        package test
+        x = 1
+      - |
+        package test
+        a = b
+      - |
+        package test
+        default b = -6
+      - |
+        package q
+        all = data.test
+    query: data.q.all
+    want_result: {a: -6, b: -6, x: 1}

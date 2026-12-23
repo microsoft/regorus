@@ -308,3 +308,54 @@ cases:
     query: data.test.result
     want_result:
       - [1, 2]
+
+  - note: comprehension_in_rule_head_ref
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := "hv"
+        r := [[k, v] | some k, v in out]
+    input: {s: [1, 2]}
+    query: data.t.r
+    want_result: [[[1, 2], "hv"]]
+
+  - note: comprehension_in_rule_head_ref_empty
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := "hv"
+        r := [[k, v] | some k, v in out]
+    input: {s: []}
+    query: data.t.r
+    want_result: [[[], "hv"]]
+
+  - note: comprehension_in_rule_head_ref_uses_body_variable
+    modules:
+      - |
+        package t
+        out[[y | some y in s]] := "a" if s := input.s
+        out[[y | some y in s]] := "b" if s := input.t
+        r := [[k, v] | some k, v in out]
+    input: {s: [1], t: [2]}
+    query: data.t.r
+    want_result: [[[1], "a"], [[2], "b"]]
+
+  - note: comprehension_in_rule_head_ref_body_fails
+    modules:
+      - |
+        package t
+        out[[y | some y in input.s]] := "hv" if input.ok
+        r := [[k, v] | some k, v in out]
+    input: {s: [1], ok: false}
+    query: data.t.r
+    want_result: []
+
+  - note: comprehension_in_partial_set_key
+    modules:
+      - |
+        package t
+        out contains [y | some y in input.s]
+    input: {s: [1, 2]}
+    query: data.t.out
+    want_result:
+      set!: [[1, 2]]

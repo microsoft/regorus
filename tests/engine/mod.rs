@@ -653,16 +653,17 @@ fn dynamic_namespace_with_failure_restores_default_module_context() -> Result<()
     let entrypoint: Rc<str> = "data.framework.result".into();
     let compiled = engine.compile_with_entrypoint(&entrypoint)?;
     let input = Value::from_json_str(r#"{"namespace":"target"}"#)?;
-    assert_eq!(
-        compiled.eval_with_input(input.clone())?,
-        Value::from("fallback")
-    );
+    // The conflict raised while evaluating the replacement is reported.
+    let err = compiled
+        .eval_with_input(input.clone())
+        .expect_err("a conflict in the with replacement must be reported");
+    assert!(err.to_string().contains("conflict"), "{err}");
 
     engine.set_input(input);
-    assert_eq!(
-        engine.eval_rule(entrypoint.to_string())?,
-        Value::from("fallback")
-    );
+    let err = engine
+        .eval_rule(entrypoint.to_string())
+        .expect_err("a conflict in the with replacement must be reported");
+    assert!(err.to_string().contains("conflict"), "{err}");
 
     let followup = engine.eval_query("data.framework.f(7)".to_string(), false)?;
     assert_eq!(

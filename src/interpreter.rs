@@ -138,13 +138,14 @@ struct StatementLoop<'a> {
     key_plan: Option<DestructuringPlan>,
     value_plan: Option<DestructuringPlan>,
     // Hoisted loops introduce a scope and a cached expression value. Some-in
-    // instead backtracks in its existing scope and keeps WITH active over its
-    // continuation. Keep these lifetimes distinct.
+    // instead backtracks in its existing scope. Keep these lifetimes distinct.
     target: Option<ExprRef>,
     previous_loop_value: Option<Value>,
     saved_scope: Option<Scope>,
     query_result: Option<QueryResult>,
-    saved_state: Option<State>,
+    // State with the WITH overrides of a some-in statement, active only while
+    // matching its patterns, not over its continuation.
+    with_state: Option<State>,
     started: bool,
     success: bool,
 }
@@ -291,6 +292,8 @@ struct Context {
     output_expr: Option<ExprRef>,
     value: Value,
     result: Option<QueryResult>,
+    // Index of the first scope of the user query whose results are gathered.
+    query_scope_start: usize,
     results: QueryResults,
     is_compr: bool,
     rule_ref: Option<ExprRef>,
@@ -308,6 +311,7 @@ impl Default for Context {
             output_expr: None,
             value: Value::Undefined,
             result: None,
+            query_scope_start: 0,
             results: QueryResults::default(),
             is_compr: false,
             rule_ref: None,
@@ -1224,16 +1228,12 @@ impl Interpreter {
                     _ => self.eval_expr(expr)?,
                 };
 
-                if let Some(ctx) = self.contexts.last_mut() {
-                    if let Some(result) = &mut ctx.result {
-                        result
-                            .expressions
-                            .push(Self::make_expression_result(span, &Value::Bool(true)));
-                    }
-                }
-
                 // https://github.com/open-policy-agent/opa/issues/1622#issuecomment-520547385
-                matches!(value, Value::Bool(false) | Value::Undefined)
+                let holds = matches!(value, Value::Bool(false) | Value::Undefined);
+                if holds {
+                    self.push_true_expression_result(span);
+                }
+                holds
             }
             Literal::SomeVars { span, vars, .. } => {
                 for var in vars {
@@ -1260,16 +1260,21 @@ impl Interpreter {
                 domain,
                 query,
             } => {
-                if let Some(ctx) = self.contexts.last_mut() {
-                    if let Some(result) = &mut ctx.result {
-                        result
-                            .expressions
-                            .push(Self::make_expression_result(span, &Value::Bool(true)));
-                    }
+                let holds = self.eval_every(span, key, value, domain, query)?;
+                if holds {
+                    self.push_true_expression_result(span);
                 }
-                self.eval_every(span, key, value, domain, query)?
+                holds
             }
         })
+    }
+
+    fn push_true_expression_result(&mut self, span: &Span) {
+        if let Some(result) = self.contexts.last_mut().and_then(|ctx| ctx.result.as_mut()) {
+            result
+                .expressions
+                .push(Self::make_expression_result(span, &Value::Bool(true)));
+        }
     }
 
     fn copy_explicit_data_with_override_markers(
@@ -1419,22 +1424,20 @@ impl Interpreter {
                     }
                     let mut target = format_path_components(&path)?;
 
-                    let mut target_is_function = self.lookup_function_by_name(&target).is_some()
-                        || Self::is_builtin(wm.refr.span(), &target);
+                    // Key user-function overrides by the function's full path, as
+                    // calls look them up, whether either uses a short name.
+                    let target_is_function =
+                        if let Some(function_path) = self.canonical_function_path(&target) {
+                            target = function_path;
+                            true
+                        } else {
+                            Self::is_builtin(wm.refr.span(), &target)
+                        };
 
                     let root = path.first().map(PathComponent::value).unwrap_or_default();
                     if !target_is_function && root != "data" && root != "input" {
                         // target must be a function.
-                        if self.lookup_function_by_name(&target).is_none()
-                            && !Self::is_builtin(wm.refr.span(), &target)
-                        {
-                            // Prefix target with current module path.
-                            target = format!("{}.{}", self.current_module_path, target);
-                            if self.lookup_function_by_name(&target).is_none() {
-                                bail!(wm.refr.span().error("undefined rule"));
-                            }
-                            target_is_function = true;
-                        }
+                        bail!(wm.refr.span().error("undefined rule"));
                     }
 
                     if target_is_function {
@@ -1444,32 +1447,27 @@ impl Interpreter {
                                 // Function replaced by value.
                                 function_overrides.push((target, FunctionModifier::Value(v)));
                             }
-                            _ => {
-                                // Function replaced by another function.
-                                // Lookup by with current module path prefixed.
-                                let mut function_path =
-                                    get_path_string(&wm.r#as, Some(&self.current_module_path))?;
-                                if self.lookup_function_by_name(&function_path).is_none() {
-                                    // Lookup without current module path prefixed.
-                                    function_path = get_path_string(&wm.r#as, None)?;
-                                    if self.lookup_function_by_name(&function_path).is_none() {
-                                        // Resolve an aliased replacement before builtins.
-                                        let resolved = self
-                                            .resolve_fcn_path_through_imports(&function_path)
-                                            .filter(|r| {
-                                                self.compiled_policy.functions.contains_key(r)
-                                            });
-                                        if let Some(resolved) = resolved {
-                                            function_path = resolved;
-                                        } else if !Self::is_builtin(wm.r#as.span(), &function_path)
-                                        {
-                                            // bail!(wm.r#as.span().error("could not evaluate expression"));
-                                            skip_exec = true;
-                                        }
-                                    }
+                            as_result => {
+                                // Function replaced by another function. Like calls,
+                                // resolve a leading import alias first. If the
+                                // replacement names no function, report the error
+                                // its evaluation raised (e.g. a conflict).
+                                let eval_error = as_result.err();
+                                let replacement =
+                                    get_path_string(&wm.r#as, None).ok().and_then(|name| {
+                                        self.resolve_fcn_path_through_imports(&name)
+                                            .or_else(|| self.canonical_function_path(&name))
+                                            .or_else(|| {
+                                                Self::is_builtin(wm.r#as.span(), &name)
+                                                    .then_some(name)
+                                            })
+                                    });
+                                match (replacement, eval_error) {
+                                    (Some(function_path), _) => function_overrides
+                                        .push((target, FunctionModifier::Function(function_path))),
+                                    (None, Some(error)) => return Err(error),
+                                    (None, None) => skip_exec = true,
                                 }
-                                function_overrides
-                                    .push((target, FunctionModifier::Function(function_path)));
                             }
                         }
                     } else {
@@ -1636,6 +1634,11 @@ impl Interpreter {
                 self.restore_state(Some(initial_state.clone()))?;
                 let value = value?;
                 if value == Value::Undefined {
+                    if matches!(stmt.literal, Literal::NotExpr { .. }) {
+                        // Like `not` without `with`, the negated expression
+                        // decides; an undefined operand does not fail it.
+                        break;
+                    }
                     self.clear_query_result();
                     return Ok(false);
                 }
@@ -1703,10 +1706,10 @@ impl Interpreter {
             self.current_scope_mut()?.clone_from(scope);
         } else {
             Self::clear_scope(self.current_scope_mut()?);
-            self.get_current_context_mut()?
-                .result
-                .clone_from(&frame.query_result);
         }
+        self.get_current_context_mut()?
+            .result
+            .clone_from(&frame.query_result);
         Ok(())
     }
 
@@ -1735,23 +1738,52 @@ impl Interpreter {
             if let Some(target) = &frame.target {
                 self.set_loop_var_value(target, value.clone())?;
             }
-            let key_matches = match &frame.key_plan {
-                Some(plan) => self.execute_destructuring_plan(plan, &key)? == Value::Bool(true),
-                None => true,
+            let value_matches = match frame.with_state.take() {
+                Some(with_state) => {
+                    let outer_state = self.take_state();
+                    self.restore_state(Some(with_state))?;
+                    let matches = self.match_statement_iteration(frame, &key, &value);
+                    frame.with_state = Some(self.take_state());
+                    self.restore_state(Some(outer_state))?;
+                    matches?
+                }
+                None => self.match_statement_iteration(frame, &key, &value)?,
             };
-            let value_matches = key_matches
-                && match &frame.value_plan {
-                    Some(plan) => {
-                        self.execute_destructuring_plan(plan, &value)? == Value::Bool(true)
-                    }
-                    None => true,
-                };
             if value_matches {
                 frame.started = true;
                 return Ok(true);
             }
             self.reset_statement_iteration(frame)?;
         }
+    }
+
+    fn match_statement_iteration(
+        &mut self,
+        frame: &StatementLoop<'_>,
+        key: &Value,
+        value: &Value,
+    ) -> Result<bool> {
+        let key_matches = match &frame.key_plan {
+            Some(plan) => self.execute_destructuring_plan(plan, key)? == Value::Bool(true),
+            None => true,
+        };
+        Ok(key_matches
+            && match &frame.value_plan {
+                Some(plan) => self.execute_destructuring_plan(plan, value)? == Value::Bool(true),
+                None => true,
+            })
+    }
+
+    fn take_state(&mut self) -> State {
+        (
+            core::mem::replace(&mut self.with_document, Value::Undefined),
+            core::mem::replace(&mut self.input, Value::Undefined),
+            core::mem::replace(&mut self.data, Value::Undefined),
+            core::mem::take(&mut self.processed),
+            core::mem::replace(&mut self.processed_paths, Value::Undefined),
+            core::mem::take(&mut self.with_functions),
+            core::mem::take(&mut self.rule_values),
+        )
     }
 
     fn finish_statement_loop(&mut self, frame: StatementLoop<'_>) -> Result<()> {
@@ -1773,11 +1805,7 @@ impl Interpreter {
         } else {
             Ok(())
         };
-        let state_result = self.restore_state(frame.saved_state);
-        merge_statement_cleanup(
-            merge_statement_cleanup(scope_result, cache_result),
-            state_result,
-        )
+        merge_statement_cleanup(scope_result, cache_result)
     }
 
     fn finish_statement_loops(
@@ -2078,14 +2106,7 @@ impl Interpreter {
             };
 
             if let Some(mut current_result) = result_opt {
-                if let Some(scope) = self.scopes.last() {
-                    for (name, value) in scope.iter() {
-                        current_result
-                            .bindings
-                            .as_object_mut()?
-                            .insert(Value::String(name.to_string().into()), value.clone());
-                    }
-                }
+                self.add_query_bindings(&mut current_result)?;
                 if current_result.expressions.len() == 1 // Single expression query
                     || current_result // Multi expression query where no value is false
                        .expressions
@@ -2245,6 +2266,7 @@ impl Interpreter {
                     .expressions
                     .push(Self::make_expression_result(&stmt.span, &Value::Bool(true)));
             }
+            let query_result = self.get_current_context()?.result.clone();
             let saved_scope = Some(self.current_scope()?.clone());
             let module_idx = self.current_module_index;
             let Some(BindingPlan::SomeIn {
@@ -2280,15 +2302,20 @@ impl Interpreter {
                 target: None,
                 previous_loop_value: None,
                 saved_scope,
-                query_result: None,
-                saved_state: None,
+                query_result,
+                with_state: None,
                 started: false,
                 success: false,
             })
         })();
         match result {
             Ok(mut frame) => {
-                frame.saved_state = saved_state;
+                // `with` applies to the `some .. in` statement (its collection and
+                // patterns), not to the statements that follow it.
+                if saved_state.is_some() {
+                    frame.with_state = Some(self.take_state());
+                    self.restore_state(saved_state)?;
+                }
                 Ok(Some(frame))
             }
             Err(error) => {
@@ -2298,24 +2325,33 @@ impl Interpreter {
         }
     }
 
-    fn gather_failed_statement_result(&mut self) -> Result<()> {
+    fn gather_failed_statement_result(&mut self, num_stmts: usize) -> Result<()> {
+        // Like OPA, only a single-statement query reports its false value; a
+        // multi-statement query with a failing statement has no results.
+        if num_stmts != 1 {
+            return Ok(());
+        }
         if let Some(mut result) = self.get_current_context()?.result.clone() {
-            if let Some(scope) = self.scopes.last() {
-                for (name, value) in scope {
+            self.add_query_bindings(&mut result)?;
+            if result.expressions.len() == 1 {
+                self.get_current_context_mut()?.results.result.push(result);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind the variables of every scope of the user query, including those of
+    /// enclosing loops, not only the innermost one.
+    fn add_query_bindings(&self, result: &mut QueryResult) -> Result<()> {
+        let start = self.get_current_context()?.query_scope_start;
+        for scope in self.scopes.iter().skip(start) {
+            for (name, value) in scope.iter() {
+                if *value != Value::Undefined {
                     result
                         .bindings
                         .as_object_mut()?
                         .insert(Value::String(name.to_string().into()), value.clone());
                 }
-            }
-            if result.expressions.len() == 1
-                || !result.expressions.is_empty()
-                    && result
-                        .expressions
-                        .iter()
-                        .all(|v| v.value != Value::Undefined && v.value != Value::Bool(false))
-            {
-                self.get_current_context_mut()?.results.result.push(result);
             }
         }
         Ok(())
@@ -2397,7 +2433,7 @@ impl Interpreter {
                             previous_loop_value,
                             saved_scope: None,
                             query_result,
-                            saved_state: None,
+                            with_state: None,
                             started: false,
                             success: false,
                         });
@@ -2414,7 +2450,7 @@ impl Interpreter {
                     } else {
                         success = false;
                         if current.loops.is_none() {
-                            self.gather_failed_statement_result()?;
+                            self.gather_failed_statement_result(stmts.len())?;
                         }
                     }
                     continue;
@@ -2703,6 +2739,18 @@ impl Interpreter {
         }
     }
 
+    /// The `data.`-qualified path of the user function (possibly default-only)
+    /// that `path` names in the current module, e.g. `data.pkg.f` for `f`.
+    fn canonical_function_path(&self, path: &str) -> Option<String> {
+        let path = if path.starts_with("data.") {
+            path.to_owned()
+        } else {
+            format!("{}.{}", self.current_module_path, path)
+        };
+        (self.compiled_policy.functions.contains_key(&path) || self.is_default_function(&path))
+            .then_some(path)
+    }
+
     /// Look up the import of the current module with the given alias, e.g.
     /// the `data.a.b` import expression for `b` after `import data.a.b`.
     fn lookup_import(&self, alias: &str) -> Option<&Ref<Expr>> {
@@ -2977,7 +3025,15 @@ impl Interpreter {
         let orig_fcn_path = fcn_path.clone();
 
         let mut with_functions_saved = None;
-        let selected_fcn_path = match self.with_functions.get(&orig_fcn_path) {
+        let override_key = if self.with_functions.is_empty() {
+            None
+        } else {
+            self.canonical_function_path(&orig_fcn_path)
+        };
+        let selected_fcn_path = match self
+            .with_functions
+            .get(override_key.as_ref().unwrap_or(&orig_fcn_path))
+        {
             Some(FunctionModifier::Function(p)) => {
                 let p = p.clone();
                 with_functions_saved = Some(self.with_functions.clone());
@@ -3069,6 +3125,14 @@ impl Interpreter {
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
         'outer: for fcn_rule in fcns {
+            // Definitions of a function may be spread across modules of its
+            // package; each must run in the module that declares it.
+            let fcn_module = match &fcn_module {
+                Some(module) if fcn_rule.span().source != module.package.span.source => {
+                    Some(self.get_rule_module(&fcn_rule)?)
+                }
+                _ => fcn_module.clone(),
+            };
             let (args, output_expr, bodies) = match fcn_rule.as_ref() {
                 Rule::Spec {
                     head: RuleHead::Func { args, assign, .. },
@@ -3343,6 +3407,7 @@ impl Interpreter {
 
     fn ensure_module_evaluated(&mut self, path: &[String]) -> Result<()> {
         self.check_execution_time()?;
+        let mut evaluated_packages: Vec<Vec<String>> = Vec::new();
         for module in self.compiled_policy.modules.clone().iter().cloned() {
             if Some(&module) == self.module.as_ref() {
                 // Prevent cyclic evaluation.
@@ -3413,8 +3478,19 @@ impl Interpreter {
                 })();
                 self.set_current_module(prev_module)?;
                 default_result?;
-                self.mark_processed(&module_value_components)?;
+                evaluated_packages.push(
+                    module_value_components
+                        .iter()
+                        .map(|component| (*component).to_string())
+                        .collect::<Vec<_>>(),
+                );
             }
+        }
+
+        // Mark packages processed only after all of their modules have been
+        // evaluated; otherwise rules of later modules would read partial data.
+        for package in &evaluated_packages {
+            self.mark_processed(&package.iter().map(String::as_str).collect::<Vec<_>>())?;
         }
 
         Ok(())
@@ -4505,6 +4581,7 @@ impl Interpreter {
             value: Value::new_set(),
             // Request that results be gathered.
             result: Some(QueryResult::default()),
+            query_scope_start: self.scopes.len(),
             ..Context::default()
         });
 
@@ -5121,11 +5198,11 @@ mod continuation_tests {
         Scope, StatementLoop, StatementPosition,
     };
     use crate::{LimitError, Rc, Value};
-    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::format;
     use anyhow::{anyhow, ensure, Result};
 
-    fn missing_scope_frame(input: bool) -> StatementLoop<'static> {
+    // A some-in frame restores its scope in place; a hoisted loop frame pops it.
+    fn missing_scope_frame(saved_scope: Option<Scope>) -> StatementLoop<'static> {
         StatementLoop {
             position: StatementPosition {
                 stmts: &[],
@@ -5137,17 +5214,9 @@ mod continuation_tests {
             value_plan: None,
             target: None,
             previous_loop_value: None,
-            saved_scope: Some(Scope::new()),
+            saved_scope,
             query_result: None,
-            saved_state: Some((
-                Value::new_object(),
-                input.into(),
-                Value::new_object(),
-                BTreeSet::new(),
-                Value::new_object(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-            )),
+            with_state: None,
             started: true,
             success: false,
         }
@@ -5159,7 +5228,10 @@ mod continuation_tests {
         interpreter.scopes.clear();
         let error = interpreter
             .finish_statement_loops(
-                alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
+                alloc::vec![
+                    missing_scope_frame(None),
+                    missing_scope_frame(Some(Scope::new()))
+                ],
                 Err(NativeEvaluationDepthExceeded.into()),
             )
             .err()
@@ -5167,20 +5239,24 @@ mod continuation_tests {
         ensure!(error
             .downcast_ref::<NativeEvaluationDepthExceeded>()
             .is_some());
+        // The outer frame is unwound after the inner frame's failure.
         ensure!(format!("{error:#}").contains("no active scope"));
-        ensure!(interpreter.input == Value::Bool(false));
+        ensure!(format!("{error:#}").contains("no statement loop scope to restore"));
 
         // An independent cleanup failure is still an error on a successful
-        // evaluation path, and must not prevent the outer WITH restoration.
+        // evaluation path, and must not prevent the outer frame's cleanup.
         let cleanup_error = interpreter
             .finish_statement_loops(
-                alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
+                alloc::vec![
+                    missing_scope_frame(None),
+                    missing_scope_frame(Some(Scope::new()))
+                ],
                 Ok(true),
             )
             .err()
             .ok_or_else(|| anyhow!("successful evaluation must not hide cleanup failures"))?;
         ensure!(format!("{cleanup_error:#}").contains("no active scope"));
-        ensure!(interpreter.input == Value::Bool(false));
+        ensure!(format!("{cleanup_error:#}").contains("no statement loop scope to restore"));
         Ok(())
     }
 

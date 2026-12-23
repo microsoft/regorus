@@ -378,6 +378,10 @@ impl Analyzer {
                     }
                     RuleHead::Func { .. } => false,
                 };
+                let head_refr = match head {
+                    RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. } => Some(refr),
+                    RuleHead::Func { .. } => None,
+                };
                 for (idx, b) in bodies.iter().enumerate() {
                     let use_head_output = idx == 0 || (is_partial && b.assign.is_none());
                     let (body_key, body_value) = if use_head_output {
@@ -385,11 +389,20 @@ impl Analyzer {
                     } else {
                         (None, b.assign.as_ref().map(|assign| assign.value.clone()))
                     };
-                    self.analyze_query(body_key, body_value, &b.query, Scope::default())?;
+                    self.analyze_rule_query(
+                        head_refr,
+                        body_key,
+                        body_value,
+                        &b.query,
+                        Scope::default(),
+                    )?;
                 }
 
                 if bodies.is_empty() {
                     let mut scope = Scope::default();
+                    if let Some(refr) = head_refr {
+                        self.analyze_value_expr(refr, &mut scope)?;
+                    }
                     if let Some(key) = key {
                         self.analyze_value_expr(&key, &mut scope)?;
                     }
@@ -919,6 +932,20 @@ impl Analyzer {
         key: Option<Ref<Expr>>,
         value: Option<Ref<Expr>>,
         query: &Ref<Query>,
+        scope: Scope,
+    ) -> Result<()> {
+        self.analyze_rule_query(None, key, value, query, scope)
+    }
+
+    /// Analyze a query; for a rule body, `head_refr` is the rule's head ref,
+    /// whose comprehensions (e.g. `out[[y | ...]]`) are evaluated after the
+    /// body, like its key and value.
+    fn analyze_rule_query(
+        &mut self,
+        head_refr: Option<&Ref<Expr>>,
+        key: Option<Ref<Expr>>,
+        value: Option<Ref<Expr>>,
+        query: &Ref<Query>,
         mut scope: Scope,
     ) -> Result<()> {
         let empty_str = query.span.source_str().clone_empty();
@@ -1165,6 +1192,9 @@ impl Analyzer {
         };
 
         // Output expressions are evaluated after the query body.
+        if let Some(refr) = head_refr {
+            self.analyze_output_expr(refr, &mut scope)?;
+        }
         if let Some(key) = &key {
             self.analyze_output_expr(key, &mut scope)?;
         }

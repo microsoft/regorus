@@ -290,11 +290,14 @@ fn interpreter_function_with_replacements_keep_function_and_type_error_semantics
                 strict,
                 Value::Null,
             );
-            assert_eq!(
-                engine.eval_rule("data.test.p".into()).unwrap(),
-                expected,
-                "{strict}: {replacement}"
-            );
+            let result = engine.eval_rule("data.test.p".into());
+            if strict && replacement == "invalid" {
+                // Like OPA, a strict builtin error in the replacement is reported.
+                let error = result.expect_err("strict replacement error must be reported");
+                assert!(error.to_string().contains("upper"), "{error}");
+            } else {
+                assert_eq!(result.unwrap(), expected, "{strict}: {replacement}");
+            }
         }
     }
 }

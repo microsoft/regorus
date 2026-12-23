@@ -396,7 +396,7 @@ fn continuation_with_lifetimes() {
         let input = Value::from_json_str(r#"{"flag":false,"items":[0]}"#).unwrap();
         for (rule, expected) in [
             ("hoisted", "[false,false]"),
-            ("some_override", "[true,true]"),
+            ("some_override", "[]"),
             ("restored", "[false,false]"),
             ("nested", "[[false,2],[false,3],[false,2],[false,3]]"),
         ] {
