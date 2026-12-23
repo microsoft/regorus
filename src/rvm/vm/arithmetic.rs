@@ -17,8 +17,6 @@ impl RegoVM {
     pub(super) fn add_values(&self, a: &Value, b: &Value) -> Result<Value> {
         match (a, b) {
             (&Value::Number(ref x), &Value::Number(ref y)) => Ok(Value::from(x.add(y)?)),
-            // Like other builtins, operand type errors are undefined unless strict.
-            _ if !self.strict_builtin_errors => Ok(Value::Undefined),
             _ => Err(VmError::InvalidAddition {
                 left: a.clone().into(),
                 right: b.clone().into(),
@@ -34,8 +32,6 @@ impl RegoVM {
             (&Value::Set(ref left), &Value::Set(ref right)) => {
                 Ok(Value::from(left.difference(right)))
             }
-            // Like other builtins, operand type errors are undefined unless strict.
-            _ if !self.strict_builtin_errors => Ok(Value::Undefined),
             _ => Err(VmError::InvalidSubtraction {
                 left: a.clone().into(),
                 right: b.clone().into(),
@@ -48,8 +44,6 @@ impl RegoVM {
     pub(super) fn mul_values(&self, a: &Value, b: &Value) -> Result<Value> {
         match (a, b) {
             (&Value::Number(ref x), &Value::Number(ref y)) => Ok(Value::from(x.mul(y)?)),
-            // Like other builtins, operand type errors are undefined unless strict.
-            _ if !self.strict_builtin_errors => Ok(Value::Undefined),
             _ => Err(VmError::InvalidMultiplication {
                 left: a.clone().into(),
                 right: b.clone().into(),
@@ -75,8 +69,6 @@ impl RegoVM {
 
                 Ok(Value::from(x.clone().divide(y)?))
             }
-            // Like other builtins, operand type errors are undefined unless strict.
-            _ if !self.strict_builtin_errors => Ok(Value::Undefined),
             _ => Err(VmError::InvalidDivision {
                 left: a.clone().into(),
                 right: b.clone().into(),
@@ -101,9 +93,6 @@ impl RegoVM {
                 }
 
                 if !x.is_integer() || !y.is_integer() {
-                    if !self.strict_builtin_errors {
-                        return Ok(Value::Undefined);
-                    }
                     return Err(VmError::ModuloOnFloat {
                         left: a.clone().into(),
                         right: b.clone().into(),
@@ -113,8 +102,6 @@ impl RegoVM {
 
                 Ok(Value::from(x.clone().modulo(y)?))
             }
-            // Like other builtins, operand type errors are undefined unless strict.
-            _ if !self.strict_builtin_errors => Ok(Value::Undefined),
             _ => Err(VmError::InvalidModulo {
                 left: a.clone().into(),
                 right: b.clone().into(),
@@ -128,6 +115,30 @@ impl RegoVM {
             Value::Bool(b) => Some(b),
             Value::Null if !self.strict_builtin_errors => Some(true),
             _ => None,
+        }
+    }
+
+    /// Rego treats arithmetic operand errors like other builtin errors:
+    /// undefined unless strict. Other languages (Azure Policy) keep them as errors.
+    pub(super) const fn suppresses_arithmetic_error(&self, error: &VmError) -> bool {
+        !self.strict_builtin_errors
+            && self.undefined_on_arithmetic_error
+            && matches!(
+                *error,
+                VmError::InvalidAddition { .. }
+                    | VmError::InvalidSubtraction { .. }
+                    | VmError::InvalidMultiplication { .. }
+                    | VmError::InvalidDivision { .. }
+                    | VmError::InvalidModulo { .. }
+                    | VmError::ModuloOnFloat { .. }
+                    | VmError::ArithmeticError { .. }
+            )
+    }
+
+    pub(super) fn finish_arithmetic(&self, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(ref error) if self.suppresses_arithmetic_error(error) => Ok(Value::Undefined),
+            other => other,
         }
     }
 }

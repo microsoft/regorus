@@ -1,0 +1,25 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# yaml.is_valid returns false for non-strings (requires the yaml feature).
+
+cases:
+  - note: yaml_is_valid_non_string
+    modules:
+      - |
+        package test
+        r := [yaml.is_valid(input.n), yaml.is_valid(input.b), yaml.is_valid(input.z),
+              yaml.is_valid(input.a), yaml.is_valid(input.o), yaml.is_valid("a: 1"), yaml.is_valid("a: [")]
+    input: {"n": 5, "b": true, "z": null, "a": [1], "o": {}}
+    query: data.test.r
+    want_result: [false, false, false, false, false, true, false]
+
+  - note: yaml_is_valid_non_string_strict
+    modules:
+      - |
+        package test
+        r := [yaml.is_valid(input.n), yaml.is_valid(input.o), yaml.is_valid("a: 1")]
+    input: {"n": 5, "o": {}}
+    query: data.test.r
+    strict_builtin_errors: true
+    want_result: [false, false, true]

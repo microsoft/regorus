@@ -26,26 +26,6 @@ cases:
     strict_builtin_errors: true
     want_result: [false, false, false, true]
 
-  - note: yaml_is_valid_non_string
-    modules:
-      - |
-        package test
-        r := [yaml.is_valid(input.n), yaml.is_valid(input.b), yaml.is_valid(input.z),
-              yaml.is_valid(input.a), yaml.is_valid(input.o), yaml.is_valid("a: 1"), yaml.is_valid("a: [")]
-    input: {"n": 5, "b": true, "z": null, "a": [1], "o": {}}
-    query: data.test.r
-    want_result: [false, false, false, false, false, true, false]
-
-  - note: yaml_is_valid_non_string_strict
-    modules:
-      - |
-        package test
-        r := [yaml.is_valid(input.n), yaml.is_valid(input.o), yaml.is_valid("a: 1")]
-    input: {"n": 5, "o": {}}
-    query: data.test.r
-    strict_builtin_errors: true
-    want_result: [false, false, true]
-
   - note: is_valid_not_non_string
     modules:
       - |
@@ -247,3 +227,56 @@ cases:
     query: data.test.r
     strict_builtin_errors: false
     want_result: [2, 3]
+
+  - note: operator_type_error_unused_assignment
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if {
+          x := input.v + 1
+        }
+    input: {"v": "bad"}
+    query: data.test.allow
+    strict_builtin_errors: false
+    want_result: false
+
+  - note: assignment_of_undefined_fails_body
+    modules:
+      - |
+        package test
+        default r := "d"
+        r := 1 if {
+          _ := input.missing
+        }
+    input: {}
+    query: data.test.r
+    want_result: "d"
+
+  - note: destructuring_assignment_of_missing_key_fails_body
+    modules:
+      - |
+        package test
+        default r := "d"
+        r := x if {
+          {"a": x} := input.o
+        }
+    input: {"o": {"b": 1}}
+    query: data.test.r
+    want_result: "d"
+
+  # OPA computes 1e300 % 7 = 6 with arbitrary-precision floats; regorus numbers
+  # cannot, so the non-strict result is undefined rather than an error.
+  - note: modulo_of_large_float_is_undefined
+    modules:
+      - |
+        package test
+        r contains y if {
+          some x in input.xs
+          y := x % 7
+        }
+    input: {"xs": [1e300, 10]}
+    query: data.test.r
+    strict_builtin_errors: false
+    want_result:
+      set!: [3]

@@ -21,6 +21,31 @@ cases:
     want_result: "#undefined"
     want_error_strict: "Cannot add"
 
+  - note: arithmetic_add_string_to_int_azure_policy
+    description: Azure Policy keeps arithmetic type errors as errors in non-strict mode
+    metadata_language: "azure_policy"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_error: "Cannot add"
+
+  - note: arithmetic_mod_on_float_azure_policy
+    description: Azure Policy keeps modulo on floats as an error in non-strict mode
+    metadata_language: "azure_policy"
+    literals:
+      - 5.5
+      - 2
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Mod { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_error: "modulo on floating-point number"
   - note: arithmetic_mul_bool_by_int
     description: Multiplying boolean by int should error
     example_rego: "true * 5"

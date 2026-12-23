@@ -825,7 +825,10 @@ impl RegoVM {
     pub(super) fn explain_arithmetic(&mut self, name: &str, result: &Result<Value>) {
         let (message, raised) = match *result {
             Err(ref error) if self.is_fatal_vm_error(error) => return,
-            Err(ref error) => (arithmetic_message(error), true),
+            Err(ref error) => (
+                arithmetic_message(error),
+                !self.suppresses_arithmetic_error(error),
+            ),
             Ok(Value::Undefined) if name == "div" => ("divide by zero".into(), false),
             Ok(Value::Undefined) if name == "rem" => ("modulo by zero".into(), false),
             Ok(_) => return,

@@ -221,6 +221,11 @@ pub struct RegoVM {
     /// `false`).  Automatically set from `program.metadata.language`.
     pub(super) virtual_element_on_non_collection: bool,
 
+    /// When `true`, non-strict arithmetic operand errors are undefined, as in
+    /// Rego. Azure Policy keeps them as errors.  Automatically set from
+    /// `program.metadata.language`.
+    pub(super) undefined_on_arithmetic_error: bool,
+
     /// Cached `Value` representation of `program.metadata`, computed once in
     /// `load_program()` and reused by `LoadMetadata` instructions.
     pub(super) metadata_value: Value,
@@ -325,6 +330,7 @@ impl RegoVM {
             dummy_exprs: Vec::new(),
             cached_builtin_args: Vec::new(),
             virtual_element_on_non_collection: false,
+            undefined_on_arithmetic_error: true,
             metadata_value: Value::Undefined,
             #[cfg(feature = "explanations")]
             explain: super::explain::ExplainHooks::default(),
@@ -380,6 +386,7 @@ impl RegoVM {
         // Azure Policy: loop over non-collection iterates a virtual Null element
         // (instead of vacuously succeeding over an empty collection).
         self.virtual_element_on_non_collection = program.metadata.language == "azure_policy";
+        self.undefined_on_arithmetic_error = program.metadata.language != "azure_policy";
 
         // Cache the metadata as a Value for LoadMetadata instructions
         self.metadata_value = program.metadata.to_value();

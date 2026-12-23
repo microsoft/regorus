@@ -107,7 +107,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
     let cases = [
         (
             "allow if { _v := input.u }",
-            "a value that depends on unknown input is not checked",
+            "`Guard` reads a value that depends on unknown input",
         ),
         // The supplied part of `input.user` is incomplete.
         (
@@ -581,9 +581,14 @@ fn entry_points_returning_an_unknown_rule_kind_are_rejected() -> anyhow::Result<
 fn fatal_errors_are_not_unsupported() -> anyhow::Result<()> {
     let run = |rego: &str, unknown: &UnknownPath, max_instructions: Option<usize>| {
         let mut vm = vm(rego)?;
-        vm.set_input(Value::from_json_str(
-            r#"{"k": 1, "a": 1e308, "p": "([a-z]{1,64}){1,64}"}"#,
-        )?);
+        // `input.u` is unknown only under the `input` root; under `context`
+        // it is an ordinary input value that `_u := input.u` requires.
+        let input = if unknown.root == UnknownRoot::Input {
+            r#"{"k": 1, "a": 1e308, "p": "([a-z]{1,64}){1,64}"}"#
+        } else {
+            r#"{"k": 1, "u": 0, "a": 1e308, "p": "([a-z]{1,64}){1,64}"}"#
+        };
+        vm.set_input(Value::from_json_str(input)?);
         if let Some(max) = max_instructions {
             vm.set_max_instructions(max);
         }
@@ -597,10 +602,19 @@ fn fatal_errors_are_not_unsupported() -> anyhow::Result<()> {
     let regex = "package test\nallow if { _u := input.u; regex.match(input.p, \"test\") }";
     let overflow = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
     // Nothing is flagged with an unknown under `context`, so those cases
-    // only check that the error isn't lost; the unchecked unknown read under
-    // `input` must not turn a later fatal error into Unsupported.
+    // only check that the error isn't lost.
     let context_u = UnknownPath::new(UnknownRoot::Context, [PathSegment::Key("u".into())]);
-    for unknown in [context_u, UnknownPath::input_keys(["u"])] {
+    // Under `input`, `_u := input.u` checks that the unknown is defined, which
+    // is unsupported and stops the body before the later fatal error.
+    let result = run(looping, &UnknownPath::input_keys(["u"]), Some(1000))?;
+    assert!(
+        matches!(&result, Ok(r) if r.status == ResidualStatus::Unsupported
+            && r.warnings.len() == 1
+            && r.warnings[0].contains("`Guard` reads a value that depends on unknown input")),
+        "{result:?}"
+    );
+    {
+        let unknown = context_u;
         let result = run(looping, &unknown, Some(1000))?;
         assert!(
             matches!(

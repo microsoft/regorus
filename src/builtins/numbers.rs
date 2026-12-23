@@ -61,7 +61,11 @@ pub fn arithmetic_operation(
             }
             bail!(span.error("modulo on floating-point number"))
         }
-        ArithOp::Mod => v1.modulo(&v2)?,
+        ArithOp::Mod => match v1.modulo(&v2) {
+            Ok(v) => v,
+            Err(_) if !strict => return Ok(Value::Undefined),
+            Err(e) => return Err(e),
+        },
     }))
 }
 
