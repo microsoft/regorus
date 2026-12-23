@@ -34,9 +34,9 @@ limits; they are not a guarantee for arbitrary native stack sizes.
 
 ```ebnf
 
-module           ::= package  imports rule*
+module           ::= package ( import | rule )*
 package          ::= 'package' path-ref
-imports          ::= ( 'import' path-ref ( 'as' var )? )*
+import           ::= 'import' path-ref ( 'as' var )?
 path-ref         ::= path-ref NO_WS '.' NO_WS IDENT
                  | path-ref NO_WS '[' STRING ']'
                  | IDENT
@@ -52,7 +52,7 @@ rule-head        ::= func-rule
 func-rule        ::= rule-ref '(' term ( ',' term )* ','? ')' rule-assign?
 contains-rule    ::=  rule-ref 'contains' or-expr
 object-rule      ::= rule-ref NO_WS '[' membership-expr ']' rule-assign
-set-rule         ::= rule-ref NO_WS '[' membership-expr ']'
+set-rule         ::= rule-ref NO_WS '[' membership-expr ']'   /* Rego v0 only */
 compr-rule       ::= rule-ref rule-assign?
 rule-ref         ::= rule-ref NO_WS  '.' NO_WS var
                  | path-ref NO_WS '[' membership-expr ']'
@@ -152,8 +152,12 @@ Below is the RailRoad Diagram for the grammar.
 ![module](diagram/module.svg)
 
 ```
-module   ::= package imports rule*
+module   ::= package ( import | rule )*
 ```
+
+Imports may appear before or after rules, as in OPA. Modules that declare
+`__target__` must still place their imports before it. An `import rego.v1`
+applies to the whole module, including rules that precede it.
 
 **package:**
 
@@ -167,13 +171,21 @@ referenced by:
 
 * module
 
-**imports:**
+**import:**
 
-![imports](diagram/imports.svg)
+![import](diagram/imports.svg)
 
 ```
-imports  ::= ( 'import' path-ref ( 'as' var )? )*
+import   ::= 'import' path-ref ( 'as' var )?
 ```
+
+The path must start with `data`, `input`, `future` or `rego`. The only valid
+`rego` import is `rego.v1`, and the only valid `future` imports are
+`future.keywords` and `future.keywords.<kw>` where `<kw>` is one of
+`contains`, `every`, `if` or `in`; these imports cannot be aliased and do not
+bind a name. In Rego v1, two imports must not bind the same name, whether the
+name comes from `as` or from the last path component (for example
+`import data.foo` and `import data.bar as foo`).
 
 referenced by:
 
@@ -226,7 +238,7 @@ while parser and compiler APIs return an error.
 referenced by:
 
 * call-expr
-* imports
+* import
 * package
 * rule-ref
 * with-modifiers
@@ -296,6 +308,10 @@ func-rule
          ::= rule-ref '(' term ( ',' term )* ','? ')' rule-assign?
 ```
 
+Function arguments, including variables nested in array or object argument
+patterns, cannot be named `input` or `data`. The same applies to default
+function arguments.
+
 referenced by:
 
 * rule-head
@@ -333,6 +349,12 @@ referenced by:
 ```
 set-rule ::= rule-ref NO_WS '[' membership-expr ']'
 ```
+
+Rego v0 only. Rego v1 requires `contains` for partial set rules
+(`q contains x`), so a bare `q[x]` without a body or assignment is rejected.
+In v0, a `set-rule` without a body ends at the end of its line, so a following
+line starting with a keyword such as `default` or `import` begins a new
+statement.
 
 referenced by:
 
@@ -1010,7 +1032,7 @@ var      ::= IDENT
 referenced by:
 
 * every
-* imports
+* import
 * ref-dot
 * rule-ref
 * scalar-or-var

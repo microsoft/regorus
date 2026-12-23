@@ -296,3 +296,95 @@ cases:
         result := lib.a(7)
     query: data.rules.result
     want_error: "Unknown function"
+  - note: import_after_rules
+    modules:
+      - |
+        package lib
+        value := 2
+      - |
+        package rules
+        p := lib.value + 1
+        import data.lib
+    query: data.rules.p
+    want_result: 3
+  - note: v0_future_keyword_import_after_rules
+    rego_v0: true
+    modules:
+      - |
+        package rules
+        p[x] { x := 1 }
+        import future.keywords.if
+        q if { p[1] }
+    query: data.rules.q
+    want_result: true
+  - note: rego_v1_import_does_not_bind_v1
+    input: {"xs": [10, 20]}
+    modules:
+      - |
+        package rules
+        import rego.v1
+        p contains v1 if { input.xs[v1] == 20 }
+    query: data.rules.p
+    want_result:
+      set!: [1]
+  - note: future_keywords_import_does_not_bind_keywords
+    input: {"xs": [10, 20]}
+    modules:
+      - |
+        package rules
+        import future.keywords
+        p contains keywords if { input.xs[keywords] == 20 }
+    query: data.rules.p
+    want_result:
+      set!: [1]
+  - note: import_data_is_redundant
+    modules:
+      - |
+        package lib
+        value := 2
+      - |
+        package rules
+        import data
+        p := data.lib.value
+    query: data.rules.p
+    want_result: 2
+  - note: v0_escaped_future_keyword_import
+    rego_v0: true
+    modules:
+      - |
+        package rules
+        import future.keywords["i\u0066"]
+        p if { true }
+    query: data.rules.p
+    want_result: true
+  - note: v0_escaped_rego_v1_import
+    rego_v0: true
+    modules:
+      - |
+        package rules
+        import rego["v\u0031"]
+        p contains 1 if { true }
+    query: data.rules.p
+    want_result:
+      set!: [1]
+  - note: escaped_import_binds_decoded_name
+    modules:
+      - |
+        package bar
+        foo := 1
+      - |
+        package rules
+        import data.bar["f\u006fo"]
+        p := foo
+        q if { foo == 1; p == 1 }
+    query: data.rules.q
+    want_result: true
+  - note: escaped_import_with_distinct_name
+    modules:
+      - |
+        package rules
+        import data.foo
+        import data.bar["f\u006fx"]
+        p := 1
+    query: data.rules.p
+    want_result: 1

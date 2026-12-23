@@ -4772,6 +4772,10 @@ impl Interpreter {
         for module in self.compiled_policy.modules.clone().iter() {
             let module_path = get_path_string(&module.package.refr, Some("data"))?;
             for import in &module.imports {
+                // `future.keywords` and `rego.v1` imports do not bind a name.
+                if matches!(get_root_var(&import.refr)?.text(), "future" | "rego") {
+                    continue;
+                }
                 let target = match &import.r#as {
                     Some(s) => s.text().to_string(),
                     _ => match import.refr.as_ref() {
@@ -4780,15 +4784,15 @@ impl Interpreter {
                             Expr::String { value, .. } => value.as_string()?.as_ref().to_string(),
                             _ => String::new(),
                         },
-                        Expr::Var { span: v, .. } if v.text() == "input" => {
-                            // Warn redundant import of input. Ignore it.
+                        Expr::Var { span: v, .. } if matches!(v.text(), "input" | "data") => {
+                            // Warn redundant import of input or data. Ignore it.
                             #[cfg(feature = "std")]
                             std::eprintln!(
                                 "{}",
-                                import
-                                    .refr
-                                    .span()
-                                    .message("warning", "redundant import of `input`")
+                                import.refr.span().message(
+                                    "warning",
+                                    &format!("redundant import of `{}`", v.text())
+                                )
                             );
                             continue;
                         }

@@ -51,3 +51,41 @@ cases:
         answer := [false | true]
     query: data.probe.answer
     want_result: [false]
+
+  - note: parser-lookahead/paren-on-new-line-starts-a-new-literal
+    input: {"a": 5}
+    modules:
+      - |
+        package probe
+        p if {
+          x := input.a
+          (x + 1) > 2
+        }
+    query: data.probe.p
+    want_result: true
+
+  - note: parser-lookahead/paren-on-new-line-after-rule-ref
+    modules:
+      - |
+        package probe
+        f := 7
+        p if {
+          x := f
+          (x + 1) == 8
+        }
+    query: data.probe.p
+    want_result: true
+
+  - note: parser-lookahead/call-arguments-may-span-lines
+    modules:
+      - |
+        package probe
+        f(a, b) := a + b
+        p := y if {
+          y := f(
+            1,
+            2
+          )
+        }
+    query: data.probe.p
+    want_result: 3

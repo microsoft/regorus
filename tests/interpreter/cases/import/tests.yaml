@@ -668,3 +668,115 @@ cases:
         }
     query: data.rules.main
     want_result: 2
+  - note: v1 import alias shadows implicit import name
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.foo
+        import data.bar as foo
+    query: data.test
+    error: import shadows following import defined earlier
+  - note: v1 implicit import names shadow each other
+    modules:
+      - |
+        package test
+        import rego.v1
+        import input.foo
+        import data.bar.foo
+    query: data.test
+    error: import shadows following import defined earlier
+  - note: v1 import after rules shadows earlier import
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.foo
+        p := 1
+        import data.bar.foo
+    query: data.test
+    error: import shadows following import defined earlier
+  - note: v1 import shadows name of rego.v1 import
+    modules:
+      - |
+        package test
+        import data.x.v1
+        import rego.v1
+    query: data.test
+    error: import shadows following import defined earlier
+  - note: v0 import alias may shadow implicit import name
+    data: {"foo": "FOO", "bar": "BAR"}
+    modules:
+      - |
+        package test
+        import data.foo
+        import data.bar as foo
+        p := foo
+    query: data.test.p
+    want_result: "BAR"
+  - note: invalid rego import
+    modules:
+      - |
+        package test
+        import rego.foo
+    query: data.test
+    error: "invalid import `rego.foo`, must be `rego.v1`"
+  - note: rego import without version
+    modules:
+      - |
+        package test
+        import rego
+    query: data.test
+    error: "invalid import `rego`, must be `rego.v1`"
+  - note: rego.v1 import with extra component
+    modules:
+      - |
+        package test
+        import rego.v1.x
+    query: data.test
+    error: "invalid import `rego.v1.x`, must be `rego.v1`"
+  - note: unknown future keyword import
+    modules:
+      - |
+        package test
+        import future.keywords.xyz
+    query: data.test
+    error: invalid future keyword
+  - note: unknown escaped future keyword import
+    modules:
+      - |
+        package test
+        import future.keywords["i\u0067"]
+    query: data.test
+    error: invalid future keyword
+  - note: v1 escaped import name shadows import
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.foo
+        import data.bar["f\u006fo"]
+    query: data.test
+    error: import shadows following import defined earlier
+  - note: rego.v1 import after rules applies to whole module
+    modules:
+      - |
+        package test
+        p[x] { x := 1 }
+        import rego.v1
+    query: data.test
+    error: "`if` keyword is required before rule body"
+  - note: rego.v1 import after rules valid in v0 and v1
+    modules:
+      - |
+        package test
+        p := 1
+        import rego.v1
+        q if { "x" in {"x"} }
+        r contains 1 if true
+    query: data.test
+    want_result:
+      p: 1
+      q: true
+      r:
+        set!: [1]

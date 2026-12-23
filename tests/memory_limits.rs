@@ -84,7 +84,10 @@ struct LimitGuard {
 impl LimitGuard {
     fn lock() -> Self {
         let mutex = LIMIT_LOCK.get_or_init(|| Mutex::new(()));
-        let guard = mutex.lock().expect("limit mutex poisoned");
+        // A failed test must not poison the lock for every later test.
+        let guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Start with no global limit while the caller prepares state.
         set_global_memory_limit(None);
         Self { _guard: guard }
@@ -248,7 +251,12 @@ fn scalar_set_membership_preserves_results_under_memory_limits() {
                     Value::from("missing"),
                     Value::Undefined,
                 ] {
-                    let expected = collection.as_set().unwrap().contains(&needle);
+                    // Membership of an undefined value is undefined.
+                    let expected = if needle == Value::Undefined {
+                        Value::Undefined
+                    } else {
+                        Value::Bool(collection.as_set().unwrap().contains(&needle))
+                    };
                     let mut vm = comparison_vm(mode, false, 2);
                     vm.set_input(collection.clone());
                     vm.set_data(needle).unwrap();
@@ -271,7 +279,7 @@ fn scalar_set_membership_preserves_results_under_memory_limits() {
                         vm.execute()
                     };
                     guard.disable_limit();
-                    assert_eq!(result.unwrap(), Value::Bool(expected));
+                    assert_eq!(result.unwrap(), expected);
                 }
             }
         }
@@ -888,6 +896,45 @@ fn interpreter_compile_checks_memory_before_publishing_cow_clone() {
         engine
             .eval_rule(entrypoint.to_string())
             .expect("engine remains usable after failed recompilation"),
+    );
+}
+
+#[test]
+fn late_rego_v1_import_reparse_releases_first_pass() {
+    let mut guard = LimitGuard::lock();
+    let rules: String = (0..4000)
+        .map(|i| format!("rule_{i} := {{\"index\": {i}, \"values\": [{i}, \"value_{i}\"]}}\n"))
+        .collect();
+
+    // Memory held by a module parsed in a single pass.
+    regorus::flush_thread_memory_counters();
+    let before = global_allocation_stats_snapshot().allocated as u64;
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "early.rego".to_string(),
+            format!("package limit\nimport rego.v1\n{rules}"),
+        )
+        .expect("add module with early rego.v1 import");
+    regorus::flush_thread_memory_counters();
+    let single_pass = (global_allocation_stats_snapshot().allocated as u64).saturating_sub(before);
+    drop(engine);
+
+    // A late `import rego.v1` in v0 mode reparses the module; the discarded
+    // first pass must not stay alive during the reparse.
+    let late = format!("package limit\n{rules}import rego.v1\n");
+    let mut engine = Engine::new();
+    engine.set_rego_v0(true);
+    regorus::flush_thread_memory_counters();
+    guard.set_with_additional_budget(single_pass.saturating_add(single_pass / 2));
+    let result = engine.add_policy("late.rego".to_string(), late);
+    guard.disable_limit();
+    result.expect("reparse fits in the budget of a single pass");
+    assert_eq!(
+        engine
+            .eval_rule("data.limit.rule_3999".to_string())
+            .expect("evaluate reparsed module")["index"],
+        Value::from(3999)
     );
 }
 
