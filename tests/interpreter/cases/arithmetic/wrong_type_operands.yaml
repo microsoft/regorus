@@ -1,0 +1,387 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Wrong-type operands, interpreter-only cases (expected values from OPA v1.2.0).
+# Strict mode (the default here) turns operator type errors into errors that
+# propagate out of every enclosing construct; non-strict mode makes them
+# undefined. `with` and default functions are not compiled by the RVM, so
+# those interactions are covered here rather than in
+# tests/rvm/rego/cases/wrong_type_operands_interactions.yaml.
+cases:
+  - note: strict-add-string
+    modules: ["package test\nimport rego.v1\nr := input.s + 1"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-sub-null-left
+    modules: ["package test\nimport rego.v1\nr := input.z - 1"]
+    input: {"z": null}
+    query: data.test.r
+    error: "`sub` expects numeric argument"
+
+  - note: strict-mul-bool-right
+    modules: ["package test\nimport rego.v1\nr := 2 * input.b"]
+    input: {"b": true}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-div-array
+    modules: ["package test\nimport rego.v1\nr := input.a / 2"]
+    input: {"a": [1]}
+    query: data.test.r
+    error: "`div` expects numeric argument"
+
+  - note: strict-mod-object
+    modules: ["package test\nimport rego.v1\nr := 5 % input.o"]
+    input: {"o": {"a": 1}}
+    query: data.test.r
+    error: "expects numeric argument"
+
+  - note: strict-add-sets
+    modules: ["package test\nimport rego.v1\nvals := {\"set\": {1}, \"num\": 1}\nr := vals[input.k] + vals[input.k]"]
+    input: {"k": "set"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-union-number
+    modules: ["package test\nimport rego.v1\nr := {1} | input.n"]
+    input: {"n": 2}
+    query: data.test.r
+    error: "expects set argument"
+
+  - note: strict-intersection-string-left
+    modules: ["package test\nimport rego.v1\nr := input.s & {1}"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "expects set argument"
+
+  - note: strict-set-minus-number
+    modules: ["package test\nimport rego.v1\nr := {1} - input.n"]
+    input: {"n": 2}
+    query: data.test.r
+    error: "expects set argument"
+
+  - note: strict-number-minus-set
+    modules: ["package test\nimport rego.v1\nr := input.n - {1}"]
+    input: {"n": 2}
+    query: data.test.r
+    error: "expects set argument"
+
+  - note: strict-array-minus-array
+    modules: ["package test\nimport rego.v1\nr := input.a - input.a"]
+    input: {"a": [1]}
+    query: data.test.r
+    error: "`sub` expects numeric argument"
+
+  - note: strict-division-by-zero
+    modules: ["package test\nimport rego.v1\nr := 1 / input.z"]
+    input: {"z": 0}
+    query: data.test.r
+    error: "divide by zero"
+
+  - note: strict-modulo-by-zero
+    modules: ["package test\nimport rego.v1\nr := 1 % input.z"]
+    input: {"z": 0}
+    query: data.test.r
+    error: "modulo by zero"
+
+  - note: strict-modulo-float
+    modules: ["package test\nimport rego.v1\nr := input.f % 2"]
+    input: {"f": 1.5}
+    query: data.test.r
+    error: "modulo on floating-point number"
+
+  - note: strict-error-inside-not
+    modules: ["package test\nimport rego.v1\nr if not input.s + 1"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-set-op-error-inside-not
+    modules: ["package test\nimport rego.v1\nr if not input.n | {1}"]
+    input: {"n": 1}
+    query: data.test.r
+    error: "expects set argument"
+
+  - note: strict-error-beats-default
+    modules:
+      - |
+        package test
+        import rego.v1
+        default r := 0
+        r := input.s * 2
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-error-through-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        r := f(input.s)
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-beats-default-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 0
+        f(x) := x + 1
+        r := f(input.s)
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-through-rule-chain
+    modules:
+      - |
+        package test
+        import rego.v1
+        a := input.s - 1
+        b := a * 2
+        r := count([1 | b])
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`sub` expects numeric argument"
+
+  - note: strict-error-in-comprehension
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := [y | some x in input.xs; y := x + 1]
+    input: {"xs": [1, "x", 2]}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-in-partial-set
+    modules:
+      - |
+        package test
+        import rego.v1
+        r contains y if {
+          some x in input.xs
+          y := x * 2
+        }
+    input: {"xs": [1, "x"]}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-error-in-else
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1 if {
+          input.n > 10
+        } else := input.s + 1
+    input: {"n": 1, "s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-in-every
+    modules:
+      - |
+        package test
+        import rego.v1
+        default r := false
+        r if every x in input.xs { x + 1 > 0 }
+    input: {"xs": [1, "x"]}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-with-modifier
+    modules:
+      - |
+        package test
+        import rego.v1
+        q := input.s % 2
+        r := x if {
+          x := q with input as {"s": "x"}
+        }
+    query: data.test.r
+    error: "expects numeric argument"
+
+  - note: strict-error-v0
+    modules:
+      - |
+        package test
+        r[y] {
+          y := input.xs[_] + 1
+        }
+    input: {"xs": [1, "a"]}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-comparisons-never-error
+    modules:
+      - |
+        package test
+        import rego.v1
+        vals := {"null": null, "bool": true, "num": 2, "str": "s", "arr": [1], "obj": {"a": 1}, "set": {1}}
+        r[k] := [v < 1, v >= "s", v == {1}, v != null] if some k, v in vals
+    query: data.test.r
+    want_result:
+      "null": [true, false, false, false]
+      bool: [true, false, false, true]
+      num: [false, false, false, true]
+      str: [false, true, false, true]
+      arr: [false, true, false, true]
+      obj: [false, true, false, true]
+      set: [false, true, true, true]
+
+  - note: strict-undefined-operands-are-not-errors
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := [count([1 | input.missing + 1]), count([1 | x := {1} | input.missing]), count([1 | input.missing < 1])]
+    input: {}
+    query: data.test.r
+    want_result: [0, 0, 0]
+
+  - note: strict-error-across-modules
+    modules:
+      - |
+        package lib
+        import rego.v1
+        val := input.s + 1
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        default r := "d"
+        r := lib.val
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-in-ref-head-rule
+    modules:
+      - |
+        package test
+        import rego.v1
+        a.b.c := input.s + 1
+        a.b.d := 1
+    input: {"s": "x"}
+    query: data.test.a
+    error: "`add` expects numeric argument"
+
+  - note: strict-same-kind-strings
+    modules: ["package test\nimport rego.v1\nr := input.s + input.s"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-chained-operators
+    modules: ["package test\nimport rego.v1\nr := 1 + input.n * input.s"]
+    input: {"n": 1, "s": "x"}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-error-in-object-comprehension-key
+    modules: ["package test\nimport rego.v1\nr := {(x + 1): x | some x in input.xs}"]
+    input: {"xs": [1, "a"]}
+    query: data.test.r
+    error: "`add` expects numeric argument"
+
+  - note: strict-error-beats-function-else
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := y if {
+          y := x * 2
+        } else := "fallback"
+        r := f(input.s)
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-error-in-unification
+    modules: ["package test\nimport rego.v1\nr if { [a, b] = [1, input.s - 1]; a == b }"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`sub` expects numeric argument"
+
+  - note: strict-error-in-function-argument
+    modules: ["package test\nimport rego.v1\nf(_) := 1\nr := f(input.s * 2)"]
+    input: {"s": "x"}
+    query: data.test.r
+    error: "`mul` expects numeric argument"
+
+  - note: strict-some-in-non-collection-is-not-an-error
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := [[x | some x in input.s], [[k, v] | some k, v in input.n], count([1 | every x in input.z { x }])]
+    input: {"s": "abc", "n": 5, "z": null}
+    query: data.test.r
+    want_result: [[], [], 0]
+
+  - note: wrong-type-with-modifier
+    modules:
+      - |
+        package test
+        import rego.v1
+        default q := "default"
+        q := input.s + 1
+        r := [a, b] if {
+          a := q with input as {"s": "x"}
+          b := q with input as {"s": 1}
+        }
+    query: data.test.r
+    strict: false
+    want_result: ["default", 2]
+
+  - note: colon-assign-undefined-with-modifier
+    modules:
+      - |
+        package test
+        import rego.v1
+        default q := "d"
+        q := 1 if {
+          _ := input.v
+        }
+        r := [a, b, c] if {
+          a := q
+          b := q with input as {"v": 0}
+          c := q with input.v as false
+        }
+    input: {}
+    query: data.test.r
+    strict: false
+    want_result: ["d", 1, 1]
+
+  - note: wrong-type-default-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 0
+        f(x) := x - 1
+        r := [f(5), f("a"), f([1]), f({1})]
+    query: data.test.r
+    strict: false
+    want_result: [4, 0, 0, 0]
+
+  - note: colon-assign-undefined-default-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := "default"
+        f(x) := "set" if {
+          _ := x.v
+        }
+        r := [f({}), f({"v": 1}), f(1)]
+    query: data.test.r
+    strict: false
+    want_result: ["default", "set", "default"]

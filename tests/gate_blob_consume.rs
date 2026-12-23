@@ -370,3 +370,123 @@ fn resaved_legacy_programs_still_need_recompilation() {
         DeserializationResult::Partial(_)
     ));
 }
+
+#[test]
+fn legacy_flag_survives_cross_format_resaves() {
+    let mut blob = sample();
+    blob[4..8].copy_from_slice(&6u32.to_le_bytes());
+    let DeserializationResult::Partial(legacy) = consume(&blob).expect("version 6") else {
+        panic!("version 6 must load as Partial");
+    };
+
+    // Binary v6 -> JSON -> JSON load -> binary.
+    let json = legacy.serialize_json().expect("json");
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        doc["metadata"]["serialization_version"],
+        Program::SERIALIZATION_VERSION
+    );
+    assert_eq!(doc["metadata"]["needs_recompilation"], true);
+    let from_json = Program::deserialize_json(&json).expect("re-saved json");
+    assert!(from_json.needs_recompilation());
+    assert!(matches!(
+        consume(&from_json.serialize_binary().unwrap()).expect("json -> binary"),
+        DeserializationResult::Partial(_)
+    ));
+
+    // Unversioned JSON -> JSON -> JSON load.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&sample_program().serialize_json().expect("json")).unwrap();
+    doc["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("serialization_version");
+    let unversioned = Program::deserialize_json(&doc.to_string()).expect("unversioned");
+    let again = Program::deserialize_json(&unversioned.serialize_json().unwrap()).unwrap();
+    assert!(again.needs_recompilation());
+}
+
+#[test]
+fn json_programs_with_older_or_malformed_versions_need_recompilation() {
+    let json = sample_program().serialize_json().expect("json");
+    for version in [
+        serde_json::json!(0),
+        serde_json::json!(6),
+        serde_json::json!("7"),
+        serde_json::Value::Null,
+    ] {
+        let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        doc["metadata"]["serialization_version"] = version.clone();
+        let program = Program::deserialize_json(&doc.to_string())
+            .unwrap_or_else(|e| panic!("version {version} must load: {e}"));
+        assert!(
+            program.needs_recompilation(),
+            "version {version} must need recompilation"
+        );
+    }
+}
+
+#[test]
+fn legacy_compiled_programs_keep_what_recompilation_needs() {
+    let entry_point = "data.test.r";
+    for (rego_v0, policy) in [
+        (
+            false,
+            "package test\ndefault r := \"d\"\nr := 1 if {\n  _ := input.missing\n}\n",
+        ),
+        (
+            true,
+            "package test\ndefault r = \"d\"\nr = 1 {\n  _ := input.missing\n}\n",
+        ),
+    ] {
+        let mut engine = Engine::new();
+        engine.set_rego_v0(rego_v0);
+        engine
+            .add_policy("legacy.rego".to_string(), policy.to_string())
+            .unwrap();
+        let compiled = engine
+            .compile_with_entrypoint(&Rc::from(entry_point))
+            .unwrap();
+        let program = Compiler::compile_from_policy(&compiled, &[entry_point]).unwrap();
+
+        let mut blob = program.serialize_binary().unwrap();
+        blob[4..8].copy_from_slice(&6u32.to_le_bytes());
+        let DeserializationResult::Partial(legacy) = consume(&blob).expect("version 6") else {
+            panic!("a version 6 compiled program must load as Partial");
+        };
+        assert!(legacy.needs_recompilation);
+        assert_eq!(legacy.rego_v0, rego_v0);
+        assert_eq!(legacy.entry_points, program.entry_points);
+        assert_eq!(legacy.sources.len(), program.sources.len());
+        for (kept, original) in legacy.sources.iter().zip(program.sources.iter()) {
+            assert_eq!(kept.name, original.name);
+            assert_eq!(kept.content, original.content);
+        }
+
+        // Recompiling from the retained sources gives a current program in which
+        // `_ := <undefined>` fails the body.
+        let mut engine = Engine::new();
+        engine.set_rego_v0(legacy.rego_v0);
+        for source in &legacy.sources {
+            engine
+                .add_policy(source.name.clone(), source.content.clone())
+                .unwrap();
+        }
+        let compiled = engine
+            .compile_with_entrypoint(&Rc::from(entry_point))
+            .unwrap();
+        let recompiled = Compiler::compile_from_policy(&compiled, &[entry_point]).unwrap();
+        let DeserializationResult::Complete(current) =
+            consume(&recompiled.serialize_binary().unwrap()).unwrap()
+        else {
+            panic!("a recompiled program must load as Complete");
+        };
+        let mut vm = RegoVM::new();
+        vm.load_program(std::sync::Arc::new(current));
+        vm.set_input(Value::from_json_str("{}").unwrap());
+        assert_eq!(
+            vm.execute_entry_point_by_name(entry_point).unwrap(),
+            Value::from_json_str("\"d\"").unwrap()
+        );
+    }
+}
