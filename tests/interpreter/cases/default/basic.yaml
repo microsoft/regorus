@@ -395,3 +395,13 @@ cases:
         default a = [5 | x]
     query: data.t.a
     want_result: [5]
+
+  - note: default-only-function-call-arity-mismatch
+    modules:
+      - |
+        package t
+        import rego.v1
+        default g(_, _) := 99
+        p := y if { y := g(1) }
+    query: data.t.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"

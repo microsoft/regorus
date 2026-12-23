@@ -566,3 +566,254 @@ cases:
         r { not u == true with input.x as 1 }
     query: data.test.r
     want_result: true
+
+  - note: with-builtin-replacement-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := 2 if x == "z"
+        p1 := y if { y := dfl("a") with dfl as upper }
+        p2 := y if { y := dfl("z") with dfl as upper }
+        p3 := y if { y := dfl("a") with dfl as json.marshal }
+        p4 := y if { y := data.test.dfl("a") with data.test.dfl as upper }
+        p5 := y if { y := dfl("a") }
+    query: data.test
+    want_result: {p1: "A", p2: "Z", p3: "\"a\"", p4: "A", p5: 1}
+
+  - note: with-builtin-replacement-error-does-not-fall-back-to-default
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        p := y if { y := dfl(1) with dfl as upper }
+    query: data.test.p
+    error: "`upper` expects string argument"
+
+  - note: with-function-replacement-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        dfl(x) := 2 if x == "z"
+        g(x) := 5 if x == "b"
+        p1 := y if { y := dfl("a") with dfl as g }
+        p2 := y if { y := dfl("b") with dfl as g }
+        p3 := y if { y := dfl("z") with dfl as g }
+        p4 := y if { y := data.test.dfl("a") with dfl as g }
+        p5 := y if { y := dfl("a") with data.test.dfl as g }
+        p6 := y if { y := dfl("a") with dfl as data.test.g }
+        p7 := y if { y := dfl("a") with dfl as 42 }
+    query: data.test
+    want_result: {p2: 5, p7: 42}
+
+  - note: with-replacement-uses-its-own-defaults
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        default dfl(_) := 1
+        g(x) := 5 if x == "b"
+        default h(_) := 7
+        h(x) := 8 if x == "b"
+        default k(_) := 9
+        p1 := y if { y := dfl("a") with dfl as h }
+        p2 := y if { y := dfl("b") with dfl as h }
+        p3 := y if { y := dfl("a") with dfl as k }
+        p4 := y if { y := g("a") with g as dfl }
+        p5 := y if { y := dfl("a") with dfl as lib.dl }
+        p6 := y if { y := dfl("a") with dfl as lib.g }
+        p7 := y if { y := upper("a") with upper as g }
+        p8 := y if { y := upper("a") with upper as k }
+      - |
+        package lib
+        import rego.v1
+        g(x) := 6 if x == "b"
+        default dl(_) := 11
+    query: data.test
+    want_result: {p1: 7, p2: 8, p3: 9, p4: 1, p5: 11, p8: 9}
+
+  - note: with-replacement-ignores-defaults-of-replaced-function-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default dfl(_) = 1
+        g(x) = 5 { x == "b" }
+        p1 = y { y := dfl("a") with dfl as g }
+        p2 = y { y := dfl("a") with dfl as upper }
+        p3 = y { y := dfl("b") with dfl as g }
+    query: data.test
+    want_result: {p2: "A", p3: 5}
+
+  - note: with-replacement-in-query-ignores-defaults-of-replaced-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        default dfl(_) := 1
+        g(x) := 5 if x == "b"
+    query: "x := data.test.dfl(\"a\") with data.test.dfl as upper; y := [z | z := data.test.dfl(\"a\") with data.test.dfl as data.test.g]"
+    want_result: {x: "A", y: []}
+
+  - note: with-default-only-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_, _) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-default-only-replacement-with-fewer-parameters
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(a, b) := a
+        default g(_) := 99
+        p := y if { y := f(1, 2) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 2, expected 1"
+
+  - note: with-default-and-ordinary-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_, _) := 99
+        g(a, b) := 1 if false
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-ordinary-replacement-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        g(a, b) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-builtin-replaced-by-default-only-function-arity-mismatch
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_, _) := 99
+        p := y if { y := upper("a") with upper as g }
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: with-default-only-replacement-matching-arity
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_) := 99
+        p := y if { y := f(1) with f as g }
+    query: data.test.p
+    want_result: 99
+
+  - note: with-dynamic-ref-replacement-is-a-value
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p1 := y if { y := f(1) with f as repl[input.key].fake }
+        p2 := y if { y := f(1) with f as repl[input.missing].fake }
+        p3 := y if { y := f(1) with f as repl["cfg"].fake }
+        p4 := y if { y := f(1) with f as repl["fake"] }
+        p5 := y if { k := "fake"; y := f(1) with f as repl[k] }
+        p6 := y if { y := f(1) with f as data.lib[input.key].fake }
+        p7 := y if { y := f(1) with f as repl.fake }
+        p8 := y if { y := f(1) with f as repl[input.fk] }
+        p9 := y if { y := f(1) with f as repl.arr[0] }
+        p10 := y if { some k in ["cfg"]; y := f(1) with f as repl[k].fake }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        cfg := {"fake": 7}
+        arr := [3]
+    input: {key: "cfg", fk: "fake"}
+    query: data.test
+    want_result: {p1: 7, p3: 7, p4: 1001, p6: 7, p7: 1001, p9: 3, p10: 7}
+
+  - note: with-dynamic-ref-replacement-error-propagates
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p := y if { y := f(1) with f as repl[input.k].fake }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        bad := {"fake": 1} if true
+        bad := {"fake": 2} if true
+    input: {k: "bad"}
+    query: data.test.p
+    error: "conflicts"
+
+  - note: with-replacement-rooted-at-local-is-a-value
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        import data.other
+        f(x) := x
+        g(x) := 5
+        p1 := y if { repl := {}; y := f(1) with f as repl.fake }
+        p2 := y if { repl := {"fake": 3}; y := f(1) with f as repl.fake }
+        p3 := y if { y := f(1) with f as repl.fake }
+        p4 := y if { other := {}; y := f(1) with f as other.fake }
+        fn(repl) := y if { y := f(1) with f as repl.fake }
+        p5 := fn({})
+        p6 := y if { json := {}; y := f(1) with f as json.marshal }
+        p7 := y if { g := 4; y := f(1) with f as g }
+        p8 := [y | repl := {}; y := f(1) with f as repl.fake]
+        p9 := y if { other := {"fake": 9}; y := f(1) with f as other.fake }
+        p10 := y if { repl := {}; y := f(1) with f as repl.dl }
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+        default dl(_) := 11
+    query: data.test
+    want_result: {p2: 3, p3: 1001, p7: 4, p8: [], p9: 9}
+
+  - note: with-builtin-replaced-by-builtin
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { y := upper("a") with upper as lower }
+        q := y if { y := count([1]) with count as sum }
+    query: data.test
+    want_result: {p: "a", q: 1}
+
+  - note: with-builtin-name-as-data-replacement-is-unsafe
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { y := input.x with input.x as upper }
+    query: data.test.p
+    error: "var upper is unsafe"

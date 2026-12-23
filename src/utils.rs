@@ -192,6 +192,24 @@ pub fn get_path_string(refr: &Expr, document: Option<&str>) -> Result<String> {
 
 pub type FunctionTable = BTreeMap<String, (Vec<Ref<Rule>>, u8, Ref<Module>)>;
 
+/// The path of a ref whose components are all known statically (variables,
+/// fields and string-literal brackets), e.g. `data.a["b"].c`. `None` for a ref
+/// with any other bracket index, such as `a[input.k]` or `a[0]`.
+pub(crate) fn get_static_path_string(refr: &Expr) -> Result<Option<String>> {
+    let mut expression = refr;
+    loop {
+        match expression {
+            Expr::Var { .. } => break,
+            Expr::RefDot { refr, .. } => expression = refr,
+            Expr::RefBrack { refr, index, .. } if matches!(index.as_ref(), Expr::String { .. }) => {
+                expression = refr;
+            }
+            _ => return Ok(None),
+        }
+    }
+    get_path_string(refr, None).map(Some)
+}
+
 fn get_extra_arg_impl(
     expr: &Expr,
     module: Option<&str>,

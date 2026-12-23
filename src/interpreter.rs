@@ -22,7 +22,7 @@ use crate::utils::*;
 #[cfg(not(feature = "std"))]
 use crate::utils::{
     append_path_component, append_path_value_component, format_path_components, format_string_path,
-    get_extra_arg, get_path_string, get_root_var, get_rule_path_components,
+    get_extra_arg, get_path_string, get_root_var, get_rule_path_components, get_static_path_string,
     split_canonical_path_root, FunctionTable, PathComponent,
 };
 use crate::value::*;
@@ -1441,22 +1441,29 @@ impl Interpreter {
                     }
 
                     if target_is_function {
-                        let replacement_name = match get_path_string(&wm.r#as, None) {
-                            Ok(name) => Some(name),
+                        // Only a ref with static components can name a function;
+                        // others (e.g. `x[input.k].f`) are evaluated as values.
+                        let replacement_name = match get_static_path_string(&wm.r#as) {
+                            Ok(name) => name,
                             Err(error) if is_evaluation_limit_error(&error) => return Err(error),
                             Err(_) => None,
+                        };
+                        // A local variable (e.g. one shadowing an import alias)
+                        // at the root of the replacement makes it a value.
+                        let replacement_name = match replacement_name {
+                            Some(name)
+                                if self.lookup_local_var(&get_root_var(&wm.r#as)?).is_none() =>
+                            {
+                                Some(name)
+                            }
+                            _ => None,
                         };
                         // Like calls, a replacement whose leading import alias
                         // names a function refers to it before any value lookup,
                         // even if a rule of this package shares the alias.
-                        let aliased_function = match &replacement_name {
-                            Some(name)
-                                if self.lookup_local_var(&get_root_var(&wm.r#as)?).is_none() =>
-                            {
-                                self.resolve_fcn_path_through_imports(name)
-                            }
-                            _ => None,
-                        };
+                        let aliased_function = replacement_name
+                            .as_ref()
+                            .and_then(|name| self.resolve_fcn_path_through_imports(name));
                         if let Some(function_path) = aliased_function {
                             function_overrides
                                 .push((target, FunctionModifier::Function(function_path)));
@@ -3077,6 +3084,9 @@ impl Interpreter {
 
         let mut extension = None;
         let empty: Vec<Ref<Rule>> = vec![];
+        // The defaults of a function replaced by `with` do not apply; only
+        // those of its replacement do.
+        let replaced = with_functions_saved.is_some();
         let (fcns_rules, fcn_module) = match self.lookup_function_by_name(&selected_fcn_path) {
             Some((fcns, m)) => (fcns, Some(m.clone())),
             _ => {
@@ -3084,10 +3094,11 @@ impl Interpreter {
                     .compiled_policy
                     .default_rules
                     .contains_key(&selected_fcn_path)
-                    || self
-                        .compiled_policy
-                        .default_rules
-                        .contains_key(&get_path_string(fcn, Some(&self.current_module_path))?)
+                    || !replaced
+                        && self
+                            .compiled_policy
+                            .default_rules
+                            .contains_key(&get_path_string(fcn, Some(&self.current_module_path))?)
                 {
                     // process default functions later.
                     (&empty, self.module.clone())
@@ -3311,18 +3322,30 @@ impl Interpreter {
                     .cloned()
                 {
                     Some(rules) => Some(rules),
-                    None => {
+                    None if !replaced => {
                         let alt_fcn_path = get_path_string(fcn, Some(&self.current_module_path))?;
                         self.compiled_policy
                             .default_rules
                             .get(&alt_fcn_path)
                             .cloned()
                     }
+                    None => None,
                 };
 
                 if let Some(rules) = rules {
                     for (rule, _) in rules.iter() {
-                        if let Rule::Default { value, .. } = rule.as_ref() {
+                        if let Rule::Default { args, value, .. } = rule.as_ref() {
+                            if !args.is_empty() && args.len() != params.len() {
+                                self.scopes = scopes;
+                                if let Some(with_functions) = with_functions_saved {
+                                    self.with_functions = with_functions;
+                                }
+                                return Err(span.error(&format!(
+                                    "mismatch in number of arguments. supplied {}, expected {}",
+                                    params.len(),
+                                    args.len()
+                                )));
+                            }
                             // Evaluate the default in its declaring module, which
                             // may differ from the caller's (e.g. a `with` replacement).
                             let default_value = self.get_rule_module(rule).and_then(|module| {

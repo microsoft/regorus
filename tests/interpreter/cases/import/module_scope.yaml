@@ -85,3 +85,40 @@ cases:
         y := k
     query: data.ex
     want_result: {x: "A", y: "B"}
+
+  - note: sibling-module-import-alias-is-unsafe-in-rule-value
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+      - |
+        package ex
+        import rego.v1
+        u := k
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex.u
+    error: "var k is unsafe"
+
+  - note: sibling-module-import-alias-is-a-local-in-ref-head-rule-and-package-query
+    modules:
+      - |
+        package ex
+        import rego.v1
+        h.v := y if { y := k; k = 7 }
+        p := y if { y := k; k = 1 }
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex
+    want_result: {h: {v: 7}, p: 1, pa: 50}

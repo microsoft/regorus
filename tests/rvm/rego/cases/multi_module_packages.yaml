@@ -608,3 +608,98 @@ cases:
     data: {a: "A"}
     query: data.ex.r
     want_error: "Undefined variable: 'k'"
+
+  # An import binds only in its own module: in sibling modules of the same
+  # package its alias is an ordinary local variable.
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+        pa2 := y if { y := k }
+      - |
+        package ex
+        import rego.v1
+        p := y if { y := k; k = 1 }
+        q contains y if { y := k; k = 2 }
+        o[k2] := y if { y := k; k = 3; k2 := "a" }
+        fn(x) := y if { y := k; k = x }
+        pf := fn(4)
+        c := [y | y := k; k = 5]
+        e if { every x in [6] { k := x; k == 6 } }
+        out := {"p": p, "q": q, "o": o, "pf": pf, "c": c, "e": e, "pa": pa, "pa2": pa2}
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, o: {a: 3}, pf: 4, c: [5], e: true, pa: 50, pa2: 50}
+
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_v0
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        p = y { y := k; k = 1 }
+        q[y] { y := k; k = 2 }
+        fn(x) = y { y := k; k = x }
+        pf = fn(4)
+        out = {"p": p, "q": q, "pf": pf, "pa": pa}
+      - |
+        package ex
+        import data.lib.k
+        pa = k
+      - |
+        package lib
+        k = 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, pf: 4, pa: 50}
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.lib.k
+        pa := k
+        pa2 := y if { y := k }
+      - |
+        package ex
+        import rego.v1
+        p := y if { y := k; k = 1 }
+        q contains y if { y := k; k = 2 }
+        o[k2] := y if { y := k; k = 3; k2 := "a" }
+        fn(x) := y if { y := k; k = x }
+        pf := fn(4)
+        c := [y | y := k; k = 5]
+        e if { every x in [6] { k := x; k == 6 } }
+        out := {"p": p, "q": q, "o": o, "pf": pf, "c": c, "e": e, "pa": pa, "pa2": pa2}
+      - |
+        package lib
+        import rego.v1
+        k := 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, o: {a: 3}, pf: 4, c: [5], e: true, pa: 50, pa2: 50}
+
+  - note: sibling_module_import_alias_is_a_local_in_rule_bodies_v0_suspendable
+    execution_mode: suspendable
+    rego_v0: true
+    modules:
+      - |
+        package ex
+        p = y { y := k; k = 1 }
+        q[y] { y := k; k = 2 }
+        fn(x) = y { y := k; k = x }
+        pf = fn(4)
+        out = {"p": p, "q": q, "pf": pf, "pa": pa}
+      - |
+        package ex
+        import data.lib.k
+        pa = k
+      - |
+        package lib
+        k = 50
+    query: data.ex.out
+    want_result: {p: 1, q: {set!: [2]}, pf: 4, pa: 50}

@@ -335,13 +335,6 @@ impl Analyzer {
                 };
                 scope.unscoped.insert(var);
             }
-
-            for import in &m.imports {
-                // Ensure default alias imports (e.g. import data.pkg.mod) are visible to this scope.
-                if let Some(alias_span) = import_alias_span(import) {
-                    scope.unscoped.insert(alias_span.source_str());
-                }
-            }
         }
 
         Ok(())
@@ -349,12 +342,19 @@ impl Analyzer {
 
     fn analyze_module(&mut self, m: &Module) -> Result<()> {
         let path = get_path_string(&m.package.refr, Some("data"))?;
-        let scope = match self.packages.get(&path) {
-            Some(s) => s,
+        let mut scope = match self.packages.get(&path) {
+            Some(s) => s.clone(),
             _ => bail!("internal error: package scope missing"),
         };
+        // Imports, including default aliases (e.g. `mod` for `import data.pkg.mod`),
+        // bind only in the module that declares them.
+        for import in &m.imports {
+            if let Some(alias_span) = import_alias_span(import) {
+                scope.unscoped.insert(alias_span.source_str());
+            }
+        }
         self.current_module_path = path;
-        self.scopes.push(scope.clone());
+        self.scopes.push(scope);
         for r in &m.policy {
             self.analyze_rule(r)?;
         }
@@ -937,6 +937,19 @@ impl Analyzer {
         self.analyze_rule_query(None, key, value, query, scope)
     }
 
+    /// A `with` replacement that names a builtin (e.g. `upper`, `json.marshal`)
+    /// whose root no variable, rule or import binds refers to that builtin.
+    fn is_builtin_replacement(expr: &Ref<Expr>, scope: &Scope) -> Result<bool> {
+        let Some(path) = get_static_path_string(expr)? else {
+            return Ok(false);
+        };
+        let root = get_root_var(expr)?;
+        Ok(!scope.locals.contains_key(&root)
+            && !scope.unscoped.contains(&root)
+            && !scope.inputs.contains(&root)
+            && crate::builtins::BUILTINS.contains_key(path.as_str()))
+    }
+
     /// Analyze a query; for a rule body, `head_refr` is the rule's head ref,
     /// whose comprehensions (e.g. `out[[y | ...]]`) are evaluated after the
     /// body, like its key and value.
@@ -958,6 +971,9 @@ impl Analyzer {
             let mut with_mods_used_vars = vec![];
             let mut with_mods_comprs = vec![];
             for wm in &stmt.with_mods {
+                if Self::is_builtin_replacement(&wm.r#as, &scope)? {
+                    continue;
+                }
                 let (mut used_vars, mut comprs) = Self::gather_used_vars_comprs_index_vars(
                     &wm.r#as,
                     &mut scope,
