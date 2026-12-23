@@ -1441,6 +1441,27 @@ impl Interpreter {
                     }
 
                     if target_is_function {
+                        let replacement_name = match get_path_string(&wm.r#as, None) {
+                            Ok(name) => Some(name),
+                            Err(error) if is_evaluation_limit_error(&error) => return Err(error),
+                            Err(_) => None,
+                        };
+                        // Like calls, a replacement whose leading import alias
+                        // names a function refers to it before any value lookup,
+                        // even if a rule of this package shares the alias.
+                        let aliased_function = match &replacement_name {
+                            Some(name)
+                                if self.lookup_local_var(&get_root_var(&wm.r#as)?).is_none() =>
+                            {
+                                self.resolve_fcn_path_through_imports(name)
+                            }
+                            _ => None,
+                        };
+                        if let Some(function_path) = aliased_function {
+                            function_overrides
+                                .push((target, FunctionModifier::Function(function_path)));
+                            continue;
+                        }
                         match self.eval_expr(&wm.r#as) {
                             Err(error) if is_evaluation_limit_error(&error) => return Err(error),
                             Ok(v) if v != Value::Undefined => {
@@ -1448,20 +1469,17 @@ impl Interpreter {
                                 function_overrides.push((target, FunctionModifier::Value(v)));
                             }
                             as_result => {
-                                // Function replaced by another function. Like calls,
-                                // resolve a leading import alias first. If the
+                                // Function replaced by another function. If the
                                 // replacement names no function, report the error
                                 // its evaluation raised (e.g. a conflict).
                                 let eval_error = as_result.err();
-                                let replacement =
-                                    get_path_string(&wm.r#as, None).ok().and_then(|name| {
-                                        self.resolve_fcn_path_through_imports(&name)
-                                            .or_else(|| self.canonical_function_path(&name))
-                                            .or_else(|| {
-                                                Self::is_builtin(wm.r#as.span(), &name)
-                                                    .then_some(name)
-                                            })
-                                    });
+                                let replacement = replacement_name.and_then(|name| {
+                                    self.resolve_fcn_path_through_imports(&name)
+                                        .or_else(|| self.canonical_function_path(&name))
+                                        .or_else(|| {
+                                            Self::is_builtin(wm.r#as.span(), &name).then_some(name)
+                                        })
+                                });
                                 match (replacement, eval_error) {
                                     (Some(function_path), _) => function_overrides
                                         .push((target, FunctionModifier::Function(function_path))),
@@ -1637,6 +1655,9 @@ impl Interpreter {
                     if matches!(stmt.literal, Literal::NotExpr { .. }) {
                         // Like `not` without `with`, the negated expression
                         // decides; an undefined operand does not fail it.
+                        // Cache the operand so it is not evaluated again.
+                        self.set_loop_var_value(term, value)?;
+                        cached.push(term.eidx());
                         break;
                     }
                     self.clear_query_result();
@@ -2758,7 +2779,9 @@ impl Interpreter {
             return None;
         }
         let import_key = append_path_component(&self.current_module_path, alias).ok()?;
-        self.compiled_policy.imports.get(&import_key)
+        self.compiled_policy
+            .imports
+            .get(&(self.current_module_index, import_key))
     }
 
     /// Rewrite a path whose leading component is an import alias of the
@@ -3300,7 +3323,15 @@ impl Interpreter {
                 if let Some(rules) = rules {
                     for (rule, _) in rules.iter() {
                         if let Rule::Default { value, .. } = rule.as_ref() {
-                            match self.eval_expr(value) {
+                            // Evaluate the default in its declaring module, which
+                            // may differ from the caller's (e.g. a `with` replacement).
+                            let default_value = self.get_rule_module(rule).and_then(|module| {
+                                let prev_module = self.set_current_module(Some(module))?;
+                                let default_value = self.eval_expr(value);
+                                self.set_current_module(prev_module)?;
+                                default_value
+                            });
+                            match default_value {
                                 Ok(v) => results.push(v),
                                 Err(e) if is_evaluation_limit_error(&e) => {
                                     self.scopes = scopes;
@@ -3684,7 +3715,10 @@ impl Interpreter {
             if !no_error
                 && !self.compiled_policy.rules.contains_key(&rule_path)
                 && !self.compiled_policy.default_rules.contains_key(&rule_path)
-                && !self.compiled_policy.imports.contains_key(&rule_path)
+                && !self
+                    .compiled_policy
+                    .imports
+                    .contains_key(&(self.current_module_index, rule_path.clone()))
             {
                 bail!(span.error(&format!(
                     "var {} is unsafe (path {:?}, scopes {:?})",
@@ -3714,7 +3748,12 @@ impl Interpreter {
             }
 
             if !found {
-                if let Some(imported_var) = self.compiled_policy.imports.get(&rule_path).cloned() {
+                if let Some(imported_var) = self
+                    .compiled_policy
+                    .imports
+                    .get(&(self.current_module_index, rule_path.clone()))
+                    .cloned()
+                {
                     return Ok(Self::get_value_chained(
                         self.eval_expr(&imported_var)?,
                         fields,
@@ -4507,8 +4546,6 @@ impl Interpreter {
 
     pub fn eval_rule(&mut self, module: &Ref<Module>, rule: &Ref<Rule>) -> Result<()> {
         self.check_execution_time()?;
-        // Set current module index
-        self.current_module_index = self.find_module_index(module);
 
         // Skip reprocessing rule
         if self.processed.contains(rule) {
@@ -4846,7 +4883,8 @@ impl Interpreter {
     }
 
     pub fn process_imports(&mut self) -> Result<()> {
-        for module in self.compiled_policy.modules.clone().iter() {
+        for (module_index, module) in self.compiled_policy.modules.clone().iter().enumerate() {
+            let module_index = u32::try_from(module_index)?;
             let module_path = get_path_string(&module.package.refr, Some("data"))?;
             for import in &module.imports {
                 let target = match &import.r#as {
@@ -4881,7 +4919,7 @@ impl Interpreter {
                 let import_key = append_path_component(&module_path, &target)?;
                 self.compiled_policy_mut()
                     .imports
-                    .insert(import_key, import.refr.clone());
+                    .insert((module_index, import_key), import.refr.clone());
             }
         }
         Ok(())

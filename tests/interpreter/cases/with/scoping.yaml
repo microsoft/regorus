@@ -212,3 +212,357 @@ cases:
         }
     query: data.rules.main
     want_result: 1005
+
+  # A default-only replacement function is evaluated in the module that
+  # declares it, not in the module of the replaced call.
+  - note: with-replacement-default-function-evaluates-in-its-module
+    modules:
+      - |
+        package mock
+        import rego.v1
+        default repl(_) := [99 | true; true]
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: [99]
+
+  - note: with-replacement-default-function-reads-rules-of-its-package
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: ["mock"]
+
+  - note: with-replacement-default-function-reads-imports-of-its-module
+    data: {cfg: {v: 5}}
+    modules:
+      - |
+        package mock
+        import rego.v1
+        import data.cfg as c
+        default repl(_) := [v | v := c.v]
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        main := y if { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: [5]
+
+  - note: with-replacement-default-function-v0
+    rego_v0: true
+    modules:
+      - |
+        package mock
+        k = "mock"
+        default repl(_) = [v | v := k]
+      - |
+        package test
+        k = "test"
+        f(x) = x
+        main = y { y := f(0) with f as data.mock.repl }
+    query: data.test.main
+    want_result: ["mock"]
+
+  - note: with-replacement-default-function-under-not-and-else
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        r := "neg" if { not f(0) == ["mock"] with f as data.mock.repl } else := "pos"
+    query: data.test.r
+    want_result: "pos"
+
+  - note: with-replacement-default-function-in-partial-set-and-comprehension
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        f(x) := x
+        s contains y if {
+          some x in [1, 2]
+          y := f(x) with f as data.mock.repl
+        }
+        a := [y | some x in [1, 2]; y := f(x) with f as data.mock.repl]
+    query: data.test
+    want_result:
+      k: "test"
+      s: {set!: [["mock"]]}
+      a: [["mock"], ["mock"]]
+
+  # The default fallback must not run when a definition of the replacement
+  # applies, and the caller's module must be restored afterwards.
+  - note: with-replacement-default-function-restores-caller-module
+    data: {cfg: {v: 1}}
+    modules:
+      - |
+        package mock
+        import rego.v1
+        k := "mock"
+        default repl(_) := [v | v := k]
+        repl(2) := ["two"]
+      - |
+        package test
+        import rego.v1
+        import data.cfg as c
+        f(x) := x
+        main := [y, z, c.v] if {
+          y := f(1) with f as data.mock.repl
+          z := f(2) with f as data.mock.repl
+        }
+    query: data.test.main
+    want_result: [["mock"], ["two"], 1]
+
+  # A leading import alias in a function replacement names the aliased
+  # target even when a rule of the current package shares the alias.
+  - note: with-replacement-import-alias-before-local-value-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-before-local-object-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl := {"fake": 7}
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-nested-path
+    modules:
+      - |
+        package other.sub
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.sub.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.sub.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-to-default-function
+    modules:
+      - |
+        package other
+        import rego.v1
+        default fake(_) := 42
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 42
+
+  - note: with-replacement-import-alias-v0
+    rego_v0: true
+    modules:
+      - |
+        package other
+        fake(x) = y { y := 1000 + x }
+      - |
+        package test
+        import data.other as repl
+        repl.fake = 7
+        f(x) = x
+        main = y { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 1001
+
+  - note: with-replacement-import-alias-under-not-and-else
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        r := "neg" if { not f(1) == 7 with f as repl.fake } else := "pos"
+    query: data.test.r
+    want_result: "neg"
+
+  - note: with-replacement-import-alias-in-partial-set
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        repl.fake := 7
+        f(x) := x
+        s contains y if {
+          some x in [1, 2]
+          y := f(x) with f as repl.fake
+        }
+    query: data.test.s
+    want_result: {set!: [1001, 1002]}
+
+  - note: with-replacement-local-variable-shadows-import-alias
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        f(x) := x
+        main := y if {
+          repl := {"fake": 5}
+          y := f(1) with f as repl.fake
+        }
+    query: data.test.main
+    want_result: 5
+
+  - note: with-replacement-import-alias-to-value-rule
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake := 9
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 9
+
+  # Imports are scoped to their module: a sibling module of the same
+  # package that lacks the import sees the package rule instead.
+  - note: with-replacement-alias-of-sibling-module-is-not-visible
+    modules:
+      - |
+        package other
+        import rego.v1
+        fake(x) := 1000 + x
+      - |
+        package test
+        import rego.v1
+        import data.other as repl
+      - |
+        package test
+        import rego.v1
+        repl.fake := 7
+        f(x) := x
+        main := y if { y := f(1) with f as repl.fake }
+    query: data.test.main
+    want_result: 7
+
+  # An undefined operand under `not ... with` is evaluated only once.
+  - note: with-negated-undefined-rule-operand-is-evaluated-once
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if {
+          print("u")
+          false
+        }
+        r if { not u == true with input.x as 1 }
+    query: data.test.r
+    want_result: true
+    want_prints: ["rego_0:4: u"]
+
+  - note: with-negated-undefined-ref-operands
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if false
+        a if { not input.missing == 1 with input.x as 1 }
+        b if { not u == true with input.x as 1 }
+        c if { not data.test.u == true with input.x as 1 }
+        d if { not input.missing.y == input.x with input.x as 1 }
+    query: data.test
+    want_result: {a: true, b: true, c: true, d: true}
+
+  - note: with-negated-undefined-operand-is-not-reused-across-iterations
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[1] := 1
+        r := [x | some x in [2, 1]; not p[x] == 1 with input.y as 1]
+    query: data.test.r
+    want_result: [2]
+
+  - note: with-negated-undefined-operand-in-else
+    modules:
+      - |
+        package test
+        import rego.v1
+        u if false
+        r := 1 if { not u == true with input.x as 1 } else := 2
+        s := 1 if { not input.x == 1 with input.x as 1 } else := 2
+    query: data.test
+    want_result: {r: 1, s: 2}
+
+  - note: with-negated-undefined-operand-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        u { false }
+        r { not u == true with input.x as 1 }
+    query: data.test.r
+    want_result: true

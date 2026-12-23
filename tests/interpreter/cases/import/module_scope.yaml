@@ -1,0 +1,87 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Imports are scoped to the module that declares them. These cases are not in
+# the RVM suite: the RVM computes default rule values at compile time without
+# data, and does not yet read ref-head rule prefixes.
+cases:
+  - note: module-imports-in-default-rule-comprehension
+    data: {a: "A", b: "B"}
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        default d := [v | v := k]
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        d := [k] if false
+        r := [d, k]
+    query: data.ex.r
+    want_result: [["A"], "B"]
+
+  - note: module-imports-in-default-rule-comprehension-v0
+    rego_v0: true
+    data: {a: "A", b: "B"}
+    modules:
+      - |
+        package ex
+        import data.a as k
+        default d = [v | v := k]
+      - |
+        package ex
+        import data.b as k
+        d = [k] { false }
+        r = [d, k]
+    query: data.ex.r
+    want_result: [["A"], "B"]
+
+  - note: module-import-of-missing-document-in-default-rule
+    data: {b: "B"}
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.missing as k
+        default d := [v | v := k]
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        r := [d, k]
+    query: data.ex.r
+    want_result: [[], "B"]
+
+  - note: module-imports-in-ref-head-rules
+    data: {a: "A", b: "B"}
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        h.one := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        h.two := k
+    query: data.ex.h
+    want_result: {one: "A", two: "B"}
+
+  - note: module-imports-in-package-query
+    data: {a: "A", b: "B"}
+    modules:
+      - |
+        package ex
+        import rego.v1
+        import data.a as k
+        x := k
+      - |
+        package ex
+        import rego.v1
+        import data.b as k
+        y := k
+    query: data.ex
+    want_result: {x: "A", y: "B"}

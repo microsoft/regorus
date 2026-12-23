@@ -116,3 +116,24 @@ cases:
       many!:
         - [true, true]
         - [true, true]
+
+  # Reading all of data from a query evaluates every rule; the query's module
+  # context must be intact afterwards for its loops and comprehensions.
+  - note: loops after reading all of data in a query
+    modules:
+      - |
+        package a
+        import rego.v1
+        r := data.b
+      - |
+        package b
+        import rego.v1
+        default d := 1
+        d := 2 if false
+        e := 5
+    rego_v0: false
+    query: "count(data) > 0; some y in [1, 2]; z := [w | some w in [y]]"
+    want_result:
+      many!:
+        - {y: 1, z: [1]}
+        - {y: 2, z: [2]}

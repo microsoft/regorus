@@ -1617,6 +1617,43 @@ fn extension_with_state() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn negated_with_evaluates_undefined_operand_once() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let extension_calls = Arc::clone(&calls);
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "test.rego".to_string(),
+        r#"package test
+        u if { probe(1) == 2 }
+        r if { not u == true with input.x as 1 }
+        "#
+        .to_string(),
+    )?;
+    engine.add_extension(
+        "probe".to_string(),
+        1,
+        Box::new(move |_| {
+            extension_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::from(1))
+        }),
+    )?;
+
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string())?,
+        Value::from(true)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    Ok(())
+}
+
 #[test]
 fn fresh_engine_evaluates_inline_comprehension_outputs_without_entrypoint_compile() -> Result<()> {
     let policy = r#"
