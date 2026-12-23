@@ -757,7 +757,8 @@ impl<'a> Compiler<'a> {
 
             self.rule_function_param_count[rule_index as usize] = rule_param_count;
 
-            if rule_param_count.is_none() {
+            // Functions are in the tree only to detect conflicts with base data.
+            if rule_param_count.is_none() || self.policy.inner.rule_paths.contains(rule_path) {
                 let components = self
                     .policy
                     .inner
@@ -775,9 +776,14 @@ impl<'a> Compiler<'a> {
                             message: format!("invalid registered rule path '{rule_path}'"),
                         })?;
                 let package_path = package_parts.to_vec();
-                self.program
-                    .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
-                    .map_err(CompilerError::from)?;
+                if rule_param_count.is_some() {
+                    self.program
+                        .add_function_to_tree(&package_path, rule_name, rule_index as usize)
+                } else {
+                    self.program
+                        .add_rule_to_tree(&package_path, rule_name, rule_index as usize)
+                }
+                .map_err(CompilerError::from)?;
             }
 
             self.register_counter = saved_register_counter;

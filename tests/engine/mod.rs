@@ -1749,7 +1749,7 @@ fn get_policy_parameters() -> Result<()> {
         "testPolicy1".to_string(),
         r#"package test
                 default parameters.a = 5
-                default parameters.b = { asdf: 10}
+                default parameters.b = { "asdf": 10}
 
                 parameters.c = 10
 
@@ -1764,8 +1764,8 @@ fn get_policy_parameters() -> Result<()> {
         "testPolicy2".to_string(),
         r#"package test
                 default parameters = {
-                    a: 5,
-                    b: { asdf: 10 }
+                    "a": 5,
+                    "b": { "asdf": 10 }
                 }
 
                 parameters.c = 5

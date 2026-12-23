@@ -52,8 +52,6 @@ cases:
         }
     query: data.test.users.alice
     want_error: "Conflict: rule defines path 'test.users.alice' but data also provides this path"
-    # RVM detects this conflict, but interpreter may not - that's acceptable
-    allow_interpreter_success: true
     
   - note: conflict_rule_parent_data_child
     data:
@@ -71,8 +69,6 @@ cases:
         }
     query: data.test.config
     want_error: "Conflict: rule defines path 'test.config' but data also provides this path"
-    # RVM detects this conflict, but interpreter may not - that's acceptable
-    allow_interpreter_success: true
 
   - note: conflict_data_parent_rule_child
     data:
@@ -84,8 +80,6 @@ cases:
         alice := {"role": "admin"}
     query: data.test.users.alice
     want_error: "Conflict: rule defines subpaths under 'test.users' but data provides a non-object value at this path"
-    # RVM detects this conflict, but interpreter may not - that's acceptable
-    allow_interpreter_success: true
 
   - note: no_conflict_nested_coexistence
     data:
@@ -143,3 +137,1188 @@ cases:
         version := "1.0"
     query: data.test.config.app_name
     want_result: "myapp"
+
+  # Like OPA, a rule conflicts with base data at its path (any value, even {},
+  # null or []), below it, or with a non-object value above it. OPA rejects the
+  # policy when it is loaded; regorus reports the conflict when the rule is
+  # evaluated.
+  - note: scalar_at_rule_path
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: scalar_at_rule_path_suspendable
+    execution_mode: suspendable
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: object_at_rule_path
+    data: {"test": {"p": {"q": {"r": 1}}}}
+    modules:
+      - |
+        package test
+        p := {"z": 1}
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: empty_object_at_rule_path
+    data: {"test": {"p": {}}}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: null_at_rule_path
+    data: {"test": {"p": null}}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: empty_array_at_partial_set_path
+    data: {"test": {"p": []}}
+    modules:
+      - |
+        package test
+        p contains 2
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: object_at_partial_set_path
+    data: {"test": {"p": {"a": 1}}}
+    modules:
+      - |
+        package test
+        p contains 2
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: object_at_partial_object_path
+    data: {"test": {"p": {"b": 1}}}
+    modules:
+      - |
+        package test
+        p[x] := 1 if some x in ["a"]
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: scalar_at_default_only_rule_path
+    data: {"test": {"p": 1}}
+    modules:
+      - |
+        package test
+        default p := 0
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: scalar_at_default_rule_path
+    data: {"test": {"p": 1}}
+    modules:
+      - |
+        package test
+        default p := 0
+        p := 2 if input.x
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: scalar_at_never_defined_rule_path
+    data: {"test": {"s": {"x": 1}}}
+    modules:
+      - |
+        package test
+        s.x := 1 if false
+    query: data.test.s.x
+    want_error: "Conflict: rule defines path 'test.s.x' but data also provides this path"
+
+  - note: scalar_at_else_rule_path
+    data: {"test": {"p": 1}}
+    modules:
+      - |
+        package test
+        p := 1 if false
+        else := 2
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: scalar_at_rule_path_in_subpackage
+    data: {"test": {"sub": {"y": 1}}}
+    modules:
+      - |
+        package test.sub
+        y := 2
+    query: data.test.sub.y
+    want_error: "Conflict: rule defines path 'test.sub.y' but data also provides this path"
+
+  - note: scalar_at_ref_head_path
+    data: {"test": {"p": {"b": 1}}}
+    modules:
+      - |
+        package test
+        p.b := 2
+    query: data.test.p.b
+    want_error: "Conflict: rule defines path 'test.p.b' but data also provides this path"
+
+  - note: scalar_above_ref_head
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p.b := 2
+    query: data.test.p.b
+    want_error: "Conflict: rule defines subpaths under 'test.p' but data provides a non-object value at this path"
+
+  - note: scalar_above_ref_head_suspendable
+    execution_mode: suspendable
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p.b := 2
+    query: data.test.p.b
+    want_error: "Conflict: rule defines subpaths under 'test.p' but data provides a non-object value at this path"
+
+  - note: scalar_two_levels_above_ref_head
+    data: {"test": {"p": {"a": 1}}}
+    modules:
+      - |
+        package test
+        p.a.b := 2
+    query: data.test.p.a.b
+    want_error: "Conflict: rule defines subpaths under 'test.p.a' but data provides a non-object value at this path"
+
+  - note: scalar_at_package_path
+    data: {"test": 5}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_error: "Conflict: rule defines subpaths under 'test' but data provides a non-object value at this path"
+
+  - note: scalar_above_package_path
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test.p.q
+        r := 1
+    query: data.test.p.q.r
+    want_error: "Conflict: rule defines subpaths under 'test.p' but data provides a non-object value at this path"
+
+  - note: array_above_ref_head
+    data: {"test": {"p": [1, 2]}}
+    modules:
+      - |
+        package test
+        p.a := 1
+    query: data.test.p.a
+    want_error: "Conflict: rule defines subpaths under 'test.p' but data provides a non-object value at this path"
+
+  - note: scalar_at_function_path
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: scalar_at_function_path_suspendable
+    execution_mode: suspendable
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: scalar_above_function_path
+    data: {"test": {"a": "s"}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        r := a.f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines subpaths under 'test.a' but data provides a non-object value at this path"
+
+  - note: conflict_through_dependency
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := p + 1
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_through_dependency_suspendable
+    execution_mode: suspendable
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := p + 1
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_through_other_package
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+      - |
+        package other
+        r := data.test.p
+    query: data.other.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_second_module_of_package
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        q := 1
+      - |
+        package test
+        p := 2
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: v0_conflict
+    rego_v0: true
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p = 1 { true }
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: v0_set_conflict
+    rego_v0: true
+    data: {"test": {"p": {}}}
+    modules:
+      - |
+        package test
+        p[x] { x := 1 }
+    query: data.test.p
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  # Base data and rules at disjoint paths merge.
+  - note: merge_sibling_data
+    data: {"test": {"q": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := [p, data.test.q]
+    query: data.test.r
+    want_result: [1, 5]
+
+  - note: merge_sibling_data_suspendable
+    execution_mode: suspendable
+    data: {"test": {"q": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := [p, data.test.q]
+    query: data.test.r
+    want_result: [1, 5]
+
+  - note: merge_ref_head_into_data_object
+    data: {"test": {"p": {"a": 1}}}
+    modules:
+      - |
+        package test
+        p.b := 2
+    query: data.test.p.b
+    want_result: 2
+
+  - note: merge_nested_ref_head_into_data_object
+    data: {"test": {"p": {"a": 1}}}
+    modules:
+      - |
+        package test
+        p.b.c := 2
+    query: data.test.p.b.c
+    want_result: 2
+
+  - note: merge_deep_ref_head_into_data_object
+    data: {"test": {"p": {"a": {"x": 1}}}}
+    modules:
+      - |
+        package test
+        p.a.y := 2
+    query: data.test.p.a.y
+    want_result: 2
+
+  - note: merge_subpackage_into_data_object
+    data: {"test": {"sub": {"x": 1}}}
+    modules:
+      - |
+        package test.sub
+        y := 2
+    query: data.test.sub.y
+    want_result: 2
+
+  - note: merge_deep_subpackage_into_data_object
+    data: {"test": {"p": {"q": {"x": 1}}}}
+    modules:
+      - |
+        package test.p.q
+        r := 1
+    query: data.test.p.q.r
+    want_result: 1
+
+  - note: merge_into_empty_package_object
+    data: {"test": {}}
+    modules:
+      - |
+        package test
+        p := 1
+    query: data.test.p
+    want_result: 1
+
+  - note: merge_function_beside_data
+    data: {"test": {"g": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x + data.test.g
+        r := f(2)
+    query: data.test.r
+    want_result: 3
+
+  - note: merge_function_beside_data_suspendable
+    execution_mode: suspendable
+    data: {"test": {"g": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x + data.test.g
+        r := f(2)
+    query: data.test.r
+    want_result: 3
+
+  - note: merge_ref_head_function_beside_rules
+    data: {"test": {"z": 1}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        a.h := 2
+        g := 1
+      - |
+        package other
+        r := data.test
+    query: data.other.r
+    want_result: {"a": {"h": 2}, "g": 1, "z": 1}
+
+  - note: merge_ref_head_function_beside_rules_suspendable
+    execution_mode: suspendable
+    data: {"test": {"z": 1}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        a.h := 2
+        g := 1
+      - |
+        package other
+        r := data.test
+    query: data.other.r
+    want_result: {"a": {"h": 2}, "g": 1, "z": 1}
+
+  # Regorus reports a conflict only for the rules it evaluates. OPA rejects
+  # these policies when they are loaded.
+  - note: lazy_unrelated_rule
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        q := 2
+    query: data.test.q
+    want_result: 2
+
+  - note: lazy_unrelated_rule_suspendable
+    execution_mode: suspendable
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        q := 2
+    query: data.test.q
+    want_result: 2
+
+  - note: lazy_unrelated_package
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+      - |
+        package other
+        r := 1
+    query: data.other.r
+    want_result: 1
+
+  - note: lazy_uncalled_function
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1
+    query: data.test.r
+    want_result: 1
+
+  # A conflict is an error even where non-strict evaluation discards other errors.
+  - note: conflict_in_first_function_definition
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        f(_) := p
+        f(_) := true
+        allow := f(0)
+    query: data.test.allow
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_first_function_definition_suspendable
+    strict_builtin_errors: false
+    execution_mode: suspendable
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        f(_) := p
+        f(_) := true
+        allow := f(0)
+    query: data.test.allow
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_first_function_definition_strict
+    strict_builtin_errors: true
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        f(_) := p
+        f(_) := true
+        allow := f(0)
+    query: data.test.allow
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_nested_function_definitions
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        f(_) := p
+        f(_) := true
+        g(x) := f(x)
+        g(_) := true
+        allow := g(0)
+    query: data.test.allow
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflicting_function_in_first_function_definition
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        g(x) := f(x)
+        g(_) := true
+        allow := g(0)
+    query: data.test.allow
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: conflict_under_not
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r if not p
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflicting_function_under_not
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r if not f(false)
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: conflict_in_else_condition
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := 1 if p == 2
+        else := 3
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_array_comprehension
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := [x | x := p]
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_object_comprehension
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r := {k: v | some k in ["a"]; v := p}
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_every
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        r if every x in [1] { x != p }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflict_in_partial_set_body
+    strict_builtin_errors: false
+    data: {"test": {"p": 5}}
+    modules:
+      - |
+        package test
+        p := 1
+        s contains x if x := p
+        s contains 2
+    query: data.test.s
+    want_error: "Conflict: rule defines path 'test.p' but data also provides this path"
+
+  - note: conflicting_function_in_else_condition
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1 if f(2) == 3
+        else := 3
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: conflicting_function_in_comprehension
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := {y | some x in [1]; y := f(x)}
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: conflicting_function_in_every
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r if every x in [1] { f(x) == x }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: conflicting_function_in_partial_set_body_suspendable
+    execution_mode: suspendable
+    strict_builtin_errors: false
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        s contains x if x := f(1)
+        s contains 2
+    query: data.test.s
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  # Functions are checked against base data when they are called.
+  - note: lazy_function_in_unused_else
+    data: {"test": {"f": 1}}
+    input: {"ok": true}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1 if input.ok
+        else := f(2)
+    query: data.test.r
+    want_result: 1
+
+  - note: lazy_function_in_unused_else_suspendable
+    execution_mode: suspendable
+    data: {"test": {"f": 1}}
+    input: {"ok": true}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1 if input.ok
+        else := f(2)
+    query: data.test.r
+    want_result: 1
+
+  - note: function_in_taken_else
+    data: {"test": {"f": 1}}
+    input: {"ok": false}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1 if input.ok
+        else := f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: function_in_taken_else_suspendable
+    execution_mode: suspendable
+    data: {"test": {"f": 1}}
+    input: {"ok": false}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := 1 if input.ok
+        else := f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: lazy_function_with_undefined_argument
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := f(input.missing)
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: lazy_function_in_empty_comprehension
+    data: {"test": {"f": 1}}
+    input: {"xs": []}
+    modules:
+      - |
+        package test
+        f(x) := x
+        r := [y | some x in input.xs; y := f(x)]
+    query: data.test.r
+    want_result: []
+
+  - note: lazy_ref_head_function_below_scalar
+    data: {"test": {"a": "s"}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        r := 1
+    query: data.test.r
+    want_result: 1
+
+  - note: scalar_above_function_path_suspendable
+    execution_mode: suspendable
+    data: {"test": {"a": "s"}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        r := a.f(2)
+    query: data.test.r
+    want_error: "Conflict: rule defines subpaths under 'test.a' but data provides a non-object value at this path"
+
+  - note: function_conflict_from_other_package
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(x) := x
+      - |
+        package other
+        r := data.test.f(1)
+    query: data.other.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: ref_head_function_beside_data_object
+    data: {"test": {"a": {"b": 1}}}
+    modules:
+      - |
+        package test
+        a.f(x) := x
+        r := a.f(1)
+    query: data.test.r
+    want_result: 1
+
+  # Functions are not part of the data document, also when looked up dynamically.
+  - note: dynamic_lookup_of_function
+    data: {"lib": {"z": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: dynamic_lookup_of_function_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"z": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: dynamic_lookup_below_function
+    data: {"lib": {"z": 1}}
+    input: {"key": "g"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.s
+    want_result: "#undefined"
+
+  - note: dynamic_lookup_below_function_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"z": 1}}
+    input: {"key": "g"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.s
+    want_result: "#undefined"
+
+  - note: dynamic_lookup_below_ref_head_function
+    data: {"lib": {"z": 1}}
+    input: {"key": "h"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.t
+    want_result: "#undefined"
+
+  - note: dynamic_lookup_of_rule
+    data: {"lib": {"z": 1}}
+    input: {"key": "v"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.r
+    want_result: 1
+
+  - note: dynamic_lookup_of_base_data
+    data: {"lib": {"z": 1}}
+    input: {"key": "z"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.r
+    want_result: 1
+
+  - note: dynamic_lookup_of_package_with_function
+    data: {"lib": {"z": 1}}
+    input: {"key": "a"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.r
+    want_result: {"u": {"y": 3}}
+
+  - note: iteration_skips_functions
+    data: {"lib": {"z": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.keys
+    want_result: {"set!": ["a", "v", "z"]}
+
+  - note: iteration_skips_functions_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"z": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.keys
+    want_result: {"set!": ["a", "v", "z"]}
+
+  - note: package_document_skips_functions
+    data: {"lib": {"z": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        g(_) := {"y": 1}
+        a.h(_) := {"y": 2}
+        a.u := {"y": 3}
+        v := 1
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+        s := x if { x := data.lib[input.key].y }
+        t := x if { x := data.lib.a[input.key].y }
+        keys := {k | data.lib[k]}
+        w := data.lib
+    query: data.test.w
+    want_result: {"a": {"u": {"y": 3}}, "v": 1, "z": 1}
+
+  # Reading the path of a function, not only calling it, reports base data there.
+  - note: package_document_with_function_conflict
+    data: {"lib": {"f": 1}}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        v := 1
+      - |
+        package test
+        r := data.lib
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: package_document_with_function_conflict_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"f": 1}}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        v := 1
+      - |
+        package test
+        r := data.lib
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: package_document_with_ref_head_function_conflict
+    data: {"lib": {"a": {"f": 2}}}
+    modules:
+      - |
+        package lib
+        a.f(_) := true
+        v := 1
+      - |
+        package test
+        r := data.lib
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.a.f' but data also provides this path"
+
+  - note: scalar_at_package_of_functions
+    data: {"lib": 5}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package test
+        r := data.lib
+    query: data.test.r
+    want_error: "Conflict: rule defines subpaths under 'lib' but data provides a non-object value at this path"
+
+  - note: scalar_at_subpackage_of_functions
+    data: {"lib": {"sub": 3}}
+    modules:
+      - |
+        package lib.sub
+        f(_) := true
+      - |
+        package test
+        r := data.lib
+    query: data.test.r
+    want_error: "Conflict: rule defines subpaths under 'lib.sub' but data provides a non-object value at this path"
+
+  - note: dynamic_lookup_of_conflicting_function
+    data: {"lib": {"f": 1}}
+    input: {"key": "f"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package test
+        r := x if { x := data.lib[input.key] }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: dynamic_lookup_below_conflicting_function_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"f": {"x": 1}}}
+    input: {"a": "f", "b": "x"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package test
+        r := x if { x := data.lib[input.a][input.b] }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: iteration_over_conflicting_function
+    data: {"lib": {"f": 1}}
+    modules:
+      - |
+        package lib
+        f(_) := true
+        v := 1
+      - |
+        package test
+        r := {k | some k; data.lib[k]}
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: static_reference_to_conflicting_function
+    data: {"lib": {"f": 1}}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package test
+        r := x if { x := data.lib.f }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: static_reference_below_conflicting_function_suspendable
+    execution_mode: suspendable
+    data: {"lib": {"f": {"x": 1}}}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package test
+        r := x if { x := data.lib.f.x }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'lib.f' but data also provides this path"
+
+  - note: local_reference_to_conflicting_function
+    data: {"test": {"f": 1}}
+    modules:
+      - |
+        package test
+        f(_) := true
+        r := 1 if { not f }
+    query: data.test.r
+    want_error: "Conflict: rule defines path 'test.f' but data also provides this path"
+
+  - note: lazy_function_beside_dynamic_lookup_in_subpackage
+    data: {"lib": {"f": 1}}
+    input: {"key": "v"}
+    modules:
+      - |
+        package lib
+        f(_) := true
+      - |
+        package lib.sub
+        v := 2
+      - |
+        package test
+        r := x if { x := data.lib.sub[input.key] }
+    query: data.test.r
+    want_result: 2
+
+  # Functions in a package below a rule with a variable key. OPA v1.2.0 accepts
+  # the layout but fails to evaluate such functions; the values are as before
+  # functions were recorded in the RVM rule tree.
+  - note: function_package_below_rule_with_variable_key
+    modules:
+      - |
+        package pkg
+        p[x] := data.pkg.p.double(n) if some x, n in {"a": 1}
+      - |
+        package pkg.p
+        double(n) := n * 2
+    query: data.pkg.p
+    want_result: {"a": 2}
+
+  - note: function_package_below_rule_with_variable_key_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package pkg
+        p[x] := 1 if some x in ["a"]
+      - |
+        package pkg.p
+        double(n) := n * 2
+      - |
+        package test
+        r := [data.pkg.p, data.pkg.p.double(2)]
+    query: data.test.r
+    want_result: [{"a": 1}, 4]

@@ -47,6 +47,8 @@ fields to responsibilities.
   cache and resets counters.
 - `set_data` / `set_input`: inject host documents. `set_data` runs
   `Program::check_rule_data_conflicts` to guard against rule/data collisions.
+  Base data at the path of a function is reported when the function is called
+  or its path is read.
 - `set_max_instructions`, `set_execution_mode`, `set_step_mode`: configure
   runtime policy. `set_max_instructions` replaces the limit without resetting
   the current execution's counter.

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
@@ -40,6 +41,32 @@ impl Program {
         Ok(())
     }
 
+    /// Add a function to the rule tree unless a rule is already at or above its
+    /// path, e.g. `p[x]` with functions in package `p`. Functions are in the tree
+    /// only to detect conflicts with base data.
+    pub fn add_function_to_tree(
+        &mut self,
+        path: &[String],
+        function_name: &str,
+        rule_index: usize,
+    ) -> AnyResult<()> {
+        let mut node = &self.rule_tree;
+        for key in path.iter().map(String::as_str).chain([function_name]) {
+            node = match *node {
+                Value::Object(ref fields) => match fields.get(&Value::from(key)) {
+                    Some(child) => child,
+                    None => break,
+                },
+                Value::Undefined => break,
+                _ => return Ok(()),
+            };
+        }
+        if matches!(*node, Value::Number(_)) {
+            return Ok(());
+        }
+        self.add_rule_to_tree(path, function_name, rule_index)
+    }
+
     /// Check for conflicts between rule tree and data
     /// Returns an error if any rule path conflicts with data paths
     pub fn check_rule_data_conflicts(&self, data: &Value) -> Result<(), crate::rvm::vm::VmError> {
@@ -57,20 +84,99 @@ impl Program {
             _ => {}
         }
 
-        Self::check_conflicts_recursive(actual_rule_tree, data, &mut Vec::new())
+        self.check_conflicts_recursive(actual_rule_tree, data, &mut Vec::new())
+    }
+
+    /// Functions are in the rule tree only to detect conflicts with base data,
+    /// which is done when they are called or their path is read.
+    pub(crate) fn is_function_leaf(&self, node: &Value) -> bool {
+        self.function_leaf_index(node).is_some()
+    }
+
+    /// The rule index of a function leaf in the rule tree.
+    pub(crate) fn function_leaf_index(&self, node: &Value) -> Option<usize> {
+        match *node {
+            Value::Number(ref index) => index
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|&index| {
+                    self.rule_infos
+                        .get(index)
+                        .is_some_and(|rule| rule.function_info.is_some())
+                }),
+            _ => None,
+        }
+    }
+
+    /// Paths below `data` of the functions in the rule tree, by rule index.
+    pub(crate) fn function_paths(&self) -> BTreeMap<usize, Vec<Value>> {
+        let mut paths = BTreeMap::new();
+        let mut pending = alloc::vec![(&self.rule_tree["data"], Vec::new())];
+        while let Some((node, path)) = pending.pop() {
+            if let Some(index) = self.function_leaf_index(node) {
+                paths.insert(index, path);
+                continue;
+            }
+            match *node {
+                Value::Object(ref children) if path.len() < Self::MAX_PATH_DEPTH => {
+                    for (key, child) in children.iter() {
+                        let mut child_path = path.clone();
+                        child_path.push(key.clone());
+                        pending.push((child, child_path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        paths
+    }
+
+    /// Check base data against the path of a function that is being called.
+    pub(crate) fn check_function_data_conflict(path: &[Value], data: &Value) -> Result<(), String> {
+        let join = |keys: &[Value]| {
+            keys.iter()
+                .map(|key| match *key {
+                    Value::String(ref s) => s.to_string(),
+                    ref other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let mut node = data;
+        for (depth, key) in path.iter().enumerate() {
+            node = &node[key];
+            if *node == Value::Undefined {
+                return Ok(());
+            }
+            let prefix = path.get(..=depth).unwrap_or_default();
+            if prefix.len() == path.len() {
+                return Err(format!(
+                    "Conflict: rule defines path '{}' but data also provides this path",
+                    join(path)
+                ));
+            }
+            if !matches!(*node, Value::Object(_)) {
+                return Err(format!(
+                    "Conflict: rule defines subpaths under '{}' but data provides a non-object value at this path",
+                    join(prefix)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Packages without rules leave empty objects in the rule tree; base data
     /// that is not an object takes precedence over them.
-    fn contains_rule(node: &Value) -> bool {
+    fn contains_rule(&self, node: &Value) -> bool {
         match *node {
-            Value::Number(_) => true,
-            Value::Object(ref obj) => obj.values().any(Self::contains_rule),
+            Value::Number(_) => !self.is_function_leaf(node),
+            Value::Object(ref obj) => obj.values().any(|child| self.contains_rule(child)),
             _ => false,
         }
     }
 
     fn check_conflicts_recursive(
+        &self,
         rule_tree: &Value,
         data: &Value,
         current_path: &mut Vec<String>,
@@ -84,6 +190,7 @@ impl Program {
                         let data_value = &data[key];
 
                         match *rule_value {
+                            Value::Number(_) if self.is_function_leaf(rule_value) => {}
                             Value::Number(_) => {
                                 if data_value != &Value::Undefined {
                                     return Err(crate::rvm::vm::VmError::RuleDataConflict {
@@ -97,13 +204,13 @@ impl Program {
                             }
                             Value::Object(_) => {
                                 if let Value::Object(_) = *data_value {
-                                    Self::check_conflicts_recursive(
+                                    self.check_conflicts_recursive(
                                         rule_value,
                                         data_value,
                                         current_path,
                                     )?;
                                 } else if data_value != &Value::Undefined
-                                    && Self::contains_rule(rule_value)
+                                    && self.contains_rule(rule_value)
                                 {
                                     return Err(crate::rvm::vm::VmError::RuleDataConflict {
                                         message: format!(
