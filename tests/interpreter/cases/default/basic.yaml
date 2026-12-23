@@ -405,3 +405,86 @@ cases:
         p := y if { y := g(1) }
     query: data.t.p
     error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := 99
+        p if g(1, 99)
+        q if g(1, 98)
+        r := v if g(1, v)
+        s if not g(1, 98)
+        t if not g(1, 99)
+    query: data.test
+    want_result: {p: true, r: 99, s: true}
+
+  - note: default-only-function-output-operand-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default g(_) = 99
+        p { g(1, 99) }
+        q { g(1, 98) }
+        r = v { g(1, v) }
+    query: data.test
+    want_result: {p: true, r: 99}
+
+  - note: default-only-function-output-operand-with-undefined-argument
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := 99
+        p if g(input.nope, 99)
+        r := v if g(input.nope, v)
+    query: data.test
+    want_result: {}
+
+  - note: default-only-function-called-with-too-many-arguments
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := 99
+        p if g(1, 2, 3)
+    query: data.test
+    error: "arguments"
+
+  - note: default-only-function-output-operand-in-comprehension-and-every
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := 99
+        c := [v | some x in [1, 2]; g(x, v)]
+        e if every x in [1, 2] { g(x, 99) }
+        n if every x in [1, 2] { g(x, 98) }
+    query: data.test
+    want_result: {c: [99, 99], e: true}
+
+  - note: default-only-function-with-two-parameters-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_, _) := 7
+        p := v if g(1, 2, v)
+        q if g(1, 2, 7)
+        r if g(1, 2, 8)
+    query: data.test
+    want_result: {p: 7, q: true}
+
+  - note: function-output-operand-falls-back-to-default
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := 0
+        g(x) := 1 if x > 5
+        p := [v, w] if { g(1, v); g(9, w) }
+        q if g(1, 1)
+    query: data.test
+    want_result: {p: [0, 1]}

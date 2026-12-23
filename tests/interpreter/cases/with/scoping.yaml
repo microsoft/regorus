@@ -816,7 +816,7 @@ cases:
         import rego.v1
         p := y if { y := input.x with input.x as upper }
     query: data.test.p
-    error: "var upper is unsafe"
+    error: "variable `upper` is unsafe"
 
   - note: with-on-some-in-key-value-pattern
     modules:
@@ -1384,3 +1384,272 @@ cases:
         w := y if { y := h with data.t.fx as "full" }
     query: data.t
     want_result: {h: "real", v: "mock", w: "full"}
+
+  - note: with-value-replaces-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 1
+        p if { f("x", 8) with f as 7 }
+        q if { f("x", 7) with f as 7 }
+        r := v if { f("x", v) with f as 7 }
+    query: data.test
+    want_result: {q: true, r: 7}
+
+  - note: with-value-replaces-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { f("x", 8) with f as 7 }
+        q if { f("x", 7) with f as 7 }
+        r := v if { f("x", v) with f as 7 }
+    query: data.test
+    want_result: {q: true, r: 7}
+
+  - note: with-default-only-replacement-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        default g(_) := 5
+        p if { f(1, 5) with f as g }
+        q if { f(1, 1) with f as g }
+        r := v if { f(1, v) with f as g }
+    query: data.test
+    want_result: {p: true, r: 5}
+
+  - note: with-replaced-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := 1
+        g(x) := x * 10
+        p := v if { f(2, v) with f as g }
+        q if { f(2, 1) with f as g }
+    query: data.test
+    want_result: {p: 20}
+
+  - note: with-builtin-replaced-by-default-only-function-output-operand
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_) := "G"
+        p := v if { upper("a", v) with upper as g }
+        q if { upper("a", "A") with upper as g }
+    query: data.test
+    want_result: {p: "G"}
+
+  - note: with-builtin-name-as-input-replacement-in-module-free-query
+    modules: []
+    query: "input.x with input.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-data-replacement-in-module-free-query
+    modules: []
+    query: "y := data.x with data.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-input-replacement-in-query-with-policies
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+    query: "y := input.x with input.x as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        r := 1
+    query: "y := data.t.r with data.t.r as upper"
+    error: "upper"
+
+  - note: with-builtin-name-as-function-replacement-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+        default g(_) := 1
+    query: "y := data.t.f(\"a\") with data.t.f as upper; z := data.t.g(\"b\") with data.t.g as upper"
+    want_result: {y: "A", z: "B"}
+
+  - note: with-builtin-name-as-input-replacement-in-function-with-other-definition
+    strict: false
+    modules:
+      - |
+        package test
+        import rego.v1
+        h(x) := y if { y := input.x with input.x as upper }
+        h(x) := 5
+        p := h(1)
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-by-short-name
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1
+        p := y if { y := r with r as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-rule-replacement-by-full-path
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1
+        p := y if { y := data.test.r with data.test.r as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-imported-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.cfg
+        p := y if { y := cfg.a with cfg.a as upper }
+    data: {cfg: {a: 1}}
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-imported-input-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        import input.x as ix
+        p := y if { y := ix with ix as upper }
+    input: {x: 1}
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-function-replacement-by-every-spelling
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        import data.lib.k as kk
+        f(x) := x
+        default g(_) := 0
+        a.b(x) := x
+        p1 := y if { y := f("a") with f as upper }
+        p2 := y if { y := f("a") with data.test.f as upper }
+        p3 := y if { y := g("a") with g as upper }
+        p4 := y if { y := lib.k("a") with lib.k as upper }
+        p5 := y if { y := kk("a") with kk as upper }
+        p6 := y if { y := a.b("a") with a.b as upper }
+        p7 := y if { y := lower("A") with lower as upper }
+        p8 := y if { y := data.lib.k("a") with data.lib.k as upper }
+      - |
+        package lib
+        import rego.v1
+        k(x) := x
+    query: data.test
+    want_result: {a: {}, p1: "A", p2: "A", p3: "A", p4: "A", p5: "A", p6: "A", p7: "A", p8: "A"}
+
+  - note: with-builtin-name-shadowed-by-local-as-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if { upper := 3; y := input.x with input.x as upper }
+    query: data.test.p
+    want_result: 3
+
+  - note: with-builtin-name-shadowed-by-rule-as-document-replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        upper := 4
+        p := y if { y := input.x with input.x as upper }
+    query: data.test.p
+    want_result: 4
+
+  - note: with-builtin-name-as-input-replacement-under-not
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { not input.x with input.x as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-builtin-name-as-nested-input-replacement-v0
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p = y { y := input.a.b with input.a.b as upper }
+    query: data.test.p
+    error: "upper"
+
+  - note: with-raw-string-key-names-replacement-function
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib as repl
+        f(x) := x
+        p1 := y if { y := f(1) with f as repl[`fake`] }
+        p2 := y if { y := f(1) with f as data.lib[`fake`] }
+        p3 := y if { y := f(1) with f as repl[`cfg`].fake }
+        p4 := y if { y := f(1) with f as repl[`cfg`][`fake`] }
+        p5 := y if { y := f(1) with f as repl["fake"] }
+        p6 := y if { y := f(1) with f as repl.arr[0] }
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+        cfg := {"fake": 7}
+        arr := [3]
+    query: data.test
+    want_result: {p1: 1001, p2: 1001, p3: 7, p4: 7, p5: 1001, p6: 3}
+
+  - note: with-raw-string-key-names-replacement-function-in-query
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(x) := x
+      - |
+        package lib
+        import rego.v1
+        fake(x) := 1000 + x
+    query: "y := data.t.f(1) with data.t.f as data.lib[`fake`]"
+    want_result: {y: 1001}
+
+  - note: with-builtin-name-as-replacement-of-rule-named-like-builtin
+    modules:
+      - |
+        package test
+        import rego.v1
+        concat := 5
+        p if { true with concat as upper }
+    query: data.test
+    error: "upper"
+
+  - note: with-builtin-name-as-replacement-of-rule-named-like-builtin-namespace
+    modules:
+      - |
+        package test
+        import rego.v1
+        json := {"marshal": 1}
+        p if { true with json.marshal as upper }
+    query: data.test
+    error: "upper"

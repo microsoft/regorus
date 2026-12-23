@@ -169,7 +169,7 @@ pub fn get_path_string(refr: &Expr, document: Option<&str>) -> Result<String> {
                 expression = refr;
             }
             Expr::RefBrack { refr, index, .. } => {
-                if let Expr::String { value, .. } = index.as_ref() {
+                if let Expr::String { value, .. } | Expr::RawString { value, .. } = index.as_ref() {
                     components.push(PathComponent::String(
                         value.as_string()?.as_ref().to_string(),
                     ));
@@ -193,7 +193,7 @@ pub fn get_path_string(refr: &Expr, document: Option<&str>) -> Result<String> {
 pub type FunctionTable = BTreeMap<String, (Vec<Ref<Rule>>, u8, Ref<Module>)>;
 
 /// The path of a ref whose components are all known statically (variables,
-/// fields and string-literal brackets), e.g. `data.a["b"].c`. `None` for a ref
+/// fields and string-literal brackets, quoted or raw), e.g. `data.a["b"].c`. `None` for a ref
 /// with any other bracket index, such as `a[input.k]` or `a[0]`.
 pub(crate) fn get_static_path_string(refr: &Expr) -> Result<Option<String>> {
     let mut expression = refr;
@@ -201,7 +201,9 @@ pub(crate) fn get_static_path_string(refr: &Expr) -> Result<Option<String>> {
         match expression {
             Expr::Var { .. } => break,
             Expr::RefDot { refr, .. } => expression = refr,
-            Expr::RefBrack { refr, index, .. } if matches!(index.as_ref(), Expr::String { .. }) => {
+            Expr::RefBrack { refr, index, .. }
+                if matches!(index.as_ref(), Expr::String { .. } | Expr::RawString { .. }) =>
+            {
                 expression = refr;
             }
             _ => return Ok(None),
@@ -272,6 +274,24 @@ pub fn gather_functions(modules: &[Ref<Module>]) -> Result<FunctionTable> {
                         (vec![rule.clone()], args.len() as u8, module.clone()),
                     );
                 }
+            }
+        }
+    }
+
+    // Default-only functions (e.g. `default f(_) := 1` with no definitions)
+    // have no bodies to evaluate, but their arity is still needed, e.g. to
+    // separate the output operand of `f(1, out)`.
+    for module in modules {
+        let module_path = get_path_string(&module.package.refr, Some("data"))?;
+        for rule in &module.policy {
+            if let Rule::Default { refr, args, .. } = rule.as_ref() {
+                if args.is_empty() {
+                    continue;
+                }
+                let full_path = get_path_string(refr, Some(module_path.as_str()))?;
+                table
+                    .entry(full_path)
+                    .or_insert_with(|| (Vec::new(), args.len() as u8, module.clone()));
             }
         }
     }

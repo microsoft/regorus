@@ -239,6 +239,8 @@ pub struct Analyzer {
     functions: FunctionTable,
     current_module_path: String,
     current_module_index: u32,
+    // Import alias -> import path (e.g. `lib` -> `data.lib`) of the current module.
+    current_imports: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +263,7 @@ impl Analyzer {
             functions: FunctionTable::new(),
             current_module_path: String::default(),
             current_module_index: 0,
+            current_imports: BTreeMap::new(),
         }
     }
 
@@ -294,6 +297,7 @@ impl Analyzer {
         query: &Ref<Query>,
     ) -> Result<Schedule> {
         self.add_rules_and_aliases(modules)?;
+        self.functions = gather_functions(modules)?;
 
         // Pre-allocate capacity for all modules based on their num_queries
         for (module_index, m) in modules.iter().enumerate() {
@@ -348,9 +352,14 @@ impl Analyzer {
         };
         // Imports, including default aliases (e.g. `mod` for `import data.pkg.mod`),
         // bind only in the module that declares them.
+        self.current_imports.clear();
         for import in &m.imports {
             if let Some(alias_span) = import_alias_span(import) {
                 scope.unscoped.insert(alias_span.source_str());
+                if let Ok(path) = get_path_string(&import.refr, None) {
+                    self.current_imports
+                        .insert(alias_span.text().to_string(), path);
+                }
             }
         }
         self.current_module_path = path;
@@ -937,6 +946,43 @@ impl Analyzer {
         self.analyze_rule_query(None, key, value, query, scope)
     }
 
+    /// True if the target of a `with` names a user function (possibly
+    /// default-only, through an import alias or by its short name) or a
+    /// builtin, rather than a document under `input` or `data`.
+    fn is_function_target(&self, refr: &Ref<Expr>) -> Result<bool> {
+        let Some(path) = get_static_path_string(refr)? else {
+            return Ok(false);
+        };
+        let Some((root, suffix)) = split_canonical_path_root(&path) else {
+            return Ok(false);
+        };
+        let import = match root {
+            "input" => return Ok(false),
+            "data" => None,
+            _ => self.current_imports.get(root),
+        };
+        if let Some(import) = import {
+            return Ok(self.functions.contains_key(&format!("{import}{suffix}")));
+        }
+        if root == "data" {
+            return Ok(self.functions.contains_key(&path));
+        }
+        if self
+            .functions
+            .contains_key(&format!("{}.{path}", self.current_module_path))
+        {
+            return Ok(true);
+        }
+        // A rule of the current package (e.g. `concat := 5`) shadows a
+        // like-named builtin.
+        let root_is_rule = self
+            .packages
+            .get(&self.current_module_path)
+            .is_some_and(|scope| scope.unscoped.iter().any(|v| v.text() == root));
+        Ok(!root_is_rule
+            && (path == "print" || crate::builtins::BUILTINS.contains_key(path.as_str())))
+    }
+
     /// A `with` replacement that names a builtin (e.g. `upper`, `json.marshal`)
     /// whose root no variable, rule or import binds refers to that builtin.
     fn is_builtin_replacement(expr: &Ref<Expr>, scope: &Scope) -> Result<bool> {
@@ -971,7 +1017,9 @@ impl Analyzer {
             let mut with_mods_used_vars = vec![];
             let mut with_mods_comprs = vec![];
             for wm in &stmt.with_mods {
-                if Self::is_builtin_replacement(&wm.r#as, &scope)? {
+                if self.is_function_target(&wm.refr)?
+                    && Self::is_builtin_replacement(&wm.r#as, &scope)?
+                {
                     continue;
                 }
                 let (mut used_vars, mut comprs) = Self::gather_used_vars_comprs_index_vars(

@@ -454,3 +454,13 @@ cases:
     rego_v0: false
     query: "count(xs) == 2; xs := [1, 2]"
     error: "xs"
+
+  - note: output operands of default-only and ordinary functions
+    modules:
+      - |
+        package t
+        import rego.v1
+        default g(_) := 9
+        f(x) := x + 1
+    query: "data.t.g(1, x); data.t.f(1, y)"
+    want_result: {x: 9, y: 2}
