@@ -119,7 +119,7 @@ impl RegoVM {
     }
 
     /// Rego treats arithmetic operand errors like other builtin errors:
-    /// undefined unless strict. Other languages (Azure Policy) keep them as errors.
+    /// undefined unless strict. Other languages keep them as errors.
     pub(super) const fn suppresses_arithmetic_error(&self, error: &VmError) -> bool {
         !self.strict_builtin_errors
             && self.undefined_on_arithmetic_error

@@ -46,6 +46,32 @@ cases:
       - "Mod { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
     want_error: "modulo on floating-point number"
+  - note: arithmetic_add_string_to_int_other_language
+    description: Languages other than Rego keep arithmetic type errors as errors in non-strict mode
+    metadata_language: "cedar"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_error: "Cannot add"
+
+  - note: arithmetic_add_string_to_int_rego_language
+    description: Rego programs make arithmetic type errors undefined in non-strict mode
+    metadata_language: "rego"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add"
   - note: arithmetic_mul_bool_by_int
     description: Multiplying boolean by int should error
     example_rego: "true * 5"

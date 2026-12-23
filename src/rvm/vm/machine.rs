@@ -222,7 +222,7 @@ pub struct RegoVM {
     pub(super) virtual_element_on_non_collection: bool,
 
     /// When `true`, non-strict arithmetic operand errors are undefined, as in
-    /// Rego. Azure Policy keeps them as errors.  Automatically set from
+    /// Rego. Other languages keep them as errors.  Automatically set from
     /// `program.metadata.language`.
     pub(super) undefined_on_arithmetic_error: bool,
 
@@ -386,7 +386,8 @@ impl RegoVM {
         // Azure Policy: loop over non-collection iterates a virtual Null element
         // (instead of vacuously succeeding over an empty collection).
         self.virtual_element_on_non_collection = program.metadata.language == "azure_policy";
-        self.undefined_on_arithmetic_error = program.metadata.language != "azure_policy";
+        self.undefined_on_arithmetic_error =
+            matches!(program.metadata.language.as_str(), "" | "rego");
 
         // Cache the metadata as a Value for LoadMetadata instructions
         self.metadata_value = program.metadata.to_value();

@@ -168,7 +168,7 @@ impl Program {
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            6 => {
+            6 | 7 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -236,7 +236,8 @@ impl Program {
                 program.literals = literals;
                 program.rule_tree = rule_tree;
                 program.rego_v0 = rego_v0;
-                program.needs_recompilation = false;
+                // Version 6 bytecode predates checked `:=` assignments; recompile it from sources.
+                program.needs_recompilation = version < Self::SERIALIZATION_VERSION;
 
                 // Apply the same supported bounds as compilation and serialization.
                 program.validate_limits()?;

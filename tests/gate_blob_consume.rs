@@ -101,7 +101,7 @@ fn future_version_is_rejected() {
 fn legacy_versions_still_take_the_recompile_path() {
     // Pinned on purpose: the decision above is about CURRENT-version blobs only. Do not turn the
     // documented legacy path into an error.
-    for v in 1..=5u32 {
+    for v in 1..=6u32 {
         let mut blob = sample();
         blob[4..8].copy_from_slice(&v.to_le_bytes());
         match consume(&blob)
@@ -309,4 +309,26 @@ fn forged_section_lengths_are_rejected_without_allocating() {
             "consume peaked at {rss} kB from a forged section length"
         );
     }
+}
+
+#[test]
+fn json_programs_from_older_formats_need_recompilation() {
+    let mut p = Program::new();
+    p.entry_points.insert("main".to_string(), 0usize);
+    let json = p.serialize_json().expect("serialize");
+    assert!(!Program::deserialize_json(&json)
+        .expect("current version")
+        .needs_recompilation());
+
+    let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    doc["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("serialization_version");
+    assert!(Program::deserialize_json(&doc.to_string())
+        .expect("unversioned")
+        .needs_recompilation());
+
+    doc["metadata"]["serialization_version"] = (Program::SERIALIZATION_VERSION + 1).into();
+    assert!(Program::deserialize_json(&doc.to_string()).is_err());
 }
