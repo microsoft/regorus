@@ -442,19 +442,21 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn handle_import_future_keywords(&mut self, comps: &[Span]) -> Result<bool> {
-        if comps.len() >= 2 && comps[0].text() == "future" && comps[1].text() == "keywords" {
+    // `comps` holds the source spans of the import path and `names` the decoded
+    // path components, so that `future.keywords["i\u0066"]` is treated as `if`.
+    fn handle_import_future_keywords(&mut self, comps: &[Span], names: &[String]) -> Result<bool> {
+        if comps.len() >= 2 && names[0] == "future" && names[1] == "keywords" {
             match comps.len().saturating_sub(2) {
                 1 if comps.len() >= 3 => {
                     let kw = &comps[2];
-                    if !FUTURE_KEYWORDS.contains(&kw.text()) {
+                    if !FUTURE_KEYWORDS.contains(&names[2].as_str()) {
                         return Err(self.source.error(
                             kw.line,
                             kw.col,
                             "invalid future keyword, must be one of: {contains, every, if, in}",
                         ));
                     }
-                    self.set_future_keyword(kw.text(), &Some(kw.clone()))?
+                    self.set_future_keyword(&names[2], &Some(kw.clone()))?
                 }
                 0 => {
                     let span = &comps[1];
@@ -476,7 +478,7 @@ impl<'source> Parser<'source> {
                 }
             }
             Ok(true)
-        } else if !comps.is_empty() && comps[0].text() == "future" {
+        } else if !comps.is_empty() && names[0] == "future" {
             let s = &comps[0];
             Err(self
                 .source
@@ -2404,8 +2406,7 @@ impl<'source> Parser<'source> {
     }
 
     fn check_and_add_import(&self, import: Import, imports: &mut Vec<Import>) -> Result<()> {
-        let ref_comps = Self::get_path_ref_components(&import.refr)?;
-        let comps: Vec<&str> = ref_comps.iter().map(|s| s.text()).collect();
+        let comps = Self::get_static_string_path_components(&import.refr)?;
 
         if comps.len() >= 2 && comps[0] == "future" && comps[1] == "keywords" {
             imports.push(import);
@@ -2415,8 +2416,7 @@ impl<'source> Parser<'source> {
         }
 
         for imp in imports.iter() {
-            let imp_comps = Self::get_path_ref_components(&imp.refr)?;
-            let imp_comps: Vec<&str> = imp_comps.iter().map(|s| s.text()).collect();
+            let imp_comps = Self::get_static_string_path_components(&imp.refr)?;
 
             let shadow = match (&imp.r#as, &import.r#as) {
                 (Some(i1), Some(i2)) if i1.text() == i2.text() => true,
@@ -2457,12 +2457,12 @@ impl<'source> Parser<'source> {
     fn check_v1_import_names(&self, imports: &[Import]) -> Result<()> {
         let mut seen: BTreeMap<String, (&Import, bool)> = BTreeMap::new();
         for import in imports {
-            let comps = Self::get_path_ref_components(&import.refr)?;
+            let comps = Self::get_static_string_path_components(&import.refr)?;
             let is_keyword_import =
-                matches!(comps.first().map(|c| c.text()), Some("future" | "rego"));
+                matches!(comps.first().map(String::as_str), Some("future" | "rego"));
             let name = match (&import.r#as, comps.last()) {
                 (Some(alias), _) => alias.text().to_string(),
-                (None, Some(last)) => last.text().to_string(),
+                (None, Some(last)) => last.clone(),
                 (None, None) => continue,
             };
             match seen.get(&name) {
@@ -2487,8 +2487,12 @@ impl<'source> Parser<'source> {
             let refr = Ref::new(self.parse_path_ref()?);
 
             let comps = Self::get_path_ref_components(&refr)?;
+            let names = Self::get_static_string_path_components(&refr)?;
+            if names.len() != comps.len() {
+                bail!(refr.span().error("invalid import path"));
+            }
             span.end = self.end;
-            if !matches!(comps[0].text(), "data" | "future" | "input" | "rego") {
+            if !matches!(names[0].as_str(), "data" | "future" | "input" | "rego") {
                 return Err(self.source.error(
                     comps[0].line,
                     comps[0].col,
@@ -2496,19 +2500,18 @@ impl<'source> Parser<'source> {
                 ));
             }
 
-            let is_future_kw =
-                if comps.len() == 2 && comps[0].text() == "rego" && comps[1].text() == "v1" {
-                    self.turn_on_rego_v1(&Some(span.clone()))?;
-                    true
-                } else if comps[0].text() == "rego" {
-                    return Err(self.source.error(
-                        comps[0].line,
-                        comps[0].col,
-                        &format!("invalid import `{}`, must be `rego.v1`", refr.span().text()),
-                    ));
-                } else {
-                    self.handle_import_future_keywords(&comps)?
-                };
+            let is_future_kw = if names.len() == 2 && names[0] == "rego" && names[1] == "v1" {
+                self.turn_on_rego_v1(&Some(span.clone()))?;
+                true
+            } else if names[0] == "rego" {
+                return Err(self.source.error(
+                    comps[0].line,
+                    comps[0].col,
+                    &format!("invalid import `{}`, must be `rego.v1`", refr.span().text()),
+                ));
+            } else {
+                self.handle_import_future_keywords(&comps, &names)?
+            };
 
             let var = if self.token_text() == "as" {
                 if is_future_kw {

@@ -742,6 +742,22 @@ cases:
         import future.keywords.xyz
     query: data.test
     error: invalid future keyword
+  - note: unknown escaped future keyword import
+    modules:
+      - |
+        package test
+        import future.keywords["i\u0067"]
+    query: data.test
+    error: invalid future keyword
+  - note: v1 escaped import name shadows import
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.foo
+        import data.bar["f\u006fo"]
+    query: data.test
+    error: import shadows following import defined earlier
   - note: rego.v1 import after rules applies to whole module
     modules:
       - |

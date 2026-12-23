@@ -338,8 +338,8 @@ impl Analyzer {
 
             for import in &m.imports {
                 // Ensure default alias imports (e.g. import data.pkg.mod) are visible to this scope.
-                if let Some(alias_span) = import_alias_span(import) {
-                    scope.unscoped.insert(alias_span.source_str());
+                if let Some(alias) = import_alias(import)? {
+                    scope.unscoped.insert(alias);
                 }
             }
         }
@@ -1229,8 +1229,8 @@ pub fn compute_module_globals(
 
         // Add import aliases specific to this module
         for import in &m.imports {
-            if let Some(alias_span) = import_alias_span(import) {
-                crate::Rc::make_mut(&mut module_globals).insert(alias_span.text().to_string());
+            if let Some(alias) = import_alias(import)? {
+                crate::Rc::make_mut(&mut module_globals).insert(alias.text().to_string());
             }
         }
 
@@ -1262,23 +1262,36 @@ pub fn compute_module_globals(
 }
 
 // Extract the binding name an import contributes, even without an explicit `as` clause.
-fn import_alias_span(import: &Import) -> Option<Span> {
+fn import_alias(import: &Import) -> Result<Option<SourceStr>> {
     if let Some(alias) = &import.r#as {
-        return Some(alias.clone());
+        return Ok(Some(alias.source_str()));
     }
 
     // `future.keywords` and `rego.v1` imports do not bind a name.
-    if matches!(get_root_var(&import.refr).ok()?.text(), "future" | "rego") {
-        return None;
+    if matches!(get_root_var(&import.refr)?.text(), "future" | "rego") {
+        return Ok(None);
     }
 
-    match import.refr.as_ref() {
-        RefDot { field, .. } => Some(field.0.clone()),
+    Ok(match import.refr.as_ref() {
+        RefDot { field, .. } => Some(field.0.source_str()),
         RefBrack { index, .. } => match index.as_ref() {
-            Expr::String { span, .. } => Some(span.clone()),
+            Expr::String { span, value, .. } => {
+                let name = value.as_string()?;
+                if span.text() == name.as_ref() {
+                    Some(span.source_str())
+                } else {
+                    // The literal contains escapes; bind the decoded name.
+                    let source = Source::from_contents(
+                        span.source.get_path().clone(),
+                        name.as_ref().to_string(),
+                    )?;
+                    let end = u32::try_from(name.len())?;
+                    Some(SourceStr::new(source, 0, end))
+                }
+            }
             _ => None,
         },
-        Var { span, .. } => Some(span.clone()),
+        Var { span, .. } => Some(span.source_str()),
         _ => None,
-    }
+    })
 }

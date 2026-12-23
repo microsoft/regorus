@@ -348,3 +348,43 @@ cases:
         p := data.lib.value
     query: data.rules.p
     want_result: 2
+  - note: v0_escaped_future_keyword_import
+    rego_v0: true
+    modules:
+      - |
+        package rules
+        import future.keywords["i\u0066"]
+        p if { true }
+    query: data.rules.p
+    want_result: true
+  - note: v0_escaped_rego_v1_import
+    rego_v0: true
+    modules:
+      - |
+        package rules
+        import rego["v\u0031"]
+        p contains 1 if { true }
+    query: data.rules.p
+    want_result:
+      set!: [1]
+  - note: escaped_import_binds_decoded_name
+    modules:
+      - |
+        package bar
+        foo := 1
+      - |
+        package rules
+        import data.bar["f\u006fo"]
+        p := foo
+        q if { foo == 1; p == 1 }
+    query: data.rules.q
+    want_result: true
+  - note: escaped_import_with_distinct_name
+    modules:
+      - |
+        package rules
+        import data.foo
+        import data.bar["f\u006fx"]
+        p := 1
+    query: data.rules.p
+    want_result: 1
