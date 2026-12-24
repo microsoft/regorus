@@ -191,12 +191,12 @@ impl RegoVM {
                 self.builtin_limit_exceeded = true;
                 self.dummy_exprs = dummy_exprs;
                 self.cached_builtin_args = args;
-                if let Some(crate::LimitError::TimeLimitExceeded { elapsed, limit }) =
+                if let Some(&crate::LimitError::TimeLimitExceeded { elapsed, limit }) =
                     e.downcast_ref::<crate::LimitError>()
                 {
                     return Err(VmError::TimeLimitExceeded {
-                        elapsed: *elapsed,
-                        limit: *limit,
+                        elapsed,
+                        limit,
                         pc: self.pc,
                     });
                 }
