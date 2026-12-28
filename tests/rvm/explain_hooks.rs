@@ -194,8 +194,14 @@ struct Run {
 }
 
 fn compile(policy: &str, query: &str) -> Result<Arc<Program>> {
+    compile_modules(&[policy], query)
+}
+
+fn compile_modules(policies: &[&str], query: &str) -> Result<Arc<Program>> {
     let mut engine = Engine::new();
-    engine.add_policy("test.rego".to_string(), policy.to_string())?;
+    for (index, policy) in policies.iter().enumerate() {
+        engine.add_policy(format!("test{index}.rego"), policy.to_string())?;
+    }
     let entrypoint: Rc<str> = query.into();
     let compiled = engine.compile_with_entrypoint(&entrypoint)?;
     Ok(Compiler::compile_from_policy(&compiled, &[query])?)
@@ -234,8 +240,11 @@ fn run_program(program: &Arc<Program>, input: &str, mode: ExecutionMode, strict:
 /// Runs `query` in both modes, checks that both deliver the same events and
 /// result, and returns the run-to-completion run.
 fn run_with(policy: &str, query: &str, input: &str, strict: bool) -> Run {
-    let program = compile(policy, query).unwrap();
-    let [first, second] = MODES.map(|mode| run_program(&program, input, mode, strict));
+    run_both(&compile(policy, query).unwrap(), input, strict)
+}
+
+fn run_both(program: &Arc<Program>, input: &str, strict: bool) -> Run {
+    let [first, second] = MODES.map(|mode| run_program(program, input, mode, strict));
     let strip = |run: &Run| -> Vec<(Option<HookContext>, Event)> {
         run.events
             .iter()
@@ -1499,96 +1508,62 @@ fn invocation_subtree_cache_reuse_late_recorder_preserves_unknown_identity() {
 }
 
 #[test]
-fn invocation_mixed_mode_error_keeps_terminal_events_for_every_started_call() {
-    let mut engine = Engine::new();
-    for (name, policy) in [
-        (
-            "helpers.rego",
-            "package helpers\nf(x) := x\np := f(input.x)\n",
-        ),
-        ("t.rego", "package t\nr := data[input.ns].p\n"),
-    ] {
-        engine
-            .add_policy(name.to_string(), policy.to_string())
-            .unwrap();
-    }
-    let entrypoint: Rc<str> = "data.t.r".into();
-    let compiled = engine.compile_with_entrypoint(&entrypoint).unwrap();
-    let program = Compiler::compile_from_policy(&compiled, &["data.t.r"]).unwrap();
-    for mode in MODES {
-        let mut unrecorded = RegoVM::new();
-        unrecorded.load_program(program.clone());
-        unrecorded.set_execution_mode(mode);
-        unrecorded.set_input(v(r#"{"ns":"helpers","x":1}"#));
-        let baseline = execute(&mut unrecorded, mode);
-        let fixture = Fixture::default();
-        let mut vm = RegoVM::new();
-        vm.load_program(program.clone());
-        vm.set_execution_mode(mode);
-        vm.set_input(v(r#"{"ns":"helpers","x":1}"#));
-        vm.set_explanation_recorder(Box::new(fixture.clone()));
-        let result = execute(&mut vm, mode);
-        assert_eq!(
-            format!("{result:?}"),
-            format!("{baseline:?}"),
-            "{mode:?}: invocation bookkeeping changed evaluation behavior"
-        );
-        if mode == ExecutionMode::RunToCompletion {
-            assert_eq!(result.as_ref().unwrap(), &v("1"));
-        }
-        // Mixed-mode evaluation can already fail. Replacing the program must
-        // terminate any remaining captured invocations without losing one.
-        vm.load_program(program.clone());
-        let calls = fixture.calls();
-        assert!(
-            calls.iter().any(|record| matches!(
-                record,
-                CallRecord::Start(_, event)
-                    if program.rule_infos[usize::from(event.rule_index)].name == "data.helpers.f"
-            )),
-            "{mode:?}: helper invocation was not reached: {calls:?}"
-        );
-        let mut started: Vec<_> = calls
-            .iter()
-            .filter_map(|record| match record {
-                CallRecord::Start(_, event) => Some(event.call_instance),
-                _ => None,
-            })
-            .collect();
-        let mut ended: Vec<_> = calls
-            .iter()
-            .filter_map(|record| match record {
-                CallRecord::End(context, _, _) => context.call_instance,
-                _ => None,
-            })
-            .collect();
-        started.sort_unstable();
-        ended.sort_unstable();
-        assert_eq!(
-            ended, started,
-            "{mode:?}: invocation events were lost before error/reset cleanup; result={result:?}, calls={calls:?}"
-        );
-        if mode == ExecutionMode::Suspendable {
-            let child = calls
-                .iter()
-                .find_map(|record| match record {
-                    CallRecord::Start(_, event)
-                        if program.rule_infos[usize::from(event.rule_index)].name
-                            == "data.helpers.f" =>
-                    {
-                        Some(event.call_instance)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            assert!(
-                calls.iter().any(|record| matches!(
-                    record, CallRecord::End(context, None, None)
-                        if context.call_instance == Some(child)
-                )),
-                "pending helper must abort, not fabricate completion: {calls:?}"
-            );
-        }
+fn package_reads_report_the_same_events_in_both_modes() {
+    let program = compile_modules(
+        &[
+            "package lib\nimport rego.v1\na := [x | some x in l]\nl := [1, f(1)]\nf(x) := x + 1 if x > 0\n",
+            "package t\nimport rego.v1\np := [data.lib[n] | some n in input.names]\nq := [p, r]\nr := data.lib.a\n",
+        ],
+        "data.t.q",
+    )
+    .unwrap();
+    let run = run_both(&program, r#"{"names":["a","l"]}"#, false);
+    assert_eq!(run.result.as_ref().unwrap(), &v("[[[1,2],[1,2]],[1,2]]"));
+    assert_eq!(run.call_ids("data.lib.f").len(), 1);
+    assert!(run.contexts().iter().any(|context| context.in_comprehension
+        && context
+            .rule_index
+            .is_some_and(|index| { program.rule_infos[usize::from(index)].name == "data.lib.a" })));
+
+    // The second read is outside the comprehension, below a deeper call.
+    let program = compile_modules(
+        &[
+            "package c\nimport rego.v1\nx if input.l[_] == 1\n",
+            "package d\nimport rego.v1\ny if input.l[_] == 1\n",
+            "package t\nimport rego.v1\nhelper if data.d[input.m]\nr if { a := [z | z := data.c[input.n]]; count(a) == 1; helper }\n",
+        ],
+        "data.t.r",
+    )
+    .unwrap();
+    let run = run_both(&program, r#"{"l":[1],"n":"x","m":"y"}"#, false);
+    assert_eq!(run.result.as_ref().unwrap(), &v("true"));
+}
+
+#[test]
+fn host_await_in_a_package_read_ends_every_started_call() {
+    let program = compile_modules(
+        &[
+            "package helpers\nf(x) := __builtin_host_await(x, \"id\")\np := f(input.x)\n",
+            "package t\nr := data[input.ns].p\n",
+        ],
+        "data.t.r",
+    )
+    .unwrap();
+    let run = run_program(
+        &program,
+        r#"{"ns":"helpers","x":1}"#,
+        ExecutionMode::Suspendable,
+        false,
+    );
+    let error = run.result.as_ref().unwrap_err().to_string();
+    assert!(
+        error.contains("not supported in run-to-completion execution"),
+        "{error}"
+    );
+    for name in ["data.t.r", "data.helpers.p", "data.helpers.f"] {
+        let ids = run.call_ids(name);
+        assert_eq!(ids.len(), 1, "{name}: {:?}", run.calls);
+        assert_eq!(run.call_end(ids[0]), (None, None), "{name}");
     }
 }
 

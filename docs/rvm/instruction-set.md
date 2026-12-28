@@ -191,6 +191,8 @@ Parameter tables:
   the identifier register. Missing responses raise `VmError::HostAwaitResponseMissing`.
 - Suspendable: emits `InstructionOutcome::Suspend` with `SuspendReason::HostAwait`.
   The host must resume with a value that will be written into `dest`.
+  In a rule run by a package read, it raises
+  `VmError::UnsupportedSuspendInRunToCompletion` instead.
 
 ### Registered host-await builtins
 

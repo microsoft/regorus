@@ -31,6 +31,7 @@ impl RegoVM {
                     | VmError::SerializationDepthExceeded { .. }
                     | VmError::InstructionLimitExceeded { .. }
                     | VmError::NumericOverflow { .. }
+                    | VmError::UnsupportedSuspendInRunToCompletion { .. }
             )
     }
 
@@ -391,11 +392,15 @@ impl RegoVM {
             current_body_index: 0,
         });
 
+        // A package read in suspendable mode also gets here. Its rules run in
+        // the native loop, which does not run suspendable frames.
+        let caller_mode = mem::replace(&mut self.execution_mode, ExecutionMode::RunToCompletion);
         let execution_result = self.execute_rule_definitions_common(
             &rule_definitions,
             &rule_info,
             function_call_params,
         );
+        self.execution_mode = caller_mode;
 
         let call_context = self.call_rule_stack.pop();
         // A cleanup diagnostic must not replace a fatal execution error.

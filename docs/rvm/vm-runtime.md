@@ -272,6 +272,11 @@ checks do not establish a universal host-stack guarantee.
 - Suspension: `InstructionOutcome::Suspend` records a `SuspendReason` (host
   await, breakpoint, step) and stores the last result snapshot. Host code calls
   `resume(resume_value)` to continue.
+- Reading a package (`data.pkg`), or a rule by a computed name (`data.pkg[name]`),
+  runs the rules it needs to completion on the native stack. A `HostAwait` in one
+  of those rules cannot suspend and fails the query with
+  `VmError::UnsupportedSuspendInRunToCompletion`. A rule that was already
+  evaluated is not run again.
 - Completion: when `execution_stack` becomes empty the VM sets
   `ExecutionState::Completed { result }`.
 - With `allocator-memory-limits`, the VM retains a checked requested-byte
