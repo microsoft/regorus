@@ -1006,3 +1006,93 @@ cases:
         p := data.lib[`a`]
     query: data.test.p
     want_result: {"deny": true}
+
+  # `with` does not compile in the RVM, so these fail if the function is compiled.
+  - note: unused_function_beside_base_data
+    data: {"lib": {"s": {"x": 5}}}
+    input: {"k": "s"}
+    modules:
+      - |
+        package lib
+        g := input.z
+        f(x) := y if { y := g with input.z as x }
+      - |
+        package test
+        p := data.lib[input.k].x
+    query: data.test.p
+    want_result: 5
+
+  - note: unused_function_beside_rule
+    data: {}
+    input: {"k": "s"}
+    modules:
+      - |
+        package lib
+        g := input.z
+        s := {"x": 6}
+        f(x) := y if { y := g with input.z as x }
+      - |
+        package test
+        p := data.lib[input.k].x
+    query: data.test.p
+    want_result: 6
+
+  - note: unused_function_in_package_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package lib
+        g := input.z
+        s := 6
+        f(x) := y if { y := g with input.z as x }
+      - |
+        package test
+        p := data.lib
+    query: data.test.p
+    want_result: {"s": 6}
+
+  - note: unused_default_function_in_package_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package lib
+        g := input.z
+        s := 6
+        default f(_) := 0
+        f(x) := y if { y := g with input.z as x }
+      - |
+        package test
+        p := data.lib
+    query: data.test.p
+    want_result: {"s": 6}
+
+  - note: key_selects_function
+    data: {}
+    input: {"k": "f"}
+    modules:
+      - |
+        package lib
+        s := {"x": 6}
+        f(x) := {"x": x}
+      - |
+        package test
+        p := data.lib[input.k].x
+    query: data.test.p
+    want_result: "#undefined"
+
+  # The function table stores `t[1].g` as `t.g`, which must not hide the rule `t.g`.
+  - note: function_name_like_rule
+    data: {}
+    input: {"k": "g"}
+    modules:
+      - |
+        package lib
+        t[1].g(x) := x
+        t.g := 5
+      - |
+        package test
+        p := data.lib.t[input.k]
+    query: data.test.p
+    want_result: 5

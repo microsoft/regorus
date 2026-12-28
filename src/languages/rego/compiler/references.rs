@@ -23,7 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ast::{Expr, ExprRef};
+use crate::ast::{Expr, ExprRef, Rule, RuleHead};
 
 /// Component of a reference chain - either a literal field or a dynamic expression
 #[derive(Debug, Clone)]
@@ -204,6 +204,8 @@ impl<'a> Compiler<'a> {
             .chain(self.policy.inner.default_rules.keys())
             // A prefix of a rule path, such as `data.t.a` for `a.b := 1`, is not a rule.
             .filter(|rule_path| self.policy.inner.rule_paths.contains(*rule_path))
+            // Functions are not part of a package's value.
+            .filter(|rule_path| !self.is_function_path(rule_path))
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
             .collect();
@@ -252,6 +254,20 @@ impl<'a> Compiler<'a> {
         // No rules involved - simple data access
         let data_reg = self.resolve_variable("data", span)?;
         self.compile_chain_access(data_reg, &chain.components, span)
+    }
+
+    fn is_function_path(&self, rule_path: &str) -> bool {
+        self.policy.inner.rules.get(rule_path).is_some_and(|rules| {
+            rules.iter().all(|rule| {
+                matches!(
+                    rule.as_ref(),
+                    Rule::Spec {
+                        head: RuleHead::Func { .. },
+                        ..
+                    }
+                )
+            })
+        })
     }
 
     /// The parser records the v0 set rule `a.b { ... }` at `a.b`, so reading it through
