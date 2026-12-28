@@ -1,0 +1,604 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# `x := <undefined>` is undefined, so the body fails there.
+cases:
+  - note: missing_input_path
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a.b }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: negated_local_from_missing_input
+    input: {"a": {}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a.b; not x }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: negated_comparison_on_missing_input
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { role := input.user.role; not role == "guest" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: negated_comparison_on_present_input
+    input: {"user": {"role": "admin"}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { role := input.user.role; not role == "guest" }
+    query: data.test.p
+    want_result: true
+
+  - note: missing_data_path
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := data.nope; not x }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: undefined_rule
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := input.a.b
+        p if { x := r; not x }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: undefined_value_through_a_second_local
+    input: {"a": {}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a; y := x.b; not y }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: falsy_and_empty_values_are_defined
+    input: {"false": false, "null": null, "zero": 0, "string": "", "array": [], "object": {}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains k if {
+          some k in ["false", "null", "zero", "string", "array", "object"]
+          x := input[k]
+        }
+    query: data.test.p
+    want_result:
+      set!: ["array", "false", "null", "object", "string", "zero"]
+
+  - note: empty_set_is_defined
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := {v | v := input.missing}; count(x) == 0 }
+    query: data.test.p
+    want_result: true
+
+  - note: wildcard_from_missing_input
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { _ := input.u }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: wildcard_from_false
+    input: {"u": false}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { _ := input.u }
+    query: data.test.p
+    want_result: true
+
+  - note: array_pattern_from_missing_input
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [_, _] := input.pair }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_with_undefined_element
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [x, _] := [1, input.missing]; x == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_with_defined_elements
+    input: {"b": false}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [x, _] := [1, input.b]; x == 1 }
+    query: data.test.p
+    want_result: true
+
+  - note: object_pattern_from_missing_input
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {"k": _} := input.obj }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_pattern_with_undefined_value
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {"k": _, "j": x} := {"k": input.missing, "j": 1}; x == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: builtin_with_undefined_argument
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { n := count(input.xs); not n > 0 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: builtin_error_is_undefined
+    input: {"s": "abc"}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { n := to_number(input.s); not n == 1 }
+    query: data.test.p
+    allow_interpreter_incorrect_behavior: true
+    want_result: "#undefined"
+
+  - note: function_without_a_matching_body
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := 1 if x == 1
+        p if { v := f(2); not v }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: function_with_undefined_argument
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { v := f(input.missing); not v }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: undefined_local_in_function_body
+    input: {"users": [{}, {"role": "admin"}, {"role": "guest"}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) if { y := x.role; not y == "guest" }
+        p := [v | some u in input.users; v := f(u)]
+    query: data.test.p
+    want_result: [true]
+
+  - note: negated_function_with_undefined_local
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) if { y := x.role; not y == "guest" }
+        p if not f(input)
+    query: data.test.p
+    want_result: true
+
+  - note: loop_skips_items_without_the_field
+    input: {"xs": [{}, {"k": false}, {"k": true}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains i if { some i, x in input.xs; k := x.k; not k }
+    query: data.test.p
+    want_result:
+      set!: [1]
+
+  - note: comprehension_skips_items_without_the_field
+    input: {"xs": [{}, {"k": false}, {"k": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [i | some i, x in input.xs; _ := x.k]
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: nested_comprehension_in_assignment
+    input: {"xs": [{}, {"k": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [y | some x in input.xs; y := [z | z := x.k]]
+    query: data.test.p
+    want_result: [[], [1]]
+
+  - note: every_with_undefined_local
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every a in [1, 9] { a > 0; _ := input.missing } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: every_with_undefined_call_argument
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        k(x, y) := y
+        p if { every a in [1, 9] { a > 0; z := k(input.missing, 1) } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: every_fails_when_one_item_is_undefined
+    input: {"xs": [{"k": false}, {}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every x in input.xs { k := x.k; not k } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: every_with_defined_locals
+    input: {"xs": [{"k": false}, {"k": false}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every x in input.xs { k := x.k; not k } }
+    query: data.test.p
+    want_result: true
+
+  - note: every_over_an_empty_domain
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every _ in [] { _ := input.missing } }
+    query: data.test.p
+    want_result: true
+
+  - note: nested_every_with_undefined_local
+    input: {"xs": [{"ys": [{"k": 1}]}, {"ys": [{}]}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every x in input.xs { every y in x.ys { _ := y.k } } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: negated_rule_with_undefined_every
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        q if { every _ in [1] { _ := input.missing } }
+        p if not q
+    query: data.test.p
+    want_result: true
+
+  - note: default_applies
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default p := "deny"
+        p := "allow" if { x := input.role; not x == "guest" }
+    query: data.test.p
+    want_result: "deny"
+
+  - note: else_applies
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1 if { x := input.role; not x == "guest" } else := 2
+    query: data.test.p
+    want_result: 2
+
+  - note: later_body_applies
+    input: {"b": true}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1 if { x := input.a; not x }
+        p := 2 if { x := input.b; x }
+    query: data.test.p
+    want_result: 2
+
+  - note: partial_set_member_is_not_added
+    input: {"b": false}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains "a" if { _ := input.a }
+        p contains "b" if { _ := input.b }
+    query: data.test.p
+    want_result:
+      set!: ["b"]
+
+  - note: partial_object_key_is_not_added
+    input: {"b": false}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[k] := 2 if { some k in ["a", "b"]; _ := input[k] }
+    query: data.test.p
+    want_result: {"b": 2}
+
+  - note: undefined_rule_in_another_package
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        p if { x := lib.role; not x == "guest" }
+      - |
+        package lib
+        import rego.v1
+        role := input.role
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: rego_v0
+    input: {}
+    modules:
+      - |
+        package test
+        p { role := input.role; not role == "guest" }
+    query: data.test.p
+    rego_v0: true
+    want_result: "#undefined"
+
+  - note: negated_comparison_on_missing_input_suspendable
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { role := input.user.role; not role == "guest" }
+    query: data.test.p
+    execution_mode: suspendable
+    want_result: "#undefined"
+
+  - note: wildcard_from_missing_input_suspendable
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { _ := input.u }
+    query: data.test.p
+    execution_mode: suspendable
+    want_result: "#undefined"
+
+  - note: loop_skips_items_without_the_field_suspendable
+    input: {"xs": [{}, {"k": false}, {"k": true}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains i if { some i, x in input.xs; k := x.k; not k }
+    query: data.test.p
+    execution_mode: suspendable
+    want_result:
+      set!: [1]
+
+  - note: every_fails_when_one_item_is_undefined_suspendable
+    input: {"xs": [{"k": false}, {}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every x in input.xs { k := x.k; not k } }
+    query: data.test.p
+    execution_mode: suspendable
+    want_result: "#undefined"
+
+  - note: undefined_local_in_function_body_suspendable
+    input: {"users": [{}, {"role": "admin"}, {"role": "guest"}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) if { y := x.role; not y == "guest" }
+        p := [v | some u in input.users; v := f(u)]
+    query: data.test.p
+    execution_mode: suspendable
+    want_result: [true]
+
+  - note: else_applies_suspendable
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := 1 if { x := input.role; not x == "guest" } else := 2
+    query: data.test.p
+    execution_mode: suspendable
+    want_result: 2
+
+  - note: iteration_skips_items_without_the_field
+    input: {"xs": [{}, {"k": false}, {"k": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [x | x := input.xs[_].k]
+    query: data.test.p
+    want_result: [false, 1]
+
+  - note: iteration_finds_no_item_with_the_field
+    input: {"xs": [{}, {"j": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.xs[_].k; not x }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: iteration_continues_after_an_item_without_the_field
+    input: {"xs": [{}, {"k": false}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { _ := input.xs[_].k }
+    query: data.test.p
+    want_result: true
+
+  - note: lookup_with_missing_key
+    input: {"roles": {"alice": "guest"}, "user": "bob"}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { role := input.roles[input.user]; not role == "guest" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: lookup_with_undefined_key
+    input: {"roles": {"alice": "guest"}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { role := input.roles[input.user]; not role == "guest" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_does_not_match_an_object
+    input: {"v": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [x, _] := input.v; not x }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_of_wildcards_does_not_match_an_object
+    input: {"v": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [_, _] := input.v }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: nested_array_pattern_does_not_match_an_object
+    input: {"v": {"a": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [[_], y] := [input.v, 1]; y == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_in_object_pattern_does_not_match_an_object
+    input: {"v": {"k": {"role": "guest"}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {"k": [x]} := input.v; not x == "guest" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_binds_falsy_elements
+    input: {"v": [false, null]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [x, y] := input.v; not x; y == null }
+    query: data.test.p
+    want_result: true
+
+  - note: iteration_index_is_bound_when_the_field_is_defined
+    input: {"xs": [{}, {"k": false}, {"k": true}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [i | k := input.xs[i].k; not k]
+    query: data.test.p
+    want_result: [1]
+
+  - note: every_with_iteration_over_missing_fields
+    input: {"xs": [{}, {}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every _ in [1] { k := input.xs[_].k; not k } }
+    query: data.test.p
+    want_result: "#undefined"
