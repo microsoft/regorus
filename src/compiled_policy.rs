@@ -235,6 +235,7 @@ pub(crate) struct CompiledPolicyData {
 
     // Evaluation settings
     pub(crate) strict_builtin_errors: bool,
+    pub(crate) max_native_evaluation_depth: Option<usize>,
 
     // The semantics of extensions ought to be changes to be more Clone friendly.
     pub(crate) extensions: Map<String, (u8, Rc<Box<dyn Extension>>)>,
