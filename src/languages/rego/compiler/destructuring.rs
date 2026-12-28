@@ -7,7 +7,7 @@ use crate::compiler::destructuring_planner::plans::{
     AssignmentPlan, BindingPlan, DestructuringPlan, WildcardSide,
 };
 use crate::lexer::Span;
-use crate::rvm::instructions::{GuardMode, Instruction};
+use crate::rvm::instructions::{BuiltinCallParams, GuardMode, Instruction};
 use crate::value::Value;
 use anyhow::{bail, Result};
 
@@ -265,9 +265,11 @@ impl<'a> Compiler<'a> {
             }
             DestructuringPlan::Array { element_plans } => {
                 self.assert_array_length(value_register, element_plans.len(), span)?;
+                // Sets and objects also have a length and may contain the indices.
+                let mut spare = Some(self.assert_type(value_register, "is_array", span)?);
                 for (index, element_plan) in element_plans.iter().enumerate() {
                     let literal_idx = self.add_literal(Value::from(index));
-                    let element_reg = self.alloc_register()?;
+                    let element_reg = self.reuse_or_alloc_register(&mut spare)?;
                     self.emit_instruction(
                         Instruction::IndexLiteral {
                             dest: element_reg,
@@ -291,9 +293,10 @@ impl<'a> Compiler<'a> {
                 field_plans,
                 dynamic_fields,
             } => {
+                let mut spare = Some(self.assert_type(value_register, "is_object", span)?);
                 for (key, field_plan) in field_plans {
                     let literal_idx = self.add_literal(key.clone());
-                    let field_reg = self.alloc_register()?;
+                    let field_reg = self.reuse_or_alloc_register(&mut spare)?;
                     self.emit_instruction(
                         Instruction::IndexLiteral {
                             dest: field_reg,
@@ -315,7 +318,7 @@ impl<'a> Compiler<'a> {
                 for (key_expr, field_plan) in dynamic_fields {
                     let key_reg =
                         self.compile_rego_expr_with_span(key_expr, key_expr.span(), false)?;
-                    let field_reg = self.alloc_register()?;
+                    let field_reg = self.reuse_or_alloc_register(&mut spare)?;
                     self.emit_instruction(
                         Instruction::Index {
                             dest: field_reg,
@@ -387,6 +390,40 @@ impl<'a> Compiler<'a> {
         let literal_idx = self.add_literal(value.clone());
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::Load { dest, literal_idx }, span);
+        Ok(dest)
+    }
+
+    fn reuse_or_alloc_register(&mut self, spare: &mut Option<Register>) -> Result<Register> {
+        match spare.take() {
+            Some(register) => Ok(register),
+            None => Ok(self.alloc_register()?),
+        }
+    }
+
+    /// Fail the body unless `type_check`, an `is_*` builtin, accepts the value.
+    /// Returns the register of the check, which is free to reuse.
+    fn assert_type(
+        &mut self,
+        value_register: Register,
+        type_check: &str,
+        span: &Span,
+    ) -> Result<Register> {
+        let builtin_index = self.get_builtin_index(type_check)?;
+        let dest = self.alloc_register()?;
+        let params_index = self.program.add_builtin_call_params(BuiltinCallParams {
+            dest,
+            builtin_index,
+            num_args: 1,
+            args: [value_register, 0, 0, 0, 0, 0, 0, 0],
+        });
+        self.emit_instruction(Instruction::BuiltinCall { params_index }, span);
+        self.emit_instruction(
+            Instruction::Guard {
+                register: dest,
+                mode: GuardMode::Condition,
+            },
+            span,
+        );
         Ok(dest)
     }
 
