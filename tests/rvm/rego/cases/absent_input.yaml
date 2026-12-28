@@ -256,3 +256,24 @@ cases:
         p := 5
     query: data.test.p
     want_result: 5
+
+  # An input that is set to null is not a missing input.
+  - note: null_input_equals_null
+    data: {}
+    input: null
+    modules:
+      - |
+        package test
+        p if input == null
+    query: data.test.p
+    want_result: true
+
+  - note: null_input_value
+    data: {}
+    input: null
+    modules:
+      - |
+        package test
+        p := [input]
+    query: data.test.p
+    want_result: [null]

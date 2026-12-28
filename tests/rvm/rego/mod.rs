@@ -26,6 +26,7 @@ mod package_value_differential;
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct TestCase {
     pub data: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_input")]
     pub input: Option<ValueOrVec>,
     pub modules: Vec<String>,
     pub note: String,
@@ -57,6 +58,14 @@ struct TestCase {
 
 fn default_strict() -> bool {
     true
+}
+
+/// Keeps `input: null` apart from a case without input.
+fn deserialize_input<'de, D>(deserializer: D) -> Result<Option<ValueOrVec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ValueOrVec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
