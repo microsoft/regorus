@@ -433,6 +433,28 @@ fn assert_serialization_memory_error(expression: &str, input: &Value, guard: &mu
 }
 
 #[test]
+fn replace_n_checks_memory_for_its_pattern_list_and_empty_target() {
+    let mut guard = LimitGuard::lock();
+    // A large pattern object and an empty target: the pattern list is the only thing
+    // allocated, so the limit has to be checked for it.
+    let pairs = (0..20_000)
+        .map(|i| format!("\"k{i:05}\": \"\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let input =
+        Value::from_json_str(&format!("{{\"patterns\": {{{pairs}}}}}")).expect("valid JSON");
+    let mut engine =
+        new_engine_with_module("package test\np := strings.replace_n(input.patterns, \"\")");
+    engine.set_input(input);
+    guard.set_with_additional_budget(64 * 1024);
+    let result = engine.eval_rule("data.test.p".into());
+    guard.disable_limit();
+    assert_memory_limit_error(&result.expect_err("the pattern list must count against the limit"));
+    engine.set_input(Value::Null);
+    assert!(engine.eval_rule("data.test.p".into()).is_ok());
+}
+
+#[test]
 fn function_with_replacements_preserve_memory_error_identity() {
     let mut guard = LimitGuard::lock();
     let input = Value::from(vec![Value::from("x".repeat(1024 * 1024))]);
