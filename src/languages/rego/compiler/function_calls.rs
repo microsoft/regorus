@@ -70,10 +70,12 @@ impl<'a> Compiler<'a> {
             .map_err(|_| CompilerError::InvalidFunctionExpression.at(&span))?;
 
         let original_fcn_path = fcn_path.clone();
+        let mut imported = false;
         let full_fcn_path = if self.policy.inner.rules.contains_key(&fcn_path) {
             fcn_path
         } else if let Some(resolved) = self.resolve_fcn_path_through_imports(&original_fcn_path) {
             // Resolve a leading import alias before module-prefixing and builtins.
+            imported = true;
             resolved
         } else {
             get_path_string(fcn, Some(&self.current_package))
@@ -84,7 +86,8 @@ impl<'a> Compiler<'a> {
         let mut any_of_next_patch: Option<usize> = None;
         let mut params_to_compile = params.len();
 
-        let call_target = self.determine_call_target(&original_fcn_path, &full_fcn_path, &span)?;
+        let call_target =
+            self.determine_call_target(&original_fcn_path, &full_fcn_path, imported, &span)?;
 
         let expected_args = match &call_target {
             CallTarget::User { expected_args, .. } => Some(*expected_args),
@@ -480,27 +483,18 @@ impl<'a> Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    /// Whether the current package declares a rule at `path` or below it. Such
-    /// a rule is not callable and shadows a builtin of the same name. A package
-    /// can also reach `path` (`net.cidr_contains` in package `a` and
-    /// `cidr_contains` in package `a.net`), but its rules shadow nothing here.
-    fn is_rule_in_current_package(&self, path: &str) -> Result<bool> {
+    /// Whether the current package shadows the builtin `name`. OPA resolves the
+    /// first component of a name, so any rule at or below `net` shadows
+    /// `net.cidr_contains`. Rules of a subpackage `net` alone do not.
+    fn is_builtin_shadowed(&self, name: &str) -> Result<bool> {
+        let root = name.split('.').next().unwrap_or(name);
+        let path = format!("{}.{root}", self.current_package);
         let inner = &self.policy.inner;
-        let package_of = |index: u32| {
-            self.policy
-                .get_modules()
-                .get(index as usize)
-                .map(|module| get_path_string(&module.package.refr, Some("data")))
-                .transpose()
-                .map_err(CompilerError::from)
-        };
-        // `current_package` can name another package when several packages
-        // define the same rule path, so use the module being compiled.
-        let current = package_of(self.current_module_index)?;
-        let rules = inner.rules.get(path).into_iter().flatten();
-        let defaults = inner.default_rules.get(path).into_iter().flatten();
+        let rules = inner.rules.get(&path).into_iter().flatten();
+        let defaults = inner.default_rules.get(&path).into_iter().flatten();
         for rule in rules.chain(defaults.map(|(rule, _)| rule)) {
-            if package_of(self.find_module_index_for_rule(rule)?)? == current {
+            let module_index = self.find_module_index_for_rule(rule)?;
+            if self.module_package(module_index)? == self.current_package {
                 return Ok(true);
             }
         }
@@ -511,6 +505,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         original_fcn_path: &str,
         full_fcn_path: &str,
+        imported: bool,
         span: &Span,
     ) -> Result<CallTarget> {
         if original_fcn_path == "__builtin_host_await" {
@@ -536,6 +531,18 @@ impl<'a> Compiler<'a> {
             });
         }
 
+        if self.is_builtin(original_fcn_path)
+            && !imported
+            && !self.is_builtin_shadowed(original_fcn_path)?
+        {
+            let builtin_index = self.get_builtin_index(original_fcn_path)?;
+            let expected_args = self.lookup_builtin_arity(original_fcn_path);
+            return Ok(CallTarget::Builtin {
+                builtin_index,
+                expected_args,
+            });
+        }
+
         let arity = self
             .policy
             .inner
@@ -546,15 +553,6 @@ impl<'a> Compiler<'a> {
         if let Some(expected_args) = arity {
             Ok(CallTarget::User {
                 rule_index: self.get_or_assign_rule_index(full_fcn_path)?,
-                expected_args,
-            })
-        } else if self.is_builtin(original_fcn_path)
-            && !self.is_rule_in_current_package(full_fcn_path)?
-        {
-            let builtin_index = self.get_builtin_index(original_fcn_path)?;
-            let expected_args = self.lookup_builtin_arity(original_fcn_path);
-            Ok(CallTarget::Builtin {
-                builtin_index,
                 expected_args,
             })
         } else {

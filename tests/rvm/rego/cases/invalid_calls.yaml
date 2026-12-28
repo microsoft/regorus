@@ -328,6 +328,237 @@ cases:
     want_result:
       set!: [1, "k"]
 
+  - note: function_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: true
+
+  - note: function_of_another_arity_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x) := "child"
+    query: data.test.p
+    want_result: true
+
+  - note: function_in_a_subpackage_by_full_path_and_import
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.test.net
+        p := [net.cidr_contains(1, 2), data.test.net.cidr_contains(1, 2)]
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: ["child", "child"]
+
+  # A rule under `net` makes `net` refer to this package.
+  - note: sibling_rule_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.x := 1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_default_in_another_module_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("a")
+      - |
+        package test
+        import rego.v1
+        default net.x := 1
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_function_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.g(x) := x
+        p := net.cidr_contains("a", "b")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_rule_shadows_a_builtin
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.other := 1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+    query: data.test.p
+    want_error: "Unknown function: 'net.cidr_contains'"
+
+  - note: rule_named_like_a_builtin_namespace_shadows_it
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        json := 1
+        p := json.marshal([1])
+    query: data.test.p
+    want_error: "Unknown function: 'json.marshal'"
+
+  - note: rule_with_a_similar_name_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        jso := 1
+        json_marshal := 2
+        marshal := 3
+        p := json.marshal([1])
+    query: data.test.p
+    want_result: "[1]"
+  # Each definition resolves names in its own package.
+  - note: shared_rule_path_default_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p contains "k"
+      - |
+        package a
+        import rego.v1
+        default test.count := 7
+        test.p contains x if { x := count([1]) }
+    query: data.a.test.p
+    want_result:
+      set!: [1, "k"]
+
+  - note: shared_rule_path_with_a_shadowed_builtin
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package a
+        import rego.v1
+        test.p contains "k"
+      - |
+        package a.test
+        import rego.v1
+        count := 7
+        p contains x if { x := count([1]) }
+    query: data.a.test.p
+    want_error: "Unknown function: 'count'"
+
+  - note: shared_rule_path_reads_its_own_rules
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p contains v
+        v := "test"
+        f(x) := [x, "test"]
+        p contains f(1)
+      - |
+        package a
+        import rego.v1
+        test.p contains v
+        v := "a"
+        f(x) := [x, "a"]
+        test.p contains f(1)
+    query: data.a.test.p
+    want_result:
+      set!: ["a", "test", [1, "a"], [1, "test"]]
+
+  - note: shared_rule_path_uses_its_own_imports
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        import data.one as lib
+        p contains lib.v
+        p contains lib.f(1)
+      - |
+        package a
+        import rego.v1
+        import data.two as lib
+        test.p contains lib.v
+        test.p contains lib.f(1)
+      - |
+        package one
+        import rego.v1
+        v := "one"
+        f(x) := [x, "one"]
+      - |
+        package two
+        import rego.v1
+        v := "two"
+        f(x) := [x, "two"]
+    query: data.a.test.p
+    want_result:
+      set!: ["one", "two", [1, "one"], [1, "two"]]
+
+  - note: shared_function_path_reads_its_own_rules
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        f(x) := v if x == 1
+        v := "test"
+        p := [f(1), f(2)]
+      - |
+        package a
+        import rego.v1
+        test.f(x) := v if x == 2
+        v := "a"
+    query: data.a.test.p
+    want_result: ["test", "a"]
+
   # The number of arguments must match.
   - note: too_many_in_assignment
     data: {}
