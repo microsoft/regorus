@@ -26,6 +26,17 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// True for the v0 set rule `a.b { ... }`, which adds "b" to the set `a`.
+pub(super) fn is_v0_dotted_set(rule: &crate::ast::NodeRef<Rule>) -> bool {
+    matches!(
+        rule.as_ref(),
+        Rule::Spec {
+            head: RuleHead::Set { key: None, .. },
+            ..
+        }
+    )
+}
+
 impl<'a> Compiler<'a> {
     /// Extract a compile-time constant `Value` from an optional expression.
     /// Returns `Some(Value::Bool(true))` for the implicit-true case (`expr_ref`
@@ -37,7 +48,27 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `rules` and `default_rules` also list every prefix of a rule path, such as
+    /// `data.t.a` for `a.b := 1`. A prefix is not a rule, except that the parser
+    /// records the v0 set rule `a.b { ... }` at `a.b` although it defines the set `a`.
+    fn is_rule(&self, rule_path: &str) -> bool {
+        self.policy.inner.rule_paths.contains(rule_path)
+            || self
+                .policy
+                .inner
+                .rules
+                .get(rule_path)
+                .is_some_and(|definitions| definitions.iter().any(is_v0_dotted_set))
+    }
+
     pub(super) fn compute_rule_type(&self, rule_path: &str) -> Result<RuleType> {
+        if !self.is_rule(rule_path) {
+            return Err(CompilerError::General {
+                message: format!("'{rule_path}' is not a rule"),
+            }
+            .into());
+        }
+
         let Some(definitions) = self.policy.inner.rules.get(rule_path) else {
             // Default-only rules (e.g., `default deny := true`) have no regular definitions
             // in the `rules` map — they only exist in `default_rules`. Treat them as Complete.

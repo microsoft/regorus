@@ -8,6 +8,7 @@
     clippy::pattern_type_mismatch
 )]
 
+use super::rules::is_v0_dotted_set;
 use super::{Compiler, CompilerError, Register, Result, WorklistEntry};
 use crate::lexer::Span;
 use crate::rvm::instructions::{
@@ -17,6 +18,7 @@ use crate::rvm::Instruction;
 use crate::utils::{append_path_component, format_string_path};
 use crate::Value;
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -88,7 +90,7 @@ pub(super) fn parse_reference_chain(expr: &ExprRef) -> Result<ReferenceChain> {
             Expr::RefBrack { refr, index, .. } => {
                 // Bracket access - check if it's a string literal or dynamic
                 match index.as_ref() {
-                    Expr::String { value, .. } => {
+                    Expr::String { value, .. } | Expr::RawString { value, .. } => {
                         // String literal - treat as static field
                         components.push(AccessComponent::Field(
                             value
@@ -200,6 +202,8 @@ impl<'a> Compiler<'a> {
             .rules
             .keys()
             .chain(self.policy.inner.default_rules.keys())
+            // A prefix of a rule path, such as `data.t.a` for `a.b := 1`, is not a rule.
+            .filter(|rule_path| self.policy.inner.rule_paths.contains(*rule_path))
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
             .collect();
@@ -228,6 +232,7 @@ impl<'a> Compiler<'a> {
         if !matching_rules.is_empty() || matches_package {
             // This path is a prefix of some rules or packages - use DataVirtualDocumentLookup
             for rule_path in &matching_rules {
+                self.reject_v0_dotted_set(rule_path, span)?;
                 if !self
                     .rule_worklist
                     .iter()
@@ -247,6 +252,21 @@ impl<'a> Compiler<'a> {
         // No rules involved - simple data access
         let data_reg = self.resolve_variable("data", span)?;
         self.compile_chain_access(data_reg, &chain.components, span)
+    }
+
+    /// The parser records the v0 set rule `a.b { ... }` at `a.b`, so reading it through
+    /// `a` would give `{"b": ...}` instead of a set that contains "b".
+    fn reject_v0_dotted_set(&self, rule_path: &str, span: &Span) -> Result<()> {
+        let rules = self.policy.inner.rules.get(rule_path);
+        if rules.is_some_and(|rules| rules.iter().all(is_v0_dotted_set)) {
+            return Err(CompilerError::General {
+                message: format!(
+                    "reading set rule '{rule_path}' through its package or a computed key is not supported; use `contains`"
+                ),
+            }
+            .at(span));
+        }
+        Ok(())
     }
 
     /// Create a path pattern from access components, using '*' for dynamic components
@@ -287,11 +307,9 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Rule matches if either:
-        // 1. It's at least as long as the pattern, OR
-        // 2. It matches all available components and the remaining pattern parts are wildcards
-        rule_parts.len() >= pattern.len()
-            || (match_length > 0 && pattern[match_length..].iter().all(Option::is_none))
+        // A longer rule is part of the value read. A shorter one is the value
+        // the rest of the pattern reads from.
+        match_length > 0
     }
 
     /// Compile local variable access chain
@@ -348,6 +366,27 @@ impl<'a> Compiler<'a> {
                 }
 
                 return Ok(rule_result_reg);
+            }
+        }
+
+        // A prefix of rules with dotted names, such as `a` for `a.b := 1`, is read like a package.
+        let inner = &self.policy.inner;
+        if inner.rules.contains_key(&current_pkg_prefix)
+            || inner.default_rules.contains_key(&current_pkg_prefix)
+        {
+            if let Some(parts) = inner.rule_path_components.get(&current_pkg_prefix) {
+                let components = parts
+                    .iter()
+                    .skip(1)
+                    .cloned()
+                    .map(AccessComponent::Field)
+                    .chain(chain.components.iter().cloned())
+                    .collect();
+                let data_chain = ReferenceChain {
+                    root: ReferenceRoot::Variable("data".to_string()),
+                    components,
+                };
+                return self.compile_data_chain(&data_chain, span);
             }
         }
 
