@@ -1523,10 +1523,11 @@ b := p[true].s
             ]),
         ],
     },
-    // Producers are matched by key and key type beneath the owner. The RVM
-    // does not support the nested dynamic key in `p["1"][j].t`.
+    // Producers are matched by key and key type beneath the owner, so the RVM
+    // reads `p[1].s` from `p[k]` alone. No twin: without the default, the RVM
+    // reads `p` and does not support the nested dynamic key in `p["1"][j].t`.
     Case {
-        name: "number_key_beside_string_key_rule", v0: false, twin: Some(&[]),
+        name: "number_key_beside_string_key_rule", v0: false, twin: None,
         modules: &[r#"package probe
 p[k] := {"s": 9} if { some k in input.ks }
 p["1"][j].t := 2 if { some j in input.js }
@@ -1534,7 +1535,335 @@ default p[1].s := 0
 answer := p[1].s
 "#],
         queries: &[
-            ("data.probe.answer", &[(r#"{"ks":[1],"js":["s"]}"#, r#"9; rvm=error"#)]),
+            ("data.probe.answer", &[(r#"{"ks":[1],"js":["s"]}"#, r#"9"#)]),
+        ],
+    },
+    // The RVM reads `p["true"].s` and `p[true].s` from `p[k]`, which alone can
+    // produce them, rather than from all of `p`'s rules. No twin: without the
+    // default, the RVM rejects them, as it reads `p`, beside `p.q`.
+    Case {
+        name: "bool_key_default_beside_constant_rule", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": 9} if { some k in input.ks }
+p.q := 2
+default p[true].s := 0
+xs := p["true"].s
+xb := p[true].s
+"#],
+        queries: &[
+            ("data.probe.xs", &[
+                (r#"{"ks":["true"]}"#, r#"9"#),
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+                (r#"{"ks":["true",true]}"#, r#"9"#),
+            ]),
+            ("data.probe.xb", &[
+                (r#"{"ks":["true"]}"#, r#"undefined"#),
+                (r#"{"ks":[true]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+                (r#"{"ks":["true",true]}"#, r#"9"#),
+            ]),
+            ("data.probe.p.true.s", &[
+                (r#"{"ks":["true"]}"#, r#"9"#),
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+                (r#"{"ks":["true",true]}"#, r#"9"#),
+            ]),
+            ("data.probe.p.q", &[(r#"{"ks":["true"]}"#, r#"2"#)]),
+        ],
+    },
+    // Null, false and number keys, deeper paths, and defaults at both
+    // `p["null"].s` and `p[null].s`, beside `p.q`. No twin: as above.
+    Case {
+        name: "typed_key_defaults_beside_constant_rule", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": {"t": 9}} if { some k in input.ks }
+p.q := 2
+default p["null"].s := 1
+default p[null].s := 0
+default p[false].s.t := 0
+default p[1].s.t := 0
+a := p["null"].s
+b := p[null].s
+c := p["false"].s.t
+d := p[false].s.t
+n := p[1].s.t
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":["null","false"]}"#, r#"{"t":9}"#),
+                (r#"{"ks":[null,false,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":["null","false"]}"#, r#"undefined"#),
+                (r#"{"ks":[null,false,1]}"#, r#"{"t":9}"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.c", &[
+                (r#"{"ks":["null","false"]}"#, r#"9"#),
+                (r#"{"ks":[null,false,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.d", &[
+                (r#"{"ks":["null","false"]}"#, r#"undefined"#),
+                (r#"{"ks":[null,false,1]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.n", &[
+                (r#"{"ks":["null","false"]}"#, r#"undefined"#),
+                (r#"{"ks":[null,false,1]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.null.s", &[
+                (r#"{"ks":["null","false"]}"#, r#"{"t":9}"#),
+                (r#"{"ks":[null,false,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.false.s.t", &[
+                (r#"{"ks":["null","false"]}"#, r#"9"#),
+                (r#"{"ks":[null,false,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            // The interpreter reads number keys in rule paths as strings.
+            ("data.probe.p.1.s.t", &[
+                (r#"{"ks":["null","false"]}"#, r#"undefined; eval_query=error"#),
+                (r#"{"ks":[null,false,1]}"#, r#"9; interpreter=undefined; eval_query=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; eval_query=error"#),
+            ]),
+        ],
+    },
+    // `p["true"].u` cannot produce `p[true].s` or `p["true"].s`. With "true"
+    // in `ks`, the interpreter reports a conflict between it and `p[k]`. No
+    // twin: as above.
+    Case {
+        name: "string_key_rule_beside_bool_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": 9} if { some k in input.ks }
+p["true"].u := 5
+default p[true].s := 0
+xs := p["true"].s
+xb := p[true].s
+"#],
+        queries: &[
+            ("data.probe.xs", &[
+                (r#"{"ks":["true"]}"#, r#"9; eval_query=error"#),
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.xb", &[
+                (r#"{"ks":["true"]}"#, r#"undefined; interpreter=error; eval_query=error"#),
+                (r#"{"ks":[true]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.true.s", &[
+                (r#"{"ks":["true"]}"#, r#"9; eval_query=error"#),
+                (r#"{"ks":[true]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+        ],
+    },
+    // `p["true"].s` can produce `p["true"].s.v` but not `p[true].s.v`, of the
+    // same path; regorus reads the former from it and the RVM rejects the
+    // latter, which it does not read from `p["true"].s`. With "true" in `ks`,
+    // OPA reports a conflict between `p["true"].s` and `p[k]`.
+    Case {
+        name: "string_key_rule_producing_bool_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": {"v": 9}} if { some k in input.ks }
+p["true"].s := {"v": 1}
+default p[true].s.v := 0
+xs := p["true"].s.v
+xb := p[true].s.v
+"#],
+        queries: &[
+            ("data.probe.xs", &[
+                (r#"{"ks":["true"]}"#, r#"error; interpreter=1; eval_query=1; rvm=1"#),
+                (r#"{"ks":[true]}"#, r#"1"#),
+                (r#"{"ks":[]}"#, r#"1"#),
+            ]),
+            ("data.probe.xb", &[
+                (r#"{"ks":["true"]}"#, r#"undefined; interpreter=error; eval_query=error; rvm=error"#),
+                (r#"{"ks":[true]}"#, r#"9; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.p.true.s.v", &[
+                (r#"{"ks":["true"]}"#, r#"error; interpreter=1; eval_query=1; rvm=1"#),
+                (r#"{"ks":[true]}"#, r#"1"#),
+                (r#"{"ks":[]}"#, r#"1"#),
+            ]),
+        ],
+    },
+    // Typed and string reads from `data`, beside a constant key rule.
+    Case {
+        name: "typed_key_defaults_read_from_data", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"s": {"t": 9}} if { some k in input.ks }
+p.q := 2
+default p[true].s := 0
+default p[null].s.t := 0
+default p[1].s.t := 0
+ds := data.probe.p["true"].s
+db := data.probe.p[true].s
+dn := data.probe.p[null].s.t
+dns := data.probe.p["null"].s.t
+d1 := data.probe.p[1].s.t
+"#],
+        queries: &[
+            ("data.probe.ds", &[
+                (r#"{"ks":["true","null"]}"#, r#"{"t":9}"#),
+                (r#"{"ks":[true,null,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.db", &[
+                (r#"{"ks":["true","null"]}"#, r#"undefined"#),
+                (r#"{"ks":[true,null,1]}"#, r#"{"t":9}"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.dn", &[
+                (r#"{"ks":["true","null"]}"#, r#"undefined"#),
+                (r#"{"ks":[true,null,1]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.dns", &[
+                (r#"{"ks":["true","null"]}"#, r#"9"#),
+                (r#"{"ks":[true,null,1]}"#, r#"undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.d1", &[
+                (r#"{"ks":["true","null"]}"#, r#"undefined"#),
+                (r#"{"ks":[true,null,1]}"#, r#"9"#),
+                (r#"{"ks":[]}"#, r#"undefined"#),
+            ]),
+        ],
+    },
+    // A rule with a constant key beneath the owner's key can produce one
+    // typing of a default's key but not the other. The RVM rejects such rules
+    // (nested bracket keys); `p.x[true]` is the default's key, not a path.
+    Case {
+        name: "nested_string_key_rule_beside_bool_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k]["true"] := 1 if { some k in input.ks }
+default p.x[true] := 0
+a := p.x["true"]
+b := p.x[true]
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":["x"]}"#, r#"1; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":["x"]}"#, r#"undefined; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.p.x.true", &[
+                (r#"{"ks":["x"]}"#, r#"1; interpreter=error; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; interpreter=error; rvm=error"#),
+            ]),
+        ],
+    },
+    Case {
+        name: "nested_bool_key_rule_beside_string_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k][true] := 1 if { some k in input.ks }
+default p.x["true"] := 0
+a := p.x["true"]
+b := p.x[true]
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":["x"]}"#, r#"undefined; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":["x"]}"#, r#"1; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.p.x.true", &[
+                (r#"{"ks":["x"]}"#, r#"undefined; interpreter=error; rvm=error"#),
+                (r#"{"ks":[]}"#, r#"undefined; interpreter=error; rvm=error"#),
+            ]),
+        ],
+    },
+    Case {
+        name: "nested_string_and_bool_key_rules", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k]["true"] := 5 if { k := "a"; input.on }
+p[k][true] := 6 if { k := "a"; input.on }
+default p.a[true] := 0
+x := p.a["true"]
+y := p.a[true]
+"#],
+        queries: &[
+            ("data.probe.x", &[
+                (r#"{"on":true}"#, r#"5; rvm=error"#),
+                (r#"{"on":false}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.y", &[
+                (r#"{"on":true}"#, r#"6; rvm=error"#),
+                (r#"{"on":false}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.p.a.true", &[
+                (r#"{"on":true}"#, r#"5; interpreter=error; rvm=error"#),
+                (r#"{"on":false}"#, r#"undefined; interpreter=error; rvm=error"#),
+            ]),
+        ],
+    },
+    // A constant key rule that can produce the string-keyed path is a deeper
+    // base, `p.x.true`, which the bool-keyed read does not read from.
+    Case {
+        name: "string_key_dynamic_rule_beside_bool_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"y": 1} if { some k in input.ks }
+p.x["true"][j] := 7 if { some j in input.js }
+default p.x[true].s := 0
+a := p.x["true"].s
+b := p.x[true].s
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":[],"js":["s"]}"#, r#"7"#),
+                (r#"{"ks":["x"],"js":[]}"#, r#"undefined"#),
+                (r#"{"ks":[],"js":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":[],"js":["s"]}"#, r#"undefined"#),
+                (r#"{"ks":["x"],"js":[]}"#, r#"undefined"#),
+            ]),
+            ("data.probe.p.x.true.s", &[
+                (r#"{"ks":[],"js":["s"]}"#, r#"7"#),
+                (r#"{"ks":[],"js":[]}"#, r#"undefined"#),
+            ]),
+        ],
+    },
+    // The record is for string keys; a bool-keyed read reaches `p.x[true]`,
+    // which the RVM does not compile.
+    Case {
+        name: "bool_key_constant_rule_beside_string_key_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k] := {"true": {"s": 9}} if { some k in input.ks }
+p.x[true] := {"s": 1} if input.on
+default p.x["true"].s := 0
+a := p.x["true"].s
+b := p.x[true].s
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":["x"],"on":true}"#, r#"9"#),
+                (r#"{"ks":[],"on":true}"#, r#"undefined"#),
+                (r#"{"ks":[],"on":false}"#, r#"undefined"#),
+            ]),
+            ("data.probe.b", &[
+                (r#"{"ks":["x"],"on":true}"#, r#"error; interpreter=1; eval_query=1"#),
+                (r#"{"ks":[],"on":true}"#, r#"1; rvm=error"#),
+                (r#"{"ks":[],"on":false}"#, r#"undefined; rvm=error"#),
+            ]),
+            ("data.probe.p.x.true.s", &[
+                (r#"{"ks":["x"],"on":true}"#, r#"9"#),
+                (r#"{"ks":[],"on":true}"#, r#"undefined"#),
+                (r#"{"ks":[],"on":false}"#, r#"undefined"#),
+            ]),
         ],
     },
 ];

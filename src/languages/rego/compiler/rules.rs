@@ -317,10 +317,15 @@ impl<'a> Compiler<'a> {
                 shadowed.keys.iter().map(key).collect()
             });
             // A shadowed default is read from its base's rules that can produce it or, if they
-            // cannot be compiled as one rule or a key is read as a string, from the base.
-            let converted = shadowed.is_some_and(|shadowed| shadowed.keys != keys);
+            // cannot be compiled as one rule or are not those for string keys, from the base.
+            let read = shadowed.is_none_or(|shadowed| {
+                let base = policy.inner.rule_path_components.get(&shadowed.base);
+                let base = base.into_iter().flatten();
+                let above: Vec<Value> = base.map(|key| Value::from(key.as_str())).collect();
+                shadowed.reads(&above, &keys)
+            });
             let rule_idx = match (compiler.get_or_assign_rule_index(&rule_path), shadowed) {
-                (Ok(rule_idx), _) if !converted => rule_idx,
+                (Ok(rule_idx), _) if read => rule_idx,
                 (_, Some(shadowed)) => compiler.get_or_assign_rule_index(&shadowed.base)?,
                 (rule_idx, None) => rule_idx?,
             };

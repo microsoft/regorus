@@ -265,6 +265,28 @@ pub(crate) struct ShadowedDefault {
     pub(crate) keys: Vec<Value>,
     /// The base's rules whose heads can produce the path; if empty, the base is the owner.
     pub(crate) rules: Vec<Ref<Rule>>,
+    /// Whether a rule above it can produce the path with `true` but not `"true"` as a key (or
+    /// with `"true"` but not `true`; likewise `false` and `null`), whose base and rules are
+    /// then those for its default's keys alone.
+    #[cfg_attr(not(feature = "rvm"), allow(dead_code))]
+    pub(crate) key_types_matter: bool,
+}
+
+#[cfg(feature = "rvm")]
+impl ShadowedDefault {
+    /// Whether a read of the path with `keys` beneath its base, which is beneath `above`, is
+    /// read from its base and rules.
+    pub(crate) fn reads(&self, above: &[Value], keys: &[Value]) -> bool {
+        let names_key_type = |key: &Value| match key {
+            Value::Bool(_) | Value::Null => true,
+            Value::String(key) => matches!(key.as_ref(), "true" | "false" | "null"),
+            _ => false,
+        };
+        // `p[true]` above the base names `p["true"]`'s path, but not its value.
+        above.iter().all(|key| matches!(key, Value::String(_)))
+            && (!self.key_types_matter
+                || (self.keys.ends_with(keys) && !above.iter().any(names_key_type)))
+    }
 }
 
 impl CompiledPolicyData {

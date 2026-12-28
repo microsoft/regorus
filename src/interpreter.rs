@@ -207,21 +207,42 @@ impl HeadTrie {
         node.rules.push(position);
     }
 
-    /// Adds the rules whose head keys match `keys` as far as both go.
-    fn matching(&self, keys: &[Value], out: &mut Vec<usize>) {
+    /// Adds the rules whose head keys match `keys` as far as both go, with either key type if
+    /// `either_type` (see `key_alias`).
+    fn matching(&self, keys: &[Value], either_type: bool, out: &mut Vec<usize>) {
         out.extend_from_slice(&self.rules);
         match keys.split_first() {
             None => self
                 .children
                 .values()
-                .for_each(|child| child.matching(&[], out)),
+                .for_each(|child| child.matching(&[], either_type, out)),
             Some((key, rest)) => {
                 let exact = self.children.get(&Some(key.clone()));
-                for child in [self.children.get(&None), exact].into_iter().flatten() {
-                    child.matching(rest, out);
+                let alias = key_alias(key).filter(|_| either_type);
+                let alias = alias.and_then(|alias| self.children.get(&Some(alias)));
+                for child in [self.children.get(&None), exact, alias]
+                    .into_iter()
+                    .flatten()
+                {
+                    child.matching(rest, either_type, out);
                 }
             }
         }
+    }
+}
+
+/// Returns the key of the other type that names the same path component as `key`, such as
+/// `"true"` for `true` and `null` for `"null"`.
+fn key_alias(key: &Value) -> Option<Value> {
+    match key {
+        Value::Bool(_) | Value::Null => Some(Value::from(key.to_string())),
+        Value::String(name) => match name.as_ref() {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            "null" => Some(Value::Null),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -4900,6 +4921,9 @@ impl Interpreter {
                 // Like without the default, the path is produced by the deepest rule path
                 // above it (the owner or one beneath it) with rules whose head can produce it.
                 let mut shadowed = None;
+                let path_keys = components.get(owner_len..len).unwrap_or_default();
+                let path_keys: Vec<Value> = path_keys.iter().map(PathComponent::to_value).collect();
+                let mut key_types_matter = false;
                 for base_len in owner_len..len {
                     let base =
                         format_path_components(components.get(..base_len).unwrap_or_default())?;
@@ -4922,10 +4946,14 @@ impl Interpreter {
                     let keys = components.get(base_len..len).unwrap_or_default();
                     let keys: Vec<Value> = keys.iter().map(PathComponent::to_value).collect();
                     let mut positions = vec![];
+                    let mut either_positions = vec![];
                     if let Some(trie) = producers.get(&base) {
-                        trie.matching(&keys, &mut positions);
+                        trie.matching(&keys, false, &mut positions);
+                        trie.matching(&keys, true, &mut either_positions);
                     }
                     positions.sort_unstable();
+                    either_positions.sort_unstable();
+                    key_types_matter |= positions != either_positions;
                     self.memory_check()?;
                     let rules: Vec<_> = positions
                         .iter()
@@ -4940,10 +4968,19 @@ impl Interpreter {
                         .cloned()
                         .collect();
                     if shadowed.is_none() || !rules.is_empty() {
-                        shadowed = Some(ShadowedDefault { base, keys, rules });
+                        // The base may name either key type above `keys`.
+                        let above = path_keys.get(..base_len.saturating_sub(owner_len));
+                        let above = above.unwrap_or_default();
+                        shadowed = Some(ShadowedDefault {
+                            base,
+                            keys,
+                            rules,
+                            key_types_matter: above.iter().any(|key| key_alias(key).is_some()),
+                        });
                     }
                 }
-                if let Some(shadowed) = shadowed {
+                if let Some(mut shadowed) = shadowed {
+                    shadowed.key_types_matter |= key_types_matter;
                     let policy = self.compiled_policy_mut();
                     policy.shadowed_defaults.insert(path, shadowed);
                     self.memory_check()?;
