@@ -354,7 +354,24 @@ impl<'a> Compiler<'a> {
         // No rule found; fall back to module-level imports.
         let import_key =
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
-        if let Some(import_expr) = self.policy.inner.imports.get(&import_key) {
+        if let Some(import_expr) = self
+            .policy
+            .inner
+            .imports
+            .get(&(self.current_module_index, import_key))
+        {
+            // Compile the fields as part of the import's ref, so only that part of its target is evaluated.
+            let mut import_chain = parse_reference_chain(import_expr)?;
+            import_chain
+                .components
+                .extend(chain.components.iter().cloned());
+            if let ReferenceRoot::Variable(import_root) = &import_chain.root {
+                match import_root.as_str() {
+                    "data" => return self.compile_data_chain(&import_chain, span),
+                    "input" => return self.compile_input_chain(&import_chain, span),
+                    _ => {}
+                }
+            }
             let import_reg =
                 self.compile_rego_expr_with_span(import_expr, import_expr.span(), false)?;
             if chain.components.is_empty() {

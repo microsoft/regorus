@@ -25,6 +25,58 @@ use regorus::Rc;
 
 static LIMIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+#[derive(Default)]
+struct InvocationTrace {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+struct InvocationRecorder(Arc<Mutex<InvocationTrace>>);
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+impl regorus::explain::ExplanationRecorder for InvocationRecorder {
+    fn call_start(
+        &mut self,
+        _: &regorus::explain::HookContext,
+        event: &regorus::explain::CallStartEvent,
+    ) {
+        self.0
+            .lock()
+            .expect("trace lock")
+            .starts
+            .push(event.call_instance);
+    }
+
+    fn call_end(
+        &mut self,
+        context: &regorus::explain::HookContext,
+        event: &regorus::explain::CallEndEvent<'_>,
+    ) {
+        assert!(event.result.is_none(), "outstanding invocation must abort");
+        assert!(event.source.is_none());
+        self.0
+            .lock()
+            .expect("trace lock")
+            .ends
+            .push(context.call_instance.expect("captured invocation"));
+    }
+}
+
+#[cfg(all(feature = "rvm", feature = "explanations"))]
+impl InvocationTrace {
+    fn assert_aborted(&self) {
+        assert!(!self.starts.is_empty());
+        let mut started = self.starts.clone();
+        let mut ended = self.ends.clone();
+        started.sort_unstable();
+        ended.sort_unstable();
+        assert!(started.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(started, ended);
+    }
+}
+
 struct LimitGuard {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
@@ -378,6 +430,28 @@ fn assert_serialization_memory_error(expression: &str, input: &Value, guard: &mu
             }
         }
     }
+}
+
+#[test]
+fn replace_n_checks_memory_for_its_pattern_list_and_empty_target() {
+    let mut guard = LimitGuard::lock();
+    // A large pattern object and an empty target: the pattern list is the only thing
+    // allocated, so the limit has to be checked for it.
+    let pairs = (0..20_000)
+        .map(|i| format!("\"k{i:05}\": \"\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let input =
+        Value::from_json_str(&format!("{{\"patterns\": {{{pairs}}}}}")).expect("valid JSON");
+    let mut engine =
+        new_engine_with_module("package test\np := strings.replace_n(input.patterns, \"\")");
+    engine.set_input(input);
+    guard.set_with_additional_budget(64 * 1024);
+    let result = engine.eval_rule("data.test.p".into());
+    guard.disable_limit();
+    assert_memory_limit_error(&result.expect_err("the pattern list must count against the limit"));
+    engine.set_input(Value::Null);
+    assert!(engine.eval_rule("data.test.p".into()).is_ok());
 }
 
 #[test]
@@ -2084,6 +2158,10 @@ fn vm_memory_budget_is_enforced_during_compiled_host_await_resume() {
     vm.set_data(engine.get_data()).expect("set data");
     vm.set_input(Value::from_json_str(r#"{"value":"request"}"#).expect("valid input JSON"));
     vm.set_memory_budget_config(Some(memory_budget(TIGHT_MEMORY_BUDGET_BYTES)));
+    #[cfg(feature = "explanations")]
+    let trace = Arc::new(Mutex::new(InvocationTrace::default()));
+    #[cfg(feature = "explanations")]
+    vm.set_explanation_recorder(Box::new(InvocationRecorder(trace.clone())));
 
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.result")
@@ -2105,6 +2183,8 @@ fn vm_memory_budget_is_enforced_during_compiled_host_await_resume() {
             error: VmError::MemoryBudgetExceeded { .. }
         }
     ));
+    #[cfg(feature = "explanations")]
+    trace.lock().expect("trace lock").assert_aborted();
 }
 
 #[cfg(feature = "rvm")]
@@ -2171,6 +2251,10 @@ fn vm_memory_budget_load_program_abandons_suspended_continuation() {
     ));
     vm.set_input(Value::from_json_str(r#"{"value":"request"}"#).expect("valid input JSON"));
     vm.set_memory_budget_config(Some(memory_budget(RELAXED_MEMORY_BUDGET_BYTES)));
+    #[cfg(feature = "explanations")]
+    let trace = Arc::new(Mutex::new(InvocationTrace::default()));
+    #[cfg(feature = "explanations")]
+    vm.set_explanation_recorder(Box::new(InvocationRecorder(trace.clone())));
 
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.result")
@@ -2186,10 +2270,14 @@ fn vm_memory_budget_load_program_abandons_suspended_continuation() {
         SIMPLE_MODULE,
         "data.limit.allow",
     ));
+    #[cfg(feature = "explanations")]
+    trace.lock().expect("trace lock").assert_aborted();
     assert!(matches!(
         vm.resume(Some(Value::from("stale continuation"))),
         Err(VmError::InvalidResumeState { .. })
     ));
+    #[cfg(feature = "explanations")]
+    assert!(vm.take_explanation_recorder().is_some());
     assert_eq!(
         vm.execute_entry_point_by_name("data.limit.allow")
             .expect("new program can execute after abandonment"),
@@ -2603,6 +2691,79 @@ fn partial_eval_serialization_preflight_memory_failure_publishes_error_state() {
 
 #[cfg(feature = "explanations")]
 #[test]
+fn partial_eval_transient_shadow_paths_are_budgeted() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, ResidualStatus, UnknownPath};
+    use regorus::rvm::{Instruction, Program};
+
+    let _guard = LimitGuard::lock();
+    for move_prefix in [false, true] {
+        for short_key in [false, true] {
+            let key = "x".repeat(if short_key {
+                8
+            } else if move_prefix {
+                32 * 1024
+            } else {
+                256 * 1024
+            });
+            let mut program = Program::new();
+            program.literals.push(Value::from(key.as_str()));
+            program.add_instruction(Instruction::LoadInput { dest: 0 }, None);
+            program.add_instruction(
+                Instruction::IndexLiteral {
+                    dest: 0,
+                    container: 0,
+                    literal_idx: 0,
+                },
+                None,
+            );
+            if move_prefix {
+                program.add_instruction(Instruction::Move { dest: 0, src: 0 }, None);
+                program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
+            }
+            program.add_instruction(Instruction::Return { value: 0 }, None);
+            program.add_entry_point("entry".into(), 0);
+            let mut vm = RegoVM::new();
+            vm.load_program(Arc::new(program));
+            vm.set_input(Value::new_object());
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = vec![if move_prefix {
+                UnknownPath::input_keys([key.as_str(), "u"])
+            } else {
+                UnknownPath::input_keys(["u"])
+            }];
+            vm.set_partial_eval_settings(settings);
+            vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+                limit: NonZeroU64::new(if move_prefix { 80 * 1024 } else { 64 * 1024 }).unwrap(),
+            }));
+            let result = vm.partial_eval("entry");
+            if short_key {
+                assert_eq!(result.unwrap().status, ResidualStatus::Exact);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+                    ),
+                    "move_prefix={move_prefix}: {result:?}"
+                );
+            }
+            vm.set_memory_budget_config(None);
+            let result = vm.partial_eval("entry").unwrap();
+            assert_eq!(result.status, ResidualStatus::Exact);
+            assert_eq!(
+                result.result,
+                if move_prefix {
+                    Value::Bool(true)
+                } else {
+                    Value::Undefined
+                }
+            );
+        }
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
 fn partial_eval_validation_is_in_the_memory_budget() {
     use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
 
@@ -2682,10 +2843,18 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
     let _guard = LimitGuard::lock();
     for filename_len in [8, 256 * 1024] {
         let mut program = Program::new();
-        let source = program.add_source("p".repeat(filename_len), "input".into());
+        let source = program.add_source("p".repeat(filename_len), "input == input".into());
         program.add_instruction(
             Instruction::LoadInput { dest: 0 },
             Some(SpanInfo::new(source, 1, 1, 5)),
+        );
+        program.add_instruction(
+            Instruction::Eq {
+                dest: 0,
+                left: 0,
+                right: 0,
+            },
+            Some(SpanInfo::new(source, 1, 1, 14)),
         );
         program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
         program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
@@ -2726,7 +2895,7 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
             assert!(matches!(
                 vm.execution_state(),
                 ExecutionState::Error {
-                    error: VmError::ArithmeticError { pc: 3, .. }
+                    error: VmError::ArithmeticError { pc: 4, .. }
                 }
             ));
         }
@@ -2754,9 +2923,9 @@ fn partial_eval_temporary_vm(filename: Option<String>) -> RegoVM {
         } else {
             Instruction::LoadTrue { dest: 0 }
         },
-        span,
+        span.clone(),
     );
-    program.add_instruction(Instruction::Return { value: 0 }, None);
+    program.add_instruction(Instruction::Return { value: 0 }, span);
     program.add_entry_point("entry".into(), 0);
     let mut vm = RegoVM::new();
     vm.load_program(Arc::new(program));
@@ -2929,7 +3098,7 @@ fn partial_eval_temporary_warning_peak_is_accounted() {
             assert_eq!(
                 report.warnings,
                 vec![format!(
-                    "partial evaluation unsupported: `input` has unknown paths and is read at {}:1:1",
+                    "partial evaluation unsupported: `Return` reads a value that depends on unknown input at {}:1:1",
                     "p".repeat(filename_len)
                 )]
             );

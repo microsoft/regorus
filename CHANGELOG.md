@@ -12,7 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
+- *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
 - *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
+- *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
+- *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
+- *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
 - *(interpreter)* a package without rules no longer fails with `internal error: make: not an object` when base data has a non-object value at or above its path. As in OPA, the base data value wins, and the package still reads as an empty object below that value, including through variable indexes, imports and iteration over a string, number, boolean or null. Two shapes fail with a "not supported" error instead: iterating over an array or set in data that has such a package below it (or over a non-object value read below an iterated `_`), and an undefined read below an iterated `_` (such as `data.a[_].b`) when such a package may be at or below it. Where OPA binds an iterated key or `_` once for the base value and once more for such a package below it, regorus binds it once, so `[v | v := data.a[k].c]` returns `[{}]` where OPA returns `[{}, {}]`. As in OPA, reading such a package fails with "rule ... conflicts with a value in base data" when a rule is below a non-object value in base data, or has a dynamic key below any value in base data.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07

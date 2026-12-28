@@ -467,3 +467,41 @@ cases:
         }
     query: data.test
     error: could not find function cast_array
+
+  - note: function head without body is true
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        is_scratch("scratch")
+        hit if is_scratch("scratch")
+        miss if is_scratch("other")
+    query: data.test
+    want_result:
+      hit: true
+
+  - note: function head without body called with a variable
+    data: {}
+    input:
+      acl: "public-read"
+    modules:
+      - |
+        package test
+        import rego.v1
+        is_public("public-read")
+        is_public("public-read-write")
+        public if is_public(input.acl)
+    query: data.test
+    want_result:
+      public: true
+
+  - note: bare rule without body or assignment stays invalid
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p
+    query: data.test
+    error: "rule must have a body or assignment"
