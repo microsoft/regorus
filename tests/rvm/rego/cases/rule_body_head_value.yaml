@@ -653,3 +653,44 @@ cases:
         p := f([40, 2])
     query: data.test.p
     want_result: {"a": 40, "b": 2, "c": [2], "d": [40]}
+
+  # OPA rejects `else` on partial rules. Here it keeps the value of the head.
+  - note: partial_object_else_without_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p[k] := 1 if { false; k := "x" } else if { k := "y" }
+    query: data.test.p
+    want_result: {"y": 1}
+
+  - note: partial_object_else_without_value_false
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p[k] := false if { false; k := "x" } else if { k := "y" }
+    query: data.test.p
+    want_result: {"y": false}
+
+  - note: partial_object_else_without_value_with_loop
+    data: {}
+    input: {"xs": [1, 2]}
+    modules:
+      - |
+        package test
+        p[k] := v if { false; k := "x"; v := 7 } else if { some x in input.xs; k := sprintf("%d", [x]); v := x }
+    query: data.test.p
+    want_result: {"1": 1, "2": 2}
+
+  - note: partial_object_else_with_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p[k] := 1 if { false; k := "x" } else := 2 if { k := "y" }
+    query: data.test.p
+    want_result: {"y": 2}
