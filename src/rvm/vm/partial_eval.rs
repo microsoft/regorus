@@ -30,7 +30,7 @@ use crate::explain::{
     ExplainError, PartialEvalResult, PartialEvalSettings, PathSegment, ResidualStatus, RuleKind,
     UnknownRoot,
 };
-use crate::rvm::instructions::{Instruction, LiteralOrRegister};
+use crate::rvm::instructions::{GuardMode, Instruction, LiteralOrRegister};
 use crate::rvm::program::Program;
 use crate::value::Value;
 use alloc::boxed::Box;
@@ -503,6 +503,37 @@ impl RegoVM {
                 }
                 None => Ok(None),
             },
+            // A supplied value is defined whatever the unknown parts of it are.
+            Instruction::Guard {
+                register,
+                mode: GuardMode::NotUndefined,
+            } if matches!(self.pe_taint(register), Some(Taint::Prefix(_)))
+                && self.pe_raw(register)? != Value::Undefined =>
+            {
+                Ok(Some(InstructionOutcome::Continue))
+            }
+            // A supplied object is an object whatever its unknown fields are.
+            Instruction::BuiltinCall { params_index } => {
+                let Some(params) = program
+                    .instruction_data
+                    .get_builtin_call_params(params_index)
+                else {
+                    return Ok(None);
+                };
+                let [arg, ..] = params.args;
+                let is_object = params.num_args == 1
+                    && program
+                        .builtin_info_table
+                        .get(usize::from(params.builtin_index))
+                        .is_some_and(|info| info.name == "is_object")
+                    && matches!(self.pe_taint(arg), Some(Taint::Prefix(_)))
+                    && matches!(self.pe_raw(arg)?, Value::Object(_));
+                if !is_object {
+                    return Ok(None);
+                }
+                self.pe_set(params.dest, Value::from(true), None)?;
+                Ok(Some(InstructionOutcome::Continue))
+            }
             Instruction::Index {
                 dest,
                 container,

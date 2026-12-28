@@ -2210,6 +2210,8 @@ fn loops_outside_every_do_not_report_a_result_check() {
 fn undefined_bindings_are_reported() {
     let policies = [
         "package t\nallow if { _ = input.p }\n",
+        "package t\nallow if { _ := input.p }\n",
+        "package t\nallow if { x := input.p; not x }\n",
         "package t\nallow if { {\"k\": x} := input.p; x }\n",
     ];
     for policy in policies {
@@ -2602,7 +2604,7 @@ fn builtin_error_messages_have_no_source_frame() {
 
 #[test]
 fn arithmetic_errors_are_reported() {
-    let policy = "package t\nallow if { r := input.a / input.b; r > 1 }\n";
+    let policy = "package t\nallow if { input.a / input.b > 1 }\n";
     let r = run(policy, "data.t.allow", r#"{"a":1,"b":0}"#);
     assert_eq!(
         r.events(),
@@ -2630,6 +2632,22 @@ fn arithmetic_errors_are_reported() {
             Event::Reset,
             compare(Operator::Gt, "2", "1", Success),
             body_end(Success, Some("true")),
+        ]
+    );
+
+    let policy = "package t\nallow if { r := input.a / input.b; r > 1 }\n";
+    let r = run(policy, "data.t.allow", r#"{"a":1,"b":0}"#);
+    assert_eq!(
+        r.events(),
+        [
+            Event::Reset,
+            Event::BuiltinError {
+                name: "div".into(),
+                message: "divide by zero".into(),
+                raised: false,
+            },
+            unary(ConditionKind::Existence, Value::Undefined, Undefined),
+            body_end(Failure, None),
         ]
     );
 

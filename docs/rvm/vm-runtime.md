@@ -171,10 +171,12 @@ successful destruction under physical allocator exhaustion is not guaranteed.
 
 ### Interpreter statement continuations
 
-The tree-walking interpreter retains its separate native evaluation nesting
-budget of 64. Recursive expression, rule/function, nested-query, and output-loop
-evaluation remain guarded; a resource error is not undefined, a rule default,
-or a successful negation, even with non-strict builtin errors.
+The tree-walking interpreter has a separate native evaluation nesting budget
+of 64 by default. Use `Engine::set_max_native_evaluation_depth` to configure it
+per engine; raising it requires enough stack space on the evaluating thread.
+Recursive expression, rule/function, nested-query, and output-loop evaluation
+remain guarded; a resource error is not undefined, a rule default, or a
+successful negation, even with non-strict builtin errors.
 
 Sequential statement continuations, including `some .. in` and hoisted index
 or `walk` loops, use explicit heap-backed backtracking frames instead of nested
