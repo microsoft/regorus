@@ -1,0 +1,437 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# An object comprehension or partial object rule that produces the same key
+# with different values is a conflict error (OPA: "object keys must be
+# unique"), not last-write-wins. Equal values for the same key are fine.
+cases:
+  - note: object_comprehension_conflicting_values
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflicting_values_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_not_strict
+    strict_builtin_errors: false
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_same_key_same_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: 1 | some _ in [1, 2]; k := "a"}
+    query: data.test.r
+    want_result: {"a": 1}
+
+  - note: object_comprehension_distinct_keys
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: v | some k in ["a", "b"]; v := k}
+    query: data.test.r
+    want_result: {"a": "a", "b": "b"}
+
+  - note: object_comprehension_conflict_from_input
+    data: {}
+    input: {"xs": [{"k": "a", "v": 1}, {"k": "b", "v": 2}, {"k": "a", "v": 3}]}
+    modules:
+      - |
+        package test
+        r := {x.k: x.v | some x in input.xs}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_under_negation
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r if not {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_not_caught_by_else
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := x if {
+          x := {k: v | some v in [1, 2]; k := "a"}
+        } else := 5
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_nested_in_array_comprehension
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := [o | o := {k: v | some v in [1, 2]; k := "a"}]
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_in_function
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f(xs) := {k: v | some v in xs; k := "a"}
+        ok := f([1, 1])
+        r := [y | some xs in [[1], [1, 2]]; y := f(xs)]
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_in_function_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f(xs) := {k: v | some v in xs; k := "a"}
+        ok := f([1, 1])
+        r := [y | some xs in [[1], [1, 2]]; y := f(xs)]
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_in_function_same_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f(xs) := {k: v | some v in xs; k := "a"}
+        ok := f([1, 1])
+        r := [y | some xs in [[1], [1, 2]]; y := f(xs)]
+    query: data.test.ok
+    want_result: {"a": 1}
+
+  - note: partial_object_conflict_within_one_body
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := v if {
+          some v in [1, 2]
+          k := "a"
+        }
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_conflict_within_one_body_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := v if {
+          some v in [1, 2]
+          k := "a"
+        }
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_conflict_across_definitions
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := 1 if k := "a"
+        r[k] := 2 if k := "a"
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_same_value_across_definitions
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := 1 if k := "a"
+        r[k] := 1 if k := "a"
+    query: data.test.r
+    want_result: {"a": 1}
+
+  - note: false_then_true
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": v | some v in [false, true]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: null_then_false
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": v | some v in [null, false]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: nested_values_differ
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": v | some v in [{"x": [1]}, {"x": [2]}]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: nested_values_equal
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": v | some v in [{"x": [1]}, {"x": [1]}]}
+    query: data.test.p
+    want_result: {"a": {"x": [1]}}
+
+  - note: equal_numbers_written_differently
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": v | some v in [1, 1.0]}
+    query: data.test.p
+    want_result: {"a": 1}
+
+  - note: array_key
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {[1, 2]: v | some v in [1, 2]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: undefined_values_do_not_conflict
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := {"a": x.v | some x in [{"v": 1}, {}]}
+    query: data.test.p
+    want_result: {"a": 1}
+
+  - note: empty_comprehension
+    data: {}
+    input: {"xs": []}
+    modules:
+      - |
+        package test
+        p := {"a": x | some x in input.xs}
+    query: data.test.p
+    want_result: {}
+
+  - note: not_replaced_by_default
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        default p := 5
+        p := x if x := {"a": v | some v in [1, 2]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: in_builtin_argument
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p if count({"a": v | some v in [1, 2]}) == 1
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: in_every_body
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p if {
+          every x in [1] {
+            {"a": v | some v in [x, 2]}
+          }
+        }
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: in_set_rule_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p contains {"a": v | some v in [1, 2]}
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  # The body fails before the conflict.
+  - note: not_reached
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p if {
+          input.no
+          {"a": v | some v in [1, 2]}
+        }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: in_rule_not_read
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := 1
+        q := {"a": v | some v in [1, 2]}
+    query: data.test.p
+    want_result: 1
+
+  - note: false_then_true_in_rule
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := r
+        r[k] := v if {
+          some v in [false, true]
+          k := "a"
+        }
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: three_definitions
+    data: {}
+    input: {"k": "a"}
+    modules:
+      - |
+        package test
+        p := r
+        r[k] := 1 if k := input.k
+        r[k] := 1 if k := input.k
+        r[k] := 2 if k := input.k
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: failed_definition_does_not_conflict
+    data: {}
+    input: {"k": "a"}
+    modules:
+      - |
+        package test
+        p := r
+        r[k] := 1 if k := input.k
+        r[k] := 2 if {
+          k := input.k
+          input.no
+        }
+    query: data.test.p
+    want_result: {"a": 1}
+
+  # OPA evaluates only the key that is read and returns 1. The RVM and the
+  # interpreter evaluate the whole rule.
+  - note: other_key_of_conflicting_rule
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := r.b
+        r[k] := v if some [k, v] in [["a", 1], ["a", 2], ["b", 1]]
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: conflicting_key_of_rule
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := r.a
+        r[k] := v if some [k, v] in [["a", 1], ["a", 2], ["b", 1]]
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  - note: iteration_over_rule
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p contains k if some k, _ in r
+        r[k] := v if some [k, v] in [["a", 1], ["a", 2]]
+    query: data.test.p
+    want_error: "object keys must be unique"
+
+  # Object literals are not checked, as in OPA.
+  - note: object_literal_keeps_last_value
+    data: {}
+    input: {"k": "a"}
+    modules:
+      - |
+        package test
+        p := {"a": 2, input.k: 1}
+    query: data.test.p
+    want_result: {"a": 1}
+
+  # OPA stops at x = 1, where the rule is already true. The RVM runs every
+  # iteration, so it also reaches the conflict at x = 2.
+  - note: after_the_rule_succeeded
+    allow_interpreter_success: true
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p if { some x in [1, 2]; {"a": v | some v in [1, x]} }
+    query: data.test.p
+    want_error: "object keys must be unique"

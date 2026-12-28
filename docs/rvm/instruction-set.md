@@ -73,7 +73,7 @@ instructions.
 
 | Mnemonic                   | Operands / Params             | Behaviour                                                   |
 | :------------------------- | :---------------------------- | :---------------------------------------------------------- |
-| `ObjectSet`                | `obj, key, value`             | Mutates object in `obj` with key/value from registers.      |
+| `ObjectSet`                | `obj, key, value`             | Mutates object in `obj` with key/value from registers; a different defined value for an existing key is an error. |
 | `ObjectCreate`             | `params_index=pN`             | Builds object from literal template and register entries.   |
 | `ArrayNew`                 | `dest`                        | Creates empty array.                                        |
 | `ArrayPush`                | `arr, value`                  | Appends to array.                                           |
@@ -134,7 +134,7 @@ both execution modes. In suspendable mode, loops own their own `ExecutionFrame`.
 | Mnemonic             | Operands / Params       | Behaviour                                          |
 | :------------------- | :---------------------- | :------------------------------------------------- |
 | `ComprehensionBegin` | `params_index=pN`       | Allocates collection builder and iteration context. |
-| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits defined values/keys into builder; skips undefined candidates. |
+| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits defined values/keys into builder; skips undefined candidates; a different value for an existing object key is an error. |
 | `ComprehensionEnd`   | —                       | Finalises collection and stores result.             |
 
 `ComprehensionBeginParams` captures:

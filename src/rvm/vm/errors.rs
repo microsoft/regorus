@@ -232,6 +232,9 @@ pub enum VmError {
     #[error("Rule-data conflict: {} (pc={pc})", bounded(format_args!("{message}")))]
     RuleDataConflict { message: String, pc: usize },
 
+    #[error("object keys must be unique: key {key:?} has conflicting values (pc={pc})")]
+    ObjectKeyConflict { key: DiagnosticValue, pc: usize },
+
     #[error("Arithmetic error: {} (pc={pc})", bounded(format_args!("{message}")))]
     ArithmeticError { message: String, pc: usize },
 
@@ -386,6 +389,7 @@ impl core::fmt::Debug for VmError {
             Self::HostAwaitResponseMissing { .. } => "HostAwaitResponseMissing",
             Self::AssertionFailed { .. } => "AssertionFailed",
             Self::RuleDataConflict { .. } => "RuleDataConflict",
+            Self::ObjectKeyConflict { .. } => "ObjectKeyConflict",
             Self::ArithmeticError { .. } => "ArithmeticError",
             Self::NumericOverflow { .. } => "NumericOverflow",
             Self::InvalidEntryPointIndex { .. } => "InvalidEntryPointIndex",
