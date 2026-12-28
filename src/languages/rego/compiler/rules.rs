@@ -626,7 +626,11 @@ impl<'a> Compiler<'a> {
                             self.pop_scope();
                         }
                     } else {
+                        // Bodies run one at a time, so they can use the same registers.
+                        let first_body_register = self.register_counter;
+                        let mut max_register_counter = first_body_register;
                         for (body_idx, body) in bodies.iter().enumerate() {
+                            self.register_counter = first_body_register;
                             self.push_scope();
                             self.reset_rule_definition_registers();
 
@@ -642,18 +646,16 @@ impl<'a> Compiler<'a> {
                                 .and_then(|ctx| ctx.value_expr.clone());
                             let mut body_value_expr =
                                 body.assign.as_ref().map(|assign| assign.value.clone());
-                            if body_value_expr.is_none()
-                                && (body_idx == 0
-                                    || matches!(
-                                        rule_type,
-                                        RuleType::PartialSet | RuleType::PartialObject
-                                    ))
-                            {
+                            // Every body uses the head's value, except an `else`
+                            // without a value, which is `true`.
+                            if body_value_expr.is_none() && !body.is_else {
                                 body_value_expr = previous_value_expr.clone();
                             }
 
                             if let Some(context) = self.context_stack.last_mut() {
                                 context.value_expr = body_value_expr.clone();
+                                // Each body hoists the loops of the head's key and value.
+                                context.key_value_loops_hoisted = false;
                             }
 
                             self.emit_instruction(
@@ -684,7 +686,9 @@ impl<'a> Compiler<'a> {
                             }
 
                             self.pop_scope();
+                            max_register_counter = max_register_counter.max(self.register_counter);
                         }
+                        self.register_counter = max_register_counter;
                     }
 
                     self.pop_scope();
@@ -705,16 +709,10 @@ impl<'a> Compiler<'a> {
                             .and_then(|ctx| ctx.value_expr.clone());
                         let mut consistent: Option<Value> = None;
                         let mut all_same = true;
-                        for (bi, b) in bodies.iter().enumerate() {
+                        for b in bodies {
                             let mut bve: Option<ExprRef> =
                                 b.assign.as_ref().map(|a| a.value.clone());
-                            if bve.is_none()
-                                && (bi == 0
-                                    || matches!(
-                                        rule_type,
-                                        RuleType::PartialSet | RuleType::PartialObject
-                                    ))
-                            {
+                            if bve.is_none() && !b.is_else {
                                 bve = head_value.clone();
                             }
                             match Self::static_value_of_expr(&bve) {

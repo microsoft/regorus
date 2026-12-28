@@ -1,0 +1,655 @@
+# Every body of `p := v if { ... } { ... }` gives `p` the value `v`. An `else`
+# without a value is `true`.
+cases:
+  - note: false_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := false if { false } { true }
+    query: data.test.p
+    want_result: false
+
+  - note: value_from_input
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.admin if { false } { true }
+    query: data.test.p
+    want_result: false
+
+  - note: string_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { false } { true }
+    query: data.test.p
+    want_result: "a"
+
+  - note: null_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        q := null if { false } { true }
+        p := [q]
+    query: data.test.p
+    want_result: [null]
+
+  - note: third_body
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { false } { false } { true }
+    query: data.test.p
+    want_result: "a"
+
+  - note: first_body_succeeds
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { true } { false }
+    query: data.test.p
+    want_result: "a"
+
+  - note: all_bodies_succeed
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { true } { true }
+    query: data.test.p
+    want_result: "a"
+
+  - note: no_body_succeeds
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { false } { false }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: without_value
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p if { false } { true }
+    query: data.test.p
+    want_result: true
+
+  - note: equals_head
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p = false if { false } { true }
+    query: data.test.p
+    want_result: false
+
+  - note: value_from_own_body
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := x if { false; x := 1 } { x := 2 }
+    query: data.test.p
+    want_result: 2
+
+  - note: undefined_in_first_body
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := x if { x := input.missing } { x := 2 }
+    query: data.test.p
+    want_result: 2
+
+  - note: undefined_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.missing if { false } { true }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: undefined_value_with_default
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := input.missing if { false } { true }
+    query: data.test.p
+    want_result: "d"
+
+  - note: default_and_false_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        default p := true
+        p := false if { false } { true }
+    query: data.test.p
+    want_result: false
+
+  - note: negated
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        q := false if { false } { true }
+        p if { not q }
+    query: data.test.p
+    want_result: true
+
+  - note: used_as_condition
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        allow := input.admin if { false } { true }
+        default p := "deny"
+        p := "allow" if { allow }
+    query: data.test.p
+    want_result: "deny"
+
+  - note: second_definition
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := 1 if { false } { false }
+        p := 2 if { false } { true }
+    query: data.test.p
+    want_result: 2
+
+  - note: same_value_in_two_definitions
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := "a" if { false } { true }
+        p := "a" if { false } { true }
+    query: data.test.p
+    want_result: "a"
+
+  - note: dotted_rule
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p.q := 4 if { false } { true }
+    query: data.test.p.q
+    want_result: 4
+
+  - note: value_from_rule
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        q := 7
+        p := q if { false } { true }
+    query: data.test.p
+    want_result: 7
+
+  - note: object_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := {"a": input.admin} if { false } { true }
+    query: data.test.p
+    want_result: {"a": false}
+
+  - note: call_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := count(input.ys) if { false } { true }
+    query: data.test.p
+    want_result: 2
+
+  - note: comprehension_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := [y | some y in input.ys] if { false } { true }
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: comprehension_over_body_variable
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := [y | some y in z] if { false; z := [5] } { z := input.ys }
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: loop_in_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.xs[_].v if { false } { true }
+    query: data.test.p
+    want_result: 9
+
+  - note: loop_in_value_of_every_body
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.xs[_].v if { input.n == 1 } { input.n == 2 } { input.n == 7 }
+    query: data.test.p
+    want_result: 9
+
+  - note: function_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) := x if { x == 1 } { x == 3 } { x == 4 }
+        p := [f(1), f(3), f(4)]
+    query: data.test.p
+    want_result: [1, 3, 4]
+
+  - note: function_false_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) := false if { x == 1 } { x == 2 }
+        p := [f(2)]
+    query: data.test.p
+    want_result: [false]
+
+  - note: function_pattern
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f([x, y]) := y if { x == 1 } { x == 2 }
+        p := [f([1, 5]), f([2, 6])]
+    query: data.test.p
+    want_result: [5, 6]
+
+  - note: function_without_value
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) if { x == 1 } { x == 2 }
+        p := f(2)
+    query: data.test.p
+    want_result: true
+
+  - note: function_loop_in_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) := input.xs[_].v if { x == 1 } { x == 2 }
+        p := f(2)
+    query: data.test.p
+    want_result: 9
+
+  - note: else_without_value_is_true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := 5 if { false } else if { true }
+    query: data.test.p
+    want_result: true
+
+  - note: else_without_value_after_loop_is_true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.xs[_].v if { false } else if { true }
+    query: data.test.p
+    want_result: true
+
+  - note: else_value
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := 5 if { false } else := 6 if { true }
+    query: data.test.p
+    want_result: 6
+
+  - note: else_loop_in_value
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.xs[_].v if { false } else := input.same[_] if { true }
+    query: data.test.p
+    want_result: 6
+
+  - note: partial_object_loop_in_value
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p[k] := input.xs[_].v if { false; k := "a" } { k := "a" }
+    query: data.test.p
+    want_result: {"a": 9}
+
+  - note: partial_object_loop_in_key
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": ["a", "b"], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p[input.ys[_]] := 1 if { false } { true }
+    query: data.test.p
+    want_result: {"a": 1, "b": 1}
+
+  - note: v0_false_value
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p = false { input.n == 1 } { input.n == 7 }
+    query: data.test.p
+    want_result: false
+
+  - note: v0_value
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p = 5 { input.n == 1 } { input.n == 7 }
+    query: data.test.p
+    want_result: 5
+
+  - note: v0_without_value
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p { input.n == 1 } { input.n == 7 }
+    query: data.test.p
+    want_result: true
+
+  - note: v0_function
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) = false { x == 1 } { x == 2 }
+        p = [f(2)]
+    query: data.test.p
+    want_result: [false]
+
+  # Bodies share registers, so their number is not limited by them.
+  - note: many_bodies
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"n": 40}
+    modules:
+      - |
+        package test
+        p := {"a": input.n, "b": input.n, "c": input.n, "d": input.n, "e": input.n} if {
+          input.n == 1
+        } {
+          input.n == 2
+        } {
+          input.n == 3
+        } {
+          input.n == 4
+        } {
+          input.n == 5
+        } {
+          input.n == 6
+        } {
+          input.n == 7
+        } {
+          input.n == 8
+        } {
+          input.n == 9
+        } {
+          input.n == 10
+        } {
+          input.n == 11
+        } {
+          input.n == 12
+        } {
+          input.n == 13
+        } {
+          input.n == 14
+        } {
+          input.n == 15
+        } {
+          input.n == 16
+        } {
+          input.n == 17
+        } {
+          input.n == 18
+        } {
+          input.n == 19
+        } {
+          input.n == 20
+        } {
+          input.n == 21
+        } {
+          input.n == 22
+        } {
+          input.n == 23
+        } {
+          input.n == 24
+        } {
+          input.n == 25
+        } {
+          input.n == 26
+        } {
+          input.n == 27
+        } {
+          input.n == 28
+        } {
+          input.n == 29
+        } {
+          input.n == 30
+        } {
+          input.n == 31
+        } {
+          input.n == 32
+        } {
+          input.n == 33
+        } {
+          input.n == 34
+        } {
+          input.n == 35
+        } {
+          input.n == 36
+        } {
+          input.n == 37
+        } {
+          input.n == 38
+        } {
+          input.n == 39
+        } {
+          input.n == 40
+        }
+    query: data.test.p
+    want_result: {"a": 40, "b": 40, "c": 40, "d": 40, "e": 40}
+
+  - note: many_function_bodies
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"n": 40}
+    modules:
+      - |
+        package test
+        f([x, y]) := {"a": x, "b": y, "c": [y], "d": [x]} if {
+          x == 1
+        } {
+          x == 2
+        } {
+          x == 3
+        } {
+          x == 4
+        } {
+          x == 5
+        } {
+          x == 6
+        } {
+          x == 7
+        } {
+          x == 8
+        } {
+          x == 9
+        } {
+          x == 10
+        } {
+          x == 11
+        } {
+          x == 12
+        } {
+          x == 13
+        } {
+          x == 14
+        } {
+          x == 15
+        } {
+          x == 16
+        } {
+          x == 17
+        } {
+          x == 18
+        } {
+          x == 19
+        } {
+          x == 20
+        } {
+          x == 21
+        } {
+          x == 22
+        } {
+          x == 23
+        } {
+          x == 24
+        } {
+          x == 25
+        } {
+          x == 26
+        } {
+          x == 27
+        } {
+          x == 28
+        } {
+          x == 29
+        } {
+          x == 30
+        } {
+          x == 31
+        } {
+          x == 32
+        } {
+          x == 33
+        } {
+          x == 34
+        } {
+          x == 35
+        } {
+          x == 36
+        } {
+          x == 37
+        } {
+          x == 38
+        } {
+          x == 39
+        } {
+          x == 40
+        }
+        p := f([40, 2])
+    query: data.test.p
+    want_result: {"a": 40, "b": 2, "c": [2], "d": [40]}
