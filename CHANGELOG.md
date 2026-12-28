@@ -12,7 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
+- *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
 - *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
+- *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
+- *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
+- *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
 - *(rvm)* Rego `__builtin_host_await` calls with an undefined argument or identifier are undefined, like other calls, instead of asking the host (and consuming a response) or failing with a missing response. The `HostAwait` instruction itself, and Azure Policy existence lookups, are unchanged.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07

@@ -218,7 +218,8 @@ pub(crate) struct CompiledPolicyData {
     pub(crate) rules: Map<String, Vec<Ref<Rule>>>,
     pub(crate) default_rules: Map<String, Vec<DefaultRuleInfo>>,
     pub(crate) rule_path_components: Map<String, Vec<String>>,
-    pub(crate) imports: BTreeMap<String, Ref<Expr>>,
+    // Keyed by the index of the declaring module and the alias path: an import binds only in its own file.
+    pub(crate) imports: BTreeMap<(u32, String), Ref<Expr>>,
     pub(crate) functions: FunctionTable,
     pub(crate) rule_paths: MapSet<String>,
     #[cfg(feature = "azure_policy")]
