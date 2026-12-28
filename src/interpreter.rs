@@ -5103,10 +5103,12 @@ impl Interpreter {
     pub fn compile(&mut self, rule: Option<Rc<str>>) -> Result<Rc<CompiledPolicyData>> {
         let data = Some(self.init_data.clone());
         let extensions = self.extensions.clone();
+        let max_native_evaluation_depth = self.max_native_evaluation_depth;
         {
             let compiled_policy = self.compiled_policy_mut();
             compiled_policy.data = data;
             compiled_policy.extensions = extensions;
+            compiled_policy.max_native_evaluation_depth = Some(max_native_evaluation_depth);
         }
         if let Some(rule) = rule {
             let canonical_path = self.canonical_rule_path(rule.as_ref())?;

@@ -65,6 +65,8 @@ fn configurable_native_evaluation_depth() {
         );
 
         let mut cloned = configured.clone();
+        let entrypoint = regorus::Rc::from(rule);
+        let compiled = configured.compile_with_entrypoint(&entrypoint).unwrap();
         configured.set_max_native_evaluation_depth(8);
         assert_eq!(
             configured.eval_rule(rule.into()).unwrap_err().to_string(),
@@ -75,6 +77,18 @@ fn configurable_native_evaluation_depth() {
             Value::from(7)
         );
         assert_eq!(cloned.eval_rule(rule.into()).unwrap(), Value::from(42));
+        let lowered = configured.compile_with_entrypoint(&entrypoint).unwrap();
+        assert_eq!(
+            lowered
+                .eval_with_input(Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "native evaluation nesting exceeds limit 8"
+        );
+        assert_eq!(
+            compiled.eval_with_input(Value::Null).unwrap(),
+            Value::from(42)
+        );
     });
 }
 
