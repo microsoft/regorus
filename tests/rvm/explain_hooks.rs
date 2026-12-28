@@ -8,13 +8,15 @@
 
 use anyhow::{bail, Result};
 use regorus::explain::{
-    BodyEndEvent, BuiltinErrorEvent, CheckEvent, CheckSite, ConditionKind, EmissionEvent,
-    ExplanationRecorder, HookContext, NotCapturedEvent, Operator, Outcome, Provenance,
-    UncapturedConstruct,
+    BodyEndEvent, BuiltinErrorEvent, CallEndEvent, CallResultSource, CallReusedEvent,
+    CallStartEvent, CheckEvent, CheckSite, ComprehensionElement, ComprehensionEmissionEvent,
+    ConditionKind, EmissionEvent, ExplanationRecorder, HookContext, NotCapturedEvent, Operator,
+    Outcome, Provenance, UncapturedConstruct,
 };
 use regorus::languages::rego::compiler::Compiler;
+use regorus::rvm::instructions::FunctionCallParams;
 use regorus::rvm::program::Program;
-use regorus::rvm::vm::{ExecutionMode, ExecutionState, RegoVM};
+use regorus::rvm::vm::{ExecutionMode, ExecutionState, RegoVM, VmError};
 use regorus::rvm::Instruction;
 use regorus::{Engine, Rc, Value};
 use std::sync::{Arc, Mutex};
@@ -39,6 +41,12 @@ enum Event {
         key: Option<Value>,
         value: Value,
     },
+    ComprehensionEmission {
+        begin_pc: usize,
+        kind: &'static str,
+        key: Option<Value>,
+        value: Value,
+    },
     BuiltinError {
         name: String,
         message: String,
@@ -54,7 +62,14 @@ struct Recorded {
 }
 
 #[derive(Clone, Default)]
-struct Fixture(Arc<Mutex<Vec<Recorded>>>);
+struct Fixture(Arc<Mutex<Vec<Recorded>>>, Arc<Mutex<Vec<CallRecord>>>);
+
+#[derive(Debug, Clone, PartialEq)]
+enum CallRecord {
+    Start(HookContext, CallStartEvent),
+    End(HookContext, Option<CallResultSource>, Option<Value>),
+    Reused(HookContext, CallReusedEvent),
+}
 
 impl Fixture {
     fn push(&self, context: Option<&HookContext>, event: Event) {
@@ -67,11 +82,37 @@ impl Fixture {
     fn take(&self) -> Vec<Recorded> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
+
+    fn calls(&self) -> Vec<CallRecord> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
 }
 
 impl ExplanationRecorder for Fixture {
     fn reset(&mut self) {
         self.push(None, Event::Reset);
+    }
+
+    fn call_start(&mut self, context: &HookContext, event: &CallStartEvent) {
+        self.1
+            .lock()
+            .unwrap()
+            .push(CallRecord::Start(*context, *event));
+    }
+
+    fn call_end(&mut self, context: &HookContext, event: &CallEndEvent<'_>) {
+        self.1.lock().unwrap().push(CallRecord::End(
+            *context,
+            event.source,
+            event.result.cloned(),
+        ));
+    }
+
+    fn call_reused(&mut self, context: &HookContext, event: &CallReusedEvent) {
+        self.1
+            .lock()
+            .unwrap()
+            .push(CallRecord::Reused(*context, *event));
     }
 
     fn check(&mut self, context: &HookContext, event: &CheckEvent<'_>) {
@@ -118,6 +159,28 @@ impl ExplanationRecorder for Fixture {
         );
     }
 
+    fn comprehension_emission(
+        &mut self,
+        context: &HookContext,
+        event: &ComprehensionEmissionEvent<'_>,
+    ) {
+        let (kind, key, value) = match event.element {
+            ComprehensionElement::Array(value) => ("array", None, value),
+            ComprehensionElement::Set(value) => ("set", None, value),
+            ComprehensionElement::Object { key, value } => ("object", Some(key.clone()), value),
+            _ => panic!("unexpected comprehension element: {:?}", event.element),
+        };
+        self.push(
+            Some(context),
+            Event::ComprehensionEmission {
+                begin_pc: event.begin_pc,
+                kind,
+                key,
+                value: value.clone(),
+            },
+        );
+    }
+
     fn not_captured(&mut self, context: &HookContext, event: &NotCapturedEvent) {
         self.push(Some(context), Event::NotCaptured(event.construct));
     }
@@ -127,6 +190,7 @@ struct Run {
     result: Result<Value>,
     events: Vec<Recorded>,
     program: Arc<Program>,
+    calls: Vec<CallRecord>,
 }
 
 fn compile(policy: &str, query: &str) -> Result<Arc<Program>> {
@@ -163,6 +227,7 @@ fn run_program(program: &Arc<Program>, input: &str, mode: ExecutionMode, strict:
         result,
         events: fixture.take(),
         program: program.clone(),
+        calls: fixture.calls(),
     }
 }
 
@@ -178,6 +243,7 @@ fn run_with(policy: &str, query: &str, input: &str, strict: bool) -> Run {
             .collect()
     };
     assert_eq!(strip(&first), strip(&second), "modes disagree");
+    assert_eq!(first.calls, second.calls, "invocation events disagree");
     assert_eq!(
         format!("{:?}", first.result),
         format!("{:?}", second.result),
@@ -191,6 +257,32 @@ fn run(policy: &str, query: &str, input: &str) -> Run {
 }
 
 impl Run {
+    fn call_ids(&self, name: &str) -> Vec<u64> {
+        self.calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::Start(_, event)
+                    if self.program.rule_infos[usize::from(event.rule_index)].name == name =>
+                {
+                    Some(event.call_instance)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn call_end(&self, id: u64) -> (Option<CallResultSource>, Option<Value>) {
+        self.calls
+            .iter()
+            .find_map(|record| match record {
+                CallRecord::End(context, source, value) if context.call_instance == Some(id) => {
+                    Some((*source, value.clone()))
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
     fn events(&self) -> Vec<Event> {
         self.events.iter().map(|r| r.event.clone()).collect()
     }
@@ -622,6 +714,17 @@ fn comprehensions_are_not_captured() {
             (2, 3, true, truthy()),
             (2, 3, true, succeeded()),
             (1, 2, true, truthy()),
+            (
+                1,
+                2,
+                true,
+                Event::ComprehensionEmission {
+                    begin_pc: begin.pc,
+                    kind: "array",
+                    key: None,
+                    value: v("2"),
+                },
+            ),
             (1, 2, false, body_end(Success, Some("[2]"))),
             (0, 1, false, compare(Operator::Gt, "1", "0", Success)),
             (3, 3, false, compare(Operator::Gt, "5", "1", Success)),
@@ -632,6 +735,485 @@ fn comprehensions_are_not_captured() {
             (0, 1, false, succeeded()),
         ]
     );
+}
+
+#[test]
+fn comprehension_yields_report_typed_payloads_and_static_begin_sites() {
+    let cases = [
+        ("[y | some y in input.xs; y > 1]", "array", v("[2,2,3]")),
+        (
+            "{y | some y in input.xs; y > 1}",
+            "set",
+            Value::from(std::collections::BTreeSet::from([v("2"), v("3")])),
+        ),
+        (
+            "{y: (y + 10) | some y in input.xs; y > 1}",
+            "object",
+            Value::from(std::collections::BTreeMap::from([
+                (v("2"), v("12")),
+                (v("3"), v("13")),
+            ])),
+        ),
+    ];
+    for (expression, kind, expected) in cases {
+        let policy = format!("package t\nc := {expression}\n");
+        let r = run(&policy, "data.t.c", r#"{"xs":[0,2,2,3]}"#);
+        assert_eq!(r.result.unwrap(), expected);
+        let emissions: Vec<_> = r
+            .events
+            .iter()
+            .filter_map(|recorded| match &recorded.event {
+                Event::ComprehensionEmission {
+                    begin_pc,
+                    kind,
+                    key,
+                    value,
+                } => Some((
+                    *begin_pc,
+                    *kind,
+                    key.clone(),
+                    value.clone(),
+                    recorded.context.unwrap(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emissions.len(), 3, "{expression}: {:?}", r.events);
+        let begin_pc = emissions[0].0;
+        assert!(matches!(
+            r.program.instructions[begin_pc],
+            Instruction::ComprehensionBegin { .. }
+        ));
+        for ((site, observed_kind, key, value, context), expected_value) in
+            emissions.into_iter().zip([2, 2, 3])
+        {
+            assert_eq!(site, begin_pc);
+            assert_eq!(observed_kind, kind);
+            assert_eq!(key, (kind == "object").then(|| Value::from(expected_value)));
+            assert_eq!(
+                value,
+                Value::from(expected_value + if kind == "object" { 10 } else { 0 })
+            );
+            assert!(context.in_comprehension);
+            assert!(matches!(
+                r.program.instructions[context.pc],
+                Instruction::ComprehensionYield { .. }
+            ));
+        }
+        assert_eq!(
+            r.events
+                .iter()
+                .filter(|e| matches!(
+                    e.event,
+                    Event::NotCaptured(UncapturedConstruct::Comprehension)
+                ))
+                .count(),
+            1,
+        );
+    }
+}
+
+#[test]
+fn comprehension_yields_skip_empty_failed_and_undefined_values() {
+    for expression in [
+        "[input.m[k] | some k in input.ks]",
+        "{input.m[k] | some k in input.ks}",
+        "{input.m[k]: k | some k in input.ks}",
+        "{k: input.m[k] | some k in input.ks}",
+    ] {
+        let policy = format!("package t\nc := {expression}\n");
+        for input in [
+            r#"{"ks":[],"m":{}}"#,
+            r#"{"ks":["missing"],"m":{}}"#,
+            r#"{"ks":["a","missing"],"m":{"a":1}}"#,
+        ] {
+            let r = run(&policy, "data.t.c", input);
+            assert!(r.result.is_ok(), "{:?}", r.result);
+            let emissions: Vec<_> = r
+                .events
+                .iter()
+                .filter(|e| matches!(e.event, Event::ComprehensionEmission { .. }))
+                .collect();
+            assert_eq!(
+                emissions.len(),
+                usize::from(input.contains("\"a\"")),
+                "{expression}: {input}"
+            );
+        }
+    }
+    let r = run(
+        "package t\nc := [y | some y in input.xs; y > 9]\n",
+        "data.t.c",
+        r#"{"xs":[1,2]}"#,
+    );
+    assert_eq!(r.result.unwrap(), v("[]"));
+    assert!(!r
+        .events
+        .iter()
+        .any(|e| matches!(e.event, Event::ComprehensionEmission { .. })));
+}
+
+#[test]
+fn comprehension_yields_keep_nested_and_helper_sites_distinct() {
+    let policy = "package t\nh(y) := [z | some z in y; z > 1]\nc := [h(row) | some row in input.rows]\nafter := [c, h([5])]\n";
+    let r = run(policy, "data.t.after", r#"{"rows":[[1,2],[3]]}"#);
+    assert_eq!(r.result.unwrap(), v("[[[2],[3]],[5]]"));
+    let emissions: Vec<_> = r
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ComprehensionEmission {
+                begin_pc, value, ..
+            } => Some((*begin_pc, value.clone(), e.context.unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emissions.len(), 5);
+    let inner = emissions[0].0;
+    let outer = emissions[1].0;
+    assert_ne!(inner, outer);
+    assert_eq!(
+        emissions
+            .iter()
+            .map(|(site, value, _)| (*site, value.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (inner, v("2")),
+            (outer, v("[2]")),
+            (inner, v("3")),
+            (outer, v("[3]")),
+            (inner, v("5"))
+        ]
+    );
+    assert!(emissions.iter().all(|(_, _, c)| c.in_comprehension));
+    assert!(emissions[0].2.call_depth > emissions[1].2.call_depth);
+    assert!(r
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Event::BodyEnd { .. })
+            && e.context.unwrap().rule_index == Some(0))
+        .all(|e| !e.context.unwrap().in_comprehension));
+}
+
+#[test]
+fn comprehension_yields_handle_raw_undefined_keys_values_and_result_aliases() {
+    use regorus::rvm::instructions::{ComprehensionBeginParams, ComprehensionMode};
+    for mode in [
+        ComprehensionMode::Array,
+        ComprehensionMode::Set,
+        ComprehensionMode::Object,
+    ] {
+        for (key, value, alias, key_override) in [
+            (v(r#""k""#), v("7"), false, None),
+            (Value::Undefined, v("7"), false, None),
+            (v(r#""k""#), Value::Undefined, false, None),
+            (v(r#""k""#), v("7"), true, None),
+            (v(r#""k""#), v("7"), false, Some(0)),
+            (Value::Undefined, v("7"), false, Some(2)),
+        ] {
+            let mut program = Program::new();
+            program.literals = vec![key.clone(), value.clone()];
+            let params_index = program.add_comprehension_begin_params(ComprehensionBeginParams {
+                mode: mode.clone(),
+                collection_reg: 0,
+                result_reg: 0,
+                key_reg: 1,
+                value_reg: 2,
+                body_start: 3,
+                comprehension_end: 5,
+            });
+            program.instructions = vec![
+                Instruction::Load {
+                    dest: 1,
+                    literal_idx: 0,
+                },
+                Instruction::Load {
+                    dest: 2,
+                    literal_idx: 1,
+                },
+                Instruction::ComprehensionBegin { params_index },
+                Instruction::ComprehensionYield {
+                    value_reg: if alias { 0 } else { 2 },
+                    key_reg: key_override,
+                },
+                Instruction::ComprehensionEnd {},
+                Instruction::Return { value: 0 },
+            ];
+            program.max_rule_window_size = 8;
+            program.dispatch_window_size = 8;
+            let empty = match mode {
+                ComprehensionMode::Array => v("[]"),
+                ComprehensionMode::Set => Value::new_set(),
+                ComprehensionMode::Object => v("{}"),
+            };
+            let yielded = if alias { empty.clone() } else { value.clone() };
+            let key = match key_override {
+                Some(0) => empty.clone(),
+                Some(2) => value.clone(),
+                _ => key,
+            };
+            let defined = yielded != Value::Undefined
+                && (!matches!(mode, ComprehensionMode::Object) || key != Value::Undefined);
+            let program = Arc::new(program);
+            for execution_mode in MODES {
+                let r = run_program(&program, "{}", execution_mode, false);
+                let result = r.result.as_ref().unwrap();
+                let emissions: Vec<_> = r
+                    .events
+                    .iter()
+                    .filter_map(|e| match &e.event {
+                        Event::ComprehensionEmission {
+                            begin_pc,
+                            key,
+                            value,
+                            ..
+                        } => Some((*begin_pc, key.clone(), value.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    emissions,
+                    if defined {
+                        vec![(
+                            2,
+                            matches!(mode, ComprehensionMode::Object).then(|| key.clone()),
+                            yielded.clone(),
+                        )]
+                    } else {
+                        vec![]
+                    },
+                    "{mode:?} key={key:?} value={value:?} alias={alias}",
+                );
+                let expected = if !defined {
+                    empty.clone()
+                } else {
+                    match mode {
+                        ComprehensionMode::Array => Value::from(vec![yielded.clone()]),
+                        ComprehensionMode::Set => {
+                            Value::from(std::collections::BTreeSet::from([yielded.clone()]))
+                        }
+                        ComprehensionMode::Object => Value::from(std::collections::BTreeMap::from(
+                            [(key.clone(), yielded.clone())],
+                        )),
+                    }
+                };
+                assert_eq!(result, &expected);
+                let mut vm = RegoVM::new();
+                vm.load_program(program.clone());
+                vm.set_execution_mode(execution_mode);
+                assert_eq!(execute(&mut vm, execution_mode).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn comprehension_yields_follow_auto_iteration_and_skip_failed_writes() {
+    use regorus::rvm::instructions::{ComprehensionBeginParams, ComprehensionMode};
+    for mode in [
+        ComprehensionMode::Array,
+        ComprehensionMode::Set,
+        ComprehensionMode::Object,
+    ] {
+        for invalid_result in [false, true] {
+            let mut program = Program::new();
+            program.literals = vec![v("[10,20]"), v("7")];
+            let params_index = program.add_comprehension_begin_params(ComprehensionBeginParams {
+                mode: mode.clone(),
+                collection_reg: 3,
+                result_reg: 0,
+                key_reg: 1,
+                value_reg: 2,
+                body_start: 2,
+                comprehension_end: if invalid_result { 5 } else { 4 },
+            });
+            program.add_instruction(
+                Instruction::Load {
+                    dest: 3,
+                    literal_idx: 0,
+                },
+                None,
+            );
+            program.add_instruction(Instruction::ComprehensionBegin { params_index }, None);
+            if invalid_result {
+                program.add_instruction(
+                    Instruction::Load {
+                        dest: 0,
+                        literal_idx: 1,
+                    },
+                    None,
+                );
+            }
+            program.add_instruction(
+                Instruction::ComprehensionYield {
+                    value_reg: 2,
+                    key_reg: None,
+                },
+                None,
+            );
+            program.add_instruction(Instruction::ComprehensionEnd {}, None);
+            program.add_instruction(Instruction::Return { value: 0 }, None);
+            program.max_rule_window_size = 8;
+            program.dispatch_window_size = 8;
+            let program = Arc::new(program);
+            for execution_mode in MODES {
+                let r = run_program(&program, "{}", execution_mode, false);
+                let emissions: Vec<_> = r
+                    .events
+                    .iter()
+                    .filter_map(|e| match &e.event {
+                        Event::ComprehensionEmission {
+                            begin_pc,
+                            key,
+                            value,
+                            ..
+                        } => {
+                            assert!(e.context.unwrap().in_comprehension);
+                            Some((*begin_pc, key.clone(), value.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if invalid_result {
+                    assert!(r.result.is_err());
+                    assert!(emissions.is_empty());
+                } else {
+                    let is_object = matches!(mode, ComprehensionMode::Object);
+                    assert_eq!(
+                        emissions,
+                        [
+                            (1, is_object.then(|| v("0")), v("10")),
+                            (1, is_object.then(|| v("1")), v("20")),
+                        ]
+                    );
+                    let expected = match mode {
+                        ComprehensionMode::Array => v("[10,20]"),
+                        ComprehensionMode::Set => {
+                            Value::from(std::collections::BTreeSet::from([v("10"), v("20")]))
+                        }
+                        ComprehensionMode::Object => {
+                            Value::from(std::collections::BTreeMap::from([
+                                (v("0"), v("10")),
+                                (v("1"), v("20")),
+                            ]))
+                        }
+                    };
+                    assert_eq!(r.result.as_ref().unwrap(), &expected);
+                }
+                let mut vm = RegoVM::new();
+                vm.load_program(program.clone());
+                vm.set_execution_mode(execution_mode);
+                assert_eq!(
+                    format!("{:?}", execute(&mut vm, execution_mode)),
+                    format!("{:?}", r.result),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn comprehension_yields_survive_suspension_without_replaying() {
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "test.rego".into(),
+            "package t\nh(y) := lookup(y)\nc := [h(y) | some y in input.xs]\nafter := [c, 9]\n"
+                .into(),
+        )
+        .unwrap();
+    let compiled = engine
+        .compile_with_entrypoint(&Rc::from("data.t.after"))
+        .unwrap();
+    let program = Compiler::compile_from_policy_with_host_await(
+        &compiled,
+        &["data.t.after"],
+        &[("lookup", 1)],
+    )
+    .unwrap();
+    let fixture = Fixture::default();
+    let mut vm = RegoVM::new();
+    vm.load_program(program);
+    vm.set_execution_mode(ExecutionMode::Suspendable);
+    vm.set_explanation_recorder(Box::new(fixture.clone()));
+    vm.set_input(v(r#"{"xs":[1,2]}"#));
+    vm.execute().unwrap();
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Suspended { .. }
+    ));
+    let mut call_segments = vec![fixture.calls()];
+    let mut events = fixture.take();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::ComprehensionEmission { .. })));
+    vm.resume(Some(v("10"))).unwrap();
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Suspended { .. }
+    ));
+    call_segments.push(fixture.calls());
+    events.extend(fixture.take());
+    vm.resume(Some(v("20"))).unwrap();
+    assert!(
+        matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &v("[[10,20],9]"))
+    );
+    call_segments.push(fixture.calls());
+    events.extend(fixture.take());
+    let mut last_started = 0;
+    let mut active_calls = Vec::new();
+    for (segment_index, calls) in call_segments.iter().enumerate() {
+        if segment_index == 1 {
+            assert!(calls
+                .iter()
+                .any(|call| matches!(call, CallRecord::Start(_, _))));
+        }
+        for call in calls {
+            match call {
+                CallRecord::Start(_, event) => {
+                    assert!(event.call_instance > last_started);
+                    last_started = event.call_instance;
+                    active_calls.push((Some(event.call_instance), Some(event.rule_index)));
+                }
+                CallRecord::End(context, source, result) => {
+                    assert_eq!(
+                        active_calls.pop(),
+                        Some((context.call_instance, context.rule_index))
+                    );
+                    assert!(source.is_some());
+                    assert!(result.is_some());
+                }
+                CallRecord::Reused(_, _) => {}
+            }
+        }
+        assert_eq!(active_calls.is_empty(), segment_index == 2);
+    }
+    let yields: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ComprehensionEmission {
+                begin_pc, value, ..
+            } => {
+                assert!(e.context.unwrap().in_comprehension);
+                Some((*begin_pc, value.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(yields.len(), 2);
+    assert_eq!(yields, [(yields[0].0, v("10")), (yields[0].0, v("20"))]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, Event::Reset))
+            .count(),
+        1
+    );
+    assert!(events
+        .iter()
+        .filter(|e| matches!(e.event, Event::BodyEnd { .. })
+            && e.context.unwrap().rule_index == Some(0))
+        .all(|e| !e.context.unwrap().in_comprehension));
 }
 
 #[test]
@@ -647,6 +1229,15 @@ fn recorder_is_reset_for_each_evaluation() {
         execute(&mut vm, mode).unwrap();
         vm.set_input(v(r#"{"a":false}"#));
         execute(&mut vm, mode).unwrap();
+        let starts: Vec<_> = fixture
+            .calls()
+            .into_iter()
+            .filter_map(|record| match record {
+                CallRecord::Start(_, event) => Some(event.call_instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [1, 1]);
         let events: Vec<_> = fixture.take().into_iter().map(|r| r.event).collect();
         assert_eq!(
             events,
@@ -665,6 +1256,768 @@ fn recorder_is_reset_for_each_evaluation() {
         vm.set_input(v(r#"{"a":true}"#));
         assert_eq!(execute(&mut vm, mode).unwrap(), Value::from(true));
         assert!(fixture.take().is_empty());
+    }
+}
+
+#[test]
+fn invocation_ids_separate_repeated_calls_and_rejected_parameters() {
+    let policy = r#"
+package t
+f(1,y,z) := "ok"
+f(x,2,z) := "ok"
+f(x,y,3) := "ok"
+r := [f(input.a[0],input.a[1],input.a[2]), f(input.b[0],input.b[1],input.b[2])]
+"#;
+    for input in [
+        r#"{"a":[1,0,0],"b":[0,2,3]}"#,
+        r#"{"a":[1,2,0],"b":[0,0,3]}"#,
+    ] {
+        let r = run(policy, "data.t.r", input);
+        assert_eq!(r.result.as_ref().unwrap(), &v(r#"["ok","ok"]"#));
+        let ids = r.call_ids("data.t.f");
+        assert_eq!(ids, [2, 3]);
+        for id in ids {
+            assert_eq!(
+                r.call_end(id),
+                (Some(CallResultSource::Body), Some(v(r#""ok""#)))
+            );
+        }
+        for record in &r.calls {
+            if let CallRecord::Start(caller, event) = record {
+                if event.call_instance != 1 {
+                    assert_eq!(caller.call_instance, Some(1));
+                    assert_eq!(caller.call_depth, 1);
+                }
+            }
+        }
+        for record in &r.events {
+            if let Some(context) = record.context {
+                assert!(context.call_instance.is_some());
+            }
+        }
+    }
+    let r = run(policy, "data.t.r", r#"{"a":[0,0,0],"b":[1,0,0]}"#);
+    let id = r.call_ids("data.t.f")[0];
+    assert_eq!(
+        r.call_end(id),
+        (Some(CallResultSource::Undefined), Some(Value::Undefined))
+    );
+}
+
+#[test]
+fn invocation_cache_reuse_preserves_original_identity_and_result_source() {
+    for (definition, source, input) in [
+        ("default p := false", CallResultSource::Default, "{}"),
+        (
+            "default p := false\np if input.x",
+            CallResultSource::Default,
+            r#"{"x":false}"#,
+        ),
+        ("p := input.x", CallResultSource::Body, r#"{"x":false}"#),
+    ] {
+        let policy = format!("package t\n{definition}\nr := [p,p]\n");
+        let r = run(&policy, "data.t.r", input);
+        assert_eq!(r.result.as_ref().unwrap(), &v("[false,false]"));
+        let ids = r.call_ids("data.t.p");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(r.call_end(ids[0]), (Some(source), Some(Value::Bool(false))));
+        let uses: Vec<_> = r
+            .calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::Reused(caller, event) => {
+                    Some((caller.call_instance, event.call_instance))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses, [(Some(1), Some(ids[0]))]);
+    }
+    let r = run(
+        "package t\np := input.missing\nr if { not p; not p }\n",
+        "data.t.r",
+        "{}",
+    );
+    let id = r.call_ids("data.t.p")[0];
+    assert_eq!(r.result.as_ref().unwrap(), &Value::Bool(true));
+    assert_eq!(
+        r.call_end(id),
+        (Some(CallResultSource::Undefined), Some(Value::Undefined))
+    );
+    assert!(r.calls.iter().any(|record| matches!(
+        record, CallRecord::Reused(_, event) if event.call_instance == Some(id)
+    )));
+    let r = run(
+        "package t\np contains x if { some x in input.xs }\nr := [count(p),count(p)]\n",
+        "data.t.r",
+        r#"{"xs":[]}"#,
+    );
+    assert_eq!(r.result.as_ref().unwrap(), &v("[0,0]"));
+    let id = r.call_ids("data.t.p")[0];
+    assert_eq!(
+        r.call_end(id),
+        (Some(CallResultSource::Body), Some(Value::new_set()))
+    );
+    assert!(r.calls.iter().any(|record| matches!(
+        record, CallRecord::Reused(_, event) if event.call_instance == Some(id)
+    )));
+}
+
+#[test]
+fn invocation_with_undefined_arguments_still_has_start_and_end() {
+    for (input, expected) in [
+        ("{}", Value::Undefined),
+        (r#"{"x":false}"#, Value::Bool(false)),
+    ] {
+        let r = run("package t\nf(x) := x\nr := f(input.x)\n", "data.t.r", input);
+        let id = r.call_ids("data.t.f")[0];
+        let source = if expected == Value::Undefined {
+            CallResultSource::Undefined
+        } else {
+            CallResultSource::Body
+        };
+        assert_eq!(r.call_end(id), (Some(source), Some(expected)));
+    }
+}
+
+fn assert_invocation_subtree_cache_reuse(mode: ExecutionMode) {
+    let mut engine = Engine::new();
+    for (name, policy) in [
+        ("target.rego", "package target.dept\np := input.x\n"),
+        ("other.rego", "package target.other\np := input.x\n"),
+        (
+            "framework.rego",
+            "package framework\nr := [data.target[input.a],data.target[input.b]]\n",
+        ),
+    ] {
+        engine
+            .add_policy(name.to_string(), policy.to_string())
+            .unwrap();
+    }
+    let entrypoint: Rc<str> = "data.framework.r".into();
+    let compiled = engine.compile_with_entrypoint(&entrypoint).unwrap();
+    let program = Compiler::compile_from_policy(&compiled, &["data.framework.r"]).unwrap();
+    let expected = v(r#"[{"p":1},{"p":1}]"#);
+
+    let distinct = run_program(&program, r#"{"a":"dept","b":"other","x":1}"#, mode, false);
+    assert_eq!(distinct.result.as_ref().unwrap(), &expected);
+    let first = distinct.call_ids("data.target.dept.p");
+    let second = distinct.call_ids("data.target.other.p");
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0], second[0]);
+    assert!(!distinct
+        .calls
+        .iter()
+        .any(|record| matches!(record, CallRecord::Reused(_, _))));
+
+    let repeated = run_program(&program, r#"{"a":"dept","b":"dept","x":1}"#, mode, false);
+    assert_eq!(repeated.result.as_ref().unwrap(), &expected);
+    let target = repeated.call_ids("data.target.dept.p");
+    assert_eq!(target.len(), 1, "{mode:?}: {:?}", repeated.calls);
+    assert!(repeated.call_ids("data.target.other.p").is_empty());
+    let root = repeated.call_ids("data.framework.r")[0];
+    let uses: Vec<_> = repeated
+        .calls
+        .iter()
+        .filter_map(|record| match record {
+            CallRecord::Reused(caller, event)
+                if program.rule_infos[usize::from(event.rule_index)].name
+                    == "data.target.dept.p" =>
+            {
+                Some((caller.call_instance, event.call_instance))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [(Some(root), Some(target[0]))],
+        "{mode:?}: second subtree materialization lost its cached invocation use: {:?}",
+        repeated.calls
+    );
+}
+
+#[test]
+fn invocation_subtree_cache_reuse_run_to_completion() {
+    assert_invocation_subtree_cache_reuse(ExecutionMode::RunToCompletion);
+}
+
+#[test]
+fn invocation_subtree_cache_reuse_suspendable() {
+    assert_invocation_subtree_cache_reuse(ExecutionMode::Suspendable);
+}
+
+#[test]
+fn invocation_subtree_cache_reuse_late_recorder_preserves_unknown_identity() {
+    let mut engine = Engine::new();
+    for (name, policy) in [
+        ("target.rego", "package target.dept\np := input.x\n"),
+        (
+            "framework.rego",
+            "package framework\nr := [data.target[input.a], __builtin_host_await(input.x,\"host\"), data.target[input.b]]\n",
+        ),
+    ] {
+        engine.add_policy(name.to_string(), policy.to_string()).unwrap();
+    }
+    let entrypoint: Rc<str> = "data.framework.r".into();
+    let compiled = engine.compile_with_entrypoint(&entrypoint).unwrap();
+    let program = Compiler::compile_from_policy(&compiled, &["data.framework.r"]).unwrap();
+    let mut vm = RegoVM::new();
+    vm.load_program(program.clone());
+    vm.set_execution_mode(ExecutionMode::Suspendable);
+    vm.set_input(v(r#"{"a":"dept","b":"dept","x":1}"#));
+    vm.execute().unwrap();
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Suspended { .. }
+    ));
+    let fixture = Fixture::default();
+    vm.set_explanation_recorder(Box::new(fixture.clone()));
+    vm.resume(Some(Value::Bool(true))).unwrap();
+    assert!(matches!(
+        vm.execution_state(),
+        ExecutionState::Completed { result } if result == &v(r#"[{"p":1},true,{"p":1}]"#)
+    ));
+    let calls = fixture.calls();
+    let uses: Vec<_> = calls
+        .iter()
+        .filter_map(|record| match record {
+            CallRecord::Reused(caller, event)
+                if program.rule_infos[usize::from(event.rule_index)].name
+                    == "data.target.dept.p" =>
+            {
+                Some((caller.call_instance, event.call_instance))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uses, [(None, None)], "{calls:?}");
+    assert!(!calls
+        .iter()
+        .any(|record| matches!(record, CallRecord::Start(_, _))));
+}
+
+#[test]
+fn invocation_mixed_mode_error_keeps_terminal_events_for_every_started_call() {
+    let mut engine = Engine::new();
+    for (name, policy) in [
+        (
+            "helpers.rego",
+            "package helpers\nf(x) := x\np := f(input.x)\n",
+        ),
+        ("t.rego", "package t\nr := data[input.ns].p\n"),
+    ] {
+        engine
+            .add_policy(name.to_string(), policy.to_string())
+            .unwrap();
+    }
+    let entrypoint: Rc<str> = "data.t.r".into();
+    let compiled = engine.compile_with_entrypoint(&entrypoint).unwrap();
+    let program = Compiler::compile_from_policy(&compiled, &["data.t.r"]).unwrap();
+    for mode in MODES {
+        let mut unrecorded = RegoVM::new();
+        unrecorded.load_program(program.clone());
+        unrecorded.set_execution_mode(mode);
+        unrecorded.set_input(v(r#"{"ns":"helpers","x":1}"#));
+        let baseline = execute(&mut unrecorded, mode);
+        let fixture = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(v(r#"{"ns":"helpers","x":1}"#));
+        vm.set_explanation_recorder(Box::new(fixture.clone()));
+        let result = execute(&mut vm, mode);
+        assert_eq!(
+            format!("{result:?}"),
+            format!("{baseline:?}"),
+            "{mode:?}: invocation bookkeeping changed evaluation behavior"
+        );
+        if mode == ExecutionMode::RunToCompletion {
+            assert_eq!(result.as_ref().unwrap(), &v("1"));
+        }
+        // Mixed-mode evaluation can already fail. Replacing the program must
+        // terminate any remaining captured invocations without losing one.
+        vm.load_program(program.clone());
+        let calls = fixture.calls();
+        assert!(
+            calls.iter().any(|record| matches!(
+                record,
+                CallRecord::Start(_, event)
+                    if program.rule_infos[usize::from(event.rule_index)].name == "data.helpers.f"
+            )),
+            "{mode:?}: helper invocation was not reached: {calls:?}"
+        );
+        let mut started: Vec<_> = calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::Start(_, event) => Some(event.call_instance),
+                _ => None,
+            })
+            .collect();
+        let mut ended: Vec<_> = calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::End(context, _, _) => context.call_instance,
+                _ => None,
+            })
+            .collect();
+        started.sort_unstable();
+        ended.sort_unstable();
+        assert_eq!(
+            ended, started,
+            "{mode:?}: invocation events were lost before error/reset cleanup; result={result:?}, calls={calls:?}"
+        );
+        if mode == ExecutionMode::Suspendable {
+            let child = calls
+                .iter()
+                .find_map(|record| match record {
+                    CallRecord::Start(_, event)
+                        if program.rule_infos[usize::from(event.rule_index)].name
+                            == "data.helpers.f" =>
+                    {
+                        Some(event.call_instance)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                calls.iter().any(|record| matches!(
+                    record, CallRecord::End(context, None, None)
+                        if context.call_instance == Some(child)
+                )),
+                "pending helper must abort, not fabricate completion: {calls:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invocation_abort_is_not_undefined_and_fresh_evaluation_restarts_ids() {
+    let program = compile(
+        "package t\nf(x) := sum([x,x])\nr := f(input.x)\n",
+        "data.t.r",
+    )
+    .unwrap();
+    for mode in MODES {
+        let fixture = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_strict_builtin_errors(true);
+        vm.set_explanation_recorder(Box::new(fixture.clone()));
+        vm.set_input(v(r#"{"x":1e308}"#));
+        assert!(execute(&mut vm, mode).is_err());
+        let calls = fixture.calls();
+        let ends: Vec<_> = calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::End(context, source, value) => {
+                    Some((context.call_instance, *source, value.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(Some(2), None, None), (Some(1), None, None)]);
+        vm.set_input(v(r#"{"x":1}"#));
+        assert_eq!(execute(&mut vm, mode).unwrap(), v("2"));
+        let calls = fixture.calls();
+        let starts: Vec<_> = calls
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::Start(_, event) => Some(event.call_instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [1, 2]);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|record| matches!(
+                    record,
+                    CallRecord::End(_, Some(CallResultSource::Body), Some(_))
+                ))
+                .count(),
+            2
+        );
+    }
+    let r = run(
+        "package t\nf(x) := x + 1\nr := f(input.x)\n",
+        "data.t.r",
+        r#"{"x":"bad"}"#,
+    );
+    assert_eq!(
+        r.call_end(r.call_ids("data.t.f")[0]),
+        (Some(CallResultSource::Undefined), Some(Value::Undefined))
+    );
+}
+
+#[test]
+fn invocation_identity_survives_host_await_and_late_installation_is_explicit() {
+    let policy = "package t\np := input.x\nf(x) := __builtin_host_await(x,\"host\")\nr := [p,f(input.x),p]\n";
+    let program = compile(policy, "data.t.r").unwrap();
+    for late in [false, true] {
+        let fixture = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_input(v(r#"{"x":1}"#));
+        vm.set_execution_mode(ExecutionMode::Suspendable);
+        if !late {
+            vm.set_explanation_recorder(Box::new(fixture.clone()));
+        }
+        vm.execute().unwrap();
+        assert!(matches!(
+            vm.execution_state(),
+            ExecutionState::Suspended { .. }
+        ));
+        let before = fixture.calls();
+        assert_eq!(
+            before
+                .iter()
+                .filter(|record| matches!(record, CallRecord::Start(_, _)))
+                .count(),
+            if late { 0 } else { 3 }
+        );
+        if late {
+            vm.set_explanation_recorder(Box::new(fixture.clone()));
+        }
+        assert!(vm.resume(None).is_err());
+        assert!(fixture.calls().is_empty());
+        vm.resume(Some(v("7"))).unwrap();
+        assert!(
+            matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &v("[1,7,1]"))
+        );
+        let after = fixture.calls();
+        let reused: Vec<_> = after
+            .iter()
+            .filter_map(|record| match record {
+                CallRecord::Reused(_, event) => Some(event.call_instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reused, [if late { None } else { Some(2) }]);
+        if !late {
+            let ended: Vec<_> = after
+                .iter()
+                .filter_map(|record| match record {
+                    CallRecord::End(context, _, _) => context.call_instance,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ended, [3, 1]);
+        }
+        assert!(!after
+            .iter()
+            .any(|record| matches!(record, CallRecord::Start(_, _))));
+        assert_eq!(
+            fixture
+                .take()
+                .iter()
+                .filter(|record| record.event == Event::Reset)
+                .count(),
+            usize::from(!late)
+        );
+    }
+}
+
+#[test]
+fn invocation_program_replacement_discards_unbudgeted_continuation() {
+    let original = compile(
+        "package t\np := 1\nr := [p,__builtin_host_await(input.x,\"host\"),p]\n",
+        "data.t.r",
+    )
+    .unwrap();
+    let replacement = compile("package t\np := 9\nr := [p,p]\n", "data.t.r").unwrap();
+    for replace in [false, true] {
+        for recording in [false, true] {
+            let fixture = Fixture::default();
+            let mut vm = RegoVM::new();
+            vm.load_program(original.clone());
+            vm.set_execution_mode(ExecutionMode::Suspendable);
+            vm.set_input(v(r#"{"x":1}"#));
+            if recording {
+                vm.set_explanation_recorder(Box::new(fixture.clone()));
+            }
+            vm.execute().unwrap();
+            assert!(matches!(
+                vm.execution_state(),
+                ExecutionState::Suspended { .. }
+            ));
+            let before = fixture.calls();
+            if recording {
+                let starts: Vec<_> = before
+                    .iter()
+                    .filter_map(|call| match call {
+                        CallRecord::Start(_, event) => Some(event.call_instance),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(starts, [1, 2]);
+            }
+            if replace {
+                vm.load_program(replacement.clone());
+                if recording {
+                    let aborted = fixture.calls();
+                    let [CallRecord::End(context, None, None)] = aborted.as_slice() else {
+                        panic!("replacement must abort only the outstanding call: {aborted:?}");
+                    };
+                    assert_eq!(context.call_instance, Some(1));
+                }
+                assert_eq!(
+                    vm.resume(Some(v("7"))),
+                    Err(VmError::InvalidResumeState {
+                        state: "Ready".into(),
+                        pc: usize::try_from(replacement.main_entry_point).unwrap(),
+                    }),
+                    "replacement must reject the old continuation: {:?}",
+                    vm.execution_state()
+                );
+                assert!(matches!(vm.execution_state(), ExecutionState::Ready));
+                assert!(fixture.calls().is_empty());
+                assert_eq!(
+                    execute(&mut vm, ExecutionMode::Suspendable).unwrap(),
+                    v("[9,9]")
+                );
+            } else {
+                vm.resume(Some(v("7"))).unwrap();
+            }
+            let expected = if replace { v("[9,9]") } else { v("[1,7,1]") };
+            assert!(
+                matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &expected)
+            );
+            if recording {
+                let after = fixture.calls();
+                let reused: Vec<_> = after
+                    .iter()
+                    .filter_map(|call| match call {
+                        CallRecord::Reused(context, event) => {
+                            Some((context.call_instance, event.call_instance))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reused, [(Some(1), Some(2))]);
+                if replace {
+                    let starts: Vec<_> = after
+                        .iter()
+                        .filter_map(|call| match call {
+                            CallRecord::Start(_, event) => Some(event.call_instance),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(starts, [1, 2]);
+                }
+                assert!(after.iter().any(|call| matches!(
+                    call,
+                    CallRecord::End(context, Some(CallResultSource::Body), Some(result))
+                        if context.call_instance == Some(1) && result == &expected
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn invocation_late_recorder_does_not_assign_uncaptured_default_to_caller() {
+    let program = compile(
+        "package t\ndefault p := false\np if __builtin_host_await(input.x,\"child\")\nr := [__builtin_host_await(input.x,\"outer\"),p]\n",
+        "data.t.r",
+    ).unwrap();
+    let fixture = Fixture::default();
+    let mut vm = RegoVM::new();
+    vm.load_program(program);
+    vm.set_execution_mode(ExecutionMode::Suspendable);
+    vm.set_input(v(r#"{"x":true}"#));
+    vm.set_explanation_recorder(Box::new(fixture.clone()));
+    vm.execute().unwrap();
+    assert_eq!(vm.get_host_await_identifier(), Some(&v(r#""outer""#)));
+    let recorder = vm.take_explanation_recorder().unwrap();
+    vm.resume(Some(Value::Bool(true))).unwrap();
+    assert_eq!(vm.get_host_await_identifier(), Some(&v(r#""child""#)));
+    vm.set_explanation_recorder(recorder);
+    vm.resume(Some(Value::Bool(false))).unwrap();
+    assert!(
+        matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &v("[true,false]"))
+    );
+    let ends: Vec<_> = fixture
+        .calls()
+        .into_iter()
+        .filter_map(|record| match record {
+            CallRecord::End(context, source, value) => Some((context.call_instance, source, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [(
+            Some(1),
+            Some(CallResultSource::Body),
+            Some(v("[true,false]"))
+        )]
+    );
+}
+
+#[test]
+fn invocation_malformed_rule_index_preserves_recorder_off_error() {
+    let mut program = Program::new();
+    program.dispatch_window_size = 2;
+    program.max_rule_window_size = 2;
+    program.instructions = vec![
+        Instruction::CallRule {
+            dest: 0,
+            rule_index: 0,
+        },
+        Instruction::Return { value: 0 },
+    ];
+    let program = Arc::new(program);
+    let outcomes = MODES.map(|mode| {
+        [false, true].map(|recording| {
+            let mut vm = RegoVM::new();
+            vm.load_program(program.clone());
+            vm.set_execution_mode(mode);
+            if recording {
+                vm.set_explanation_recorder(Box::new(Fixture::default()));
+            }
+            vm.execute()
+        })
+    });
+    for (mode, [baseline, recorded]) in MODES.into_iter().zip(outcomes) {
+        let expected = Err(VmError::RuleIndexOutOfBounds {
+            index: 0,
+            pc: 0,
+            available: 0,
+        });
+        assert_eq!(baseline, expected, "{mode:?}: recorder-off baseline");
+        assert_eq!(
+            recorded, expected,
+            "{mode:?}: recording changed the typed error"
+        );
+    }
+}
+
+#[test]
+fn invocation_malformed_undefined_argument_preserves_recorder_off_result() {
+    let mut program = Program::new();
+    program.dispatch_window_size = 2;
+    program.max_rule_window_size = 2;
+    let params_index = program.add_function_call_params(FunctionCallParams {
+        dest: 0,
+        func_rule_index: 0,
+        num_args: 1,
+        args: [1, 0, 0, 0, 0, 0, 0, 0],
+    });
+    program.instructions = vec![
+        Instruction::FunctionCall { params_index },
+        Instruction::Return { value: 0 },
+    ];
+    let program = Arc::new(program);
+    let outcomes = MODES.map(|mode| {
+        [false, true].map(|recording| {
+            let mut vm = RegoVM::new();
+            vm.load_program(program.clone());
+            vm.set_execution_mode(mode);
+            if recording {
+                vm.set_explanation_recorder(Box::new(Fixture::default()));
+            }
+            vm.execute()
+        })
+    });
+    for (mode, [baseline, recorded]) in MODES.into_iter().zip(outcomes) {
+        assert_eq!(
+            baseline,
+            Ok(Value::Undefined),
+            "{mode:?}: recorder-off baseline"
+        );
+        assert_eq!(
+            recorded,
+            Ok(Value::Undefined),
+            "{mode:?}: recording changed undefined-argument short-circuit semantics"
+        );
+    }
+}
+
+#[test]
+fn invocation_undefined_argument_to_nonfunction_does_not_report_a_call_or_reuse() {
+    let compiled = compile("package t\np := 7\n", "data.t.p").unwrap();
+    let rule_index = u16::try_from(
+        compiled
+            .rule_infos
+            .iter()
+            .position(|rule| rule.name == "data.t.p")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(compiled.rule_infos[usize::from(rule_index)]
+        .function_info
+        .is_none());
+    for cached in [true, false] {
+        let mut program = (*compiled).clone();
+        program.dispatch_window_size = program.dispatch_window_size.max(2);
+        program
+            .entry_points
+            .insert("data.t.probe".into(), program.instructions.len());
+        if cached {
+            program.instructions.push(Instruction::CallRule {
+                dest: 0,
+                rule_index,
+            });
+        }
+        let params_index = program.add_function_call_params(FunctionCallParams {
+            dest: 0,
+            func_rule_index: rule_index,
+            num_args: 1,
+            args: [1, 0, 0, 0, 0, 0, 0, 0],
+        });
+        program
+            .instructions
+            .push(Instruction::FunctionCall { params_index });
+        program.instructions.push(Instruction::Return { value: 0 });
+        let program = Arc::new(program);
+        for mode in MODES {
+            for recording in [false, true] {
+                let fixture = Fixture::default();
+                let mut vm = RegoVM::new();
+                vm.load_program(program.clone());
+                vm.set_execution_mode(mode);
+                if recording {
+                    vm.set_explanation_recorder(Box::new(fixture.clone()));
+                }
+                assert_eq!(
+                    vm.execute_entry_point_by_name("data.t.probe"),
+                    Ok(Value::Undefined),
+                    "{mode:?}"
+                );
+                match mode {
+                    ExecutionMode::RunToCompletion => {
+                        assert!(matches!(vm.execution_state(), ExecutionState::Ready));
+                    }
+                    ExecutionMode::Suspendable => {
+                        assert!(
+                            matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &Value::Undefined)
+                        );
+                    }
+                }
+                let calls = fixture.calls();
+                if recording && cached {
+                    let [CallRecord::Start(caller, start), CallRecord::End(owner, Some(CallResultSource::Body), Some(result))] =
+                        calls.as_slice()
+                    else {
+                        panic!("{mode:?}: only the cache-filling invocation is real: {calls:?}");
+                    };
+                    assert_eq!(caller.call_instance, None);
+                    assert_eq!(start.call_instance, 1);
+                    assert_eq!(start.rule_index, rule_index);
+                    assert_eq!(owner.call_instance, Some(1));
+                    assert_eq!(owner.rule_index, Some(rule_index));
+                    assert_eq!(result, &v("7"));
+                } else {
+                    assert!(
+                        calls.is_empty(),
+                        "{mode:?}: target was not invoked: {calls:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -713,7 +2066,7 @@ fn assert_eq_is_reported_as_an_equality() {
 }
 
 #[test]
-fn every_reports_only_its_own_quantifier() {
+fn every_reports_inner_loop_results_then_its_own_quantifier() {
     let policy = "package t\nallow if { every x in input.xs { some y in input.ys; y == x } }\n";
     let r = run(policy, "data.t.allow", r#"{"xs":[1],"ys":[1,2]}"#);
     assert_eq!(
@@ -722,6 +2075,7 @@ fn every_reports_only_its_own_quantifier() {
             Event::Reset,
             compare(Operator::Eq, "1", "1", Success),
             compare(Operator::Eq, "2", "1", Failure),
+            unary(Iteration, v("[1,2]"), Success),
             unary(Iteration, v("[1]"), Success),
             body_end(Success, Some("true")),
         ]
@@ -733,10 +2087,123 @@ fn every_reports_only_its_own_quantifier() {
         [
             Event::Reset,
             compare(Operator::Eq, "2", "1", Failure),
+            unary(Iteration, v("[2]"), Failure),
             unary(Iteration, v("[1]"), Failure),
             body_end(Failure, None),
         ]
     );
+}
+
+fn check_every_inner_loop(body: &str) {
+    let quantifier = format!("every x in input.xs {{ {body} }}");
+    let policy = format!("package t\nallow if {{ every x in input.xs {{ {body} }} }}\n");
+    for (collection, outcome, expected) in [
+        ("[]", Failure, Value::Undefined),
+        ("{}", Failure, Value::Undefined),
+        ("42", Failure, Value::Undefined),
+        (r#""text""#, Failure, Value::Undefined),
+        ("null", Failure, Value::Undefined),
+        ("[false]", Failure, Value::Undefined),
+        ("[true]", Success, Value::Bool(true)),
+    ] {
+        let input = format!(r#"{{"xs":[{collection}]}}"#);
+        let r = run(&policy, "data.t.allow", &input);
+        assert_eq!(r.result.as_ref().unwrap(), &expected, "{body} {input}");
+        let provenance = Provenance::new(&r.program);
+        let iterations: Vec<_> = r
+            .events
+            .iter()
+            .filter_map(|recorded| match &recorded.event {
+                Event::Check {
+                    kind: Iteration,
+                    left,
+                    outcome,
+                    ..
+                } => {
+                    let context = recorded.context.as_ref().unwrap();
+                    assert!(matches!(
+                        r.instruction(context),
+                        Instruction::LoopStart { .. }
+                    ));
+                    let site = provenance.site_at(context.pc).unwrap();
+                    assert_eq!(site.kind, Iteration);
+                    assert_eq!(site.operator, None);
+                    assert!(site.location.is_some());
+                    Some((left.clone(), *outcome, site.text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            iterations,
+            [
+                (v(collection), outcome, "x"),
+                (v(&format!("[{collection}]")), outcome, quantifier.as_str()),
+            ],
+            "{body} {input}"
+        );
+    }
+}
+
+#[test]
+fn every_inner_some_reports_at_the_collection_site() {
+    check_every_inner_loop("some y in x; y");
+}
+
+#[test]
+fn every_inner_index_reports_at_the_collection_site() {
+    check_every_inner_loop("y := x[_]; y");
+}
+
+#[test]
+fn undefined_inner_collections_are_reported_only_once() {
+    for body in ["some y in x.ys; y", "y := x.ys[_]; y"] {
+        let policy = format!("package t\nallow if {{ every x in input.xs {{ {body} }} }}\n");
+        let r = run(&policy, "data.t.allow", r#"{"xs":[{}]}"#);
+        assert_eq!(r.result.as_ref().unwrap(), &Value::Undefined);
+        assert_eq!(
+            r.events(),
+            [
+                Event::Reset,
+                unary(Iteration, Value::Undefined, Undefined),
+                unary(Iteration, v("[{}]"), Failure),
+                body_end(Failure, None),
+            ],
+            "{body}"
+        );
+        let context = r.events[1].context.as_ref().unwrap();
+        let provenance = Provenance::new(&r.program);
+        let site = provenance.site_at(context.pc).unwrap();
+        assert_eq!((site.kind, site.text.as_str()), (Iteration, "x.ys"));
+    }
+}
+
+#[test]
+fn loops_outside_every_do_not_report_a_result_check() {
+    for body in ["some y in input.xs; y", "y := input.xs[_]; y"] {
+        let policy = format!("package t\nallow if {{ {body} }}\n");
+        for (input, expected) in [
+            (r#"{"xs":[]}"#, Value::Undefined),
+            (r#"{"xs":42}"#, Value::Undefined),
+            (r#"{"xs":"text"}"#, Value::Undefined),
+            (r#"{"xs":null}"#, Value::Undefined),
+            (r#"{"xs":[true]}"#, Value::Bool(true)),
+        ] {
+            let r = run(&policy, "data.t.allow", input);
+            assert_eq!(r.result.as_ref().unwrap(), &expected);
+            assert!(
+                !r.events().iter().any(|event| matches!(
+                    event,
+                    Event::Check {
+                        kind: Iteration,
+                        ..
+                    }
+                )),
+                "{body} {input}: {:?}",
+                r.events()
+            );
+        }
+    }
 }
 
 #[test]
@@ -1081,7 +2548,7 @@ fn every_site_is_reported_when_all_checks_run() {
             .filter(|recorded| matches!(recorded.event, Event::Check { .. }))
             .map(|recorded| recorded.context.unwrap().pc)
             .collect();
-        // A `some` iteration is reported only when its collection is undefined.
+        // Outside `every`, a `some` iteration is reported only for an undefined collection.
         let silent = |site: &&CheckSite| {
             site.kind == ConditionKind::Iteration && !site.text.starts_with("every ")
         };
@@ -1633,6 +3100,98 @@ fn strict_comparisons_of_different_types_are_undefined_checks() {
     }
 }
 
+#[test]
+fn strict_comparison_aliases_keep_events_aligned_with_provenance() {
+    use regorus::rvm::instructions::GuardMode;
+
+    let program = compile("package t\nallow if input.a < input.b\n", "data.t.allow").unwrap();
+    let site = Provenance::new(&program)
+        .sites()
+        .iter()
+        .find(|site| site.operator == Some(Operator::Lt))
+        .cloned()
+        .expect("ordering comparison site");
+    let writer = site.pc.checked_sub(1).expect("comparison before guard");
+    let Instruction::Lt { dest, left, right } = program.instructions[writer] else {
+        panic!("unexpected comparison lowering");
+    };
+    assert!(dest != left && dest != right && left != right);
+
+    for target in [dest, left, right] {
+        let mut altered = (*program).clone();
+        altered.instructions[writer] = Instruction::Lt {
+            dest: target,
+            left,
+            right,
+        };
+        altered.instructions[site.pc] = Instruction::Guard {
+            register: target,
+            mode: GuardMode::Condition,
+        };
+        let altered = Arc::new(altered);
+        let provenance = Provenance::new(&altered);
+        let site = provenance.site_at(site.pc).expect("altered check site");
+        for (input, a, b, outcome) in [
+            (r#"{"a":1,"b":2}"#, "1", "2", Success),
+            (r#"{"a":2,"b":1}"#, "2", "1", Failure),
+            (r#"{"a":1,"b":"x"}"#, "1", r#""x""#, Undefined),
+        ] {
+            // Execute both modes before asserting, including the pre-write error path.
+            let runs = MODES.map(|mode| run_program(&altered, input, mode, true));
+            for (mode, run) in MODES.into_iter().zip(runs) {
+                let expected_result = if outcome == Success {
+                    Value::from(true)
+                } else {
+                    Value::Undefined
+                };
+                assert_eq!(
+                    run.result.as_ref().unwrap(),
+                    &expected_result,
+                    "{mode:?} target={target} {input}"
+                );
+                let checks: Vec<_> = run
+                    .events
+                    .iter()
+                    .filter(|recorded| matches!(recorded.event, Event::Check { .. }))
+                    .collect();
+                assert_eq!(checks.len(), 1, "{mode:?} target={target} {input}");
+                let recorded = checks[0];
+                assert_eq!(recorded.context.unwrap().pc, site.pc);
+                let Event::Check {
+                    kind,
+                    operator,
+                    outcome: actual_outcome,
+                    ..
+                } = recorded.event
+                else {
+                    unreachable!()
+                };
+                assert_eq!(actual_outcome, outcome);
+                assert_eq!(
+                    (kind, operator),
+                    (site.kind, site.operator),
+                    "{mode:?} target={target} {input}: {:?}",
+                    recorded.event
+                );
+                if target == dest {
+                    assert_eq!(recorded.event, compare(Operator::Lt, a, b, outcome));
+                } else {
+                    let value = if outcome == Undefined {
+                        Value::Undefined
+                    } else {
+                        Value::from(outcome == Success)
+                    };
+                    assert_eq!(
+                        recorded.event,
+                        unary(Truthiness, value, outcome),
+                        "{mode:?} target={target} {input}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A comparison whose value is not checked is not reported, even when it
 /// raises an error.
 #[test]
@@ -1842,6 +3401,299 @@ fn failed_writes_to_a_partial_rule_result_are_not_emitted() {
             );
         }
     }
+}
+
+struct SlowCallStart(Fixture);
+
+impl ExplanationRecorder for SlowCallStart {
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn call_start(&mut self, context: &HookContext, event: &CallStartEvent) {
+        self.0.call_start(context, event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    fn call_end(&mut self, context: &HookContext, event: &CallEndEvent<'_>) {
+        self.0.call_end(context, event);
+    }
+}
+
+#[test]
+fn invocation_deadline_abort_terminates_the_active_call() -> Result<()> {
+    use regorus::utils::limits::ExecutionTimerConfig;
+    use std::num::NonZeroU32;
+
+    let program = compile("package t\nallow if input.a\n", "data.t.allow")?;
+    for mode in MODES {
+        let fixture = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(v(r#"{"a":true}"#));
+        vm.set_execution_timer_config(Some(ExecutionTimerConfig {
+            limit: std::time::Duration::from_millis(20),
+            check_interval: NonZeroU32::MIN,
+        }));
+        vm.set_explanation_recorder(Box::new(SlowCallStart(fixture.clone())));
+        let outcome = vm.execute();
+        assert!(
+            matches!(&outcome, Err(VmError::TimeLimitExceeded { .. })),
+            "{mode:?}: expected a typed deadline error, got {outcome:?}"
+        );
+        let calls = fixture.calls();
+        let [CallRecord::Start(caller, start), CallRecord::End(owner, None, None)] =
+            calls.as_slice()
+        else {
+            bail!("{mode:?}: expected one started invocation and one abort: {calls:?}");
+        };
+        assert_eq!(caller.call_instance, None);
+        assert_eq!(owner.call_instance, Some(start.call_instance));
+        assert_eq!(owner.rule_index, Some(start.rule_index));
+        assert_eq!(owner.call_depth, caller.call_depth + 1);
+    }
+    Ok(())
+}
+
+struct SlowCallReuse(Fixture);
+
+impl ExplanationRecorder for SlowCallReuse {
+    fn call_start(&mut self, context: &HookContext, event: &CallStartEvent) {
+        self.0.call_start(context, event);
+    }
+
+    fn call_end(&mut self, context: &HookContext, event: &CallEndEvent<'_>) {
+        self.0.call_end(context, event);
+    }
+
+    fn call_reused(&mut self, context: &HookContext, event: &CallReusedEvent) {
+        self.0.call_reused(context, event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn invocation_subtree_cache_reuse_checks_deadline_between_providers() -> Result<()> {
+    use regorus::utils::limits::ExecutionTimerConfig;
+    use std::num::NonZeroU32;
+
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "target.rego".into(),
+        "package target.dept\np0 := 0\np1 := 1\np2 := 2\np3 := 3\n".into(),
+    )?;
+    engine.add_policy(
+        "t.rego".into(),
+        "package t\nr := [data.target[input.a],data.target[input.b]]\n".into(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&Rc::from("data.t.r"))?;
+    let program = Compiler::compile_from_policy(&compiled, &["data.t.r"])?;
+    let expected = v(r#"[{"p0":0,"p1":1,"p2":2,"p3":3},{"p0":0,"p1":1,"p2":2,"p3":3}]"#);
+    for mode in MODES {
+        let control = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(v(r#"{"a":"dept","b":"dept"}"#));
+        vm.set_explanation_recorder(Box::new(control.clone()));
+        assert_eq!(execute(&mut vm, mode)?, expected);
+        assert_eq!(
+            control
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, CallRecord::Reused(_, _)))
+                .count(),
+            4,
+            "{mode:?}: the control must reach all cached providers"
+        );
+
+        let fixture = Fixture::default();
+        vm.set_explanation_recorder(Box::new(SlowCallReuse(fixture.clone())));
+        vm.set_execution_timer_config(Some(ExecutionTimerConfig {
+            limit: std::time::Duration::from_millis(100),
+            check_interval: NonZeroU32::MIN,
+        }));
+        let outcome = vm.execute();
+        assert!(
+            matches!(outcome, Err(VmError::TimeLimitExceeded { .. })),
+            "{mode:?}: expected deadline error, got {outcome:?}"
+        );
+        let calls = fixture.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, CallRecord::Reused(_, _)))
+                .count(),
+            1,
+            "{mode:?}: callbacks must stop once the first exceeds the deadline: {calls:?}"
+        );
+        assert!(calls
+            .iter()
+            .any(|call| matches!(call, CallRecord::End(_, None, None))));
+    }
+    Ok(())
+}
+
+#[test]
+fn invocation_subtree_direct_cached_providers_check_deadline() -> Result<()> {
+    use regorus::utils::limits::ExecutionTimerConfig;
+    use std::num::NonZeroU32;
+
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "target.rego".into(),
+        "package target.dept\np0 := 0\np1 := 1\np2 := 2\np3 := 3\n".into(),
+    )?;
+    engine.add_policy(
+        "t.rego".into(),
+        "package t\nr := [data.target.dept.p0,data.target.dept.p1,data.target.dept.p2,data.target.dept.p3,data.target[input.a]]\n".into(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&Rc::from("data.t.r"))?;
+    let program = Compiler::compile_from_policy(&compiled, &["data.t.r"])?;
+    let expected = v(r#"[0,1,2,3,{"p0":0,"p1":1,"p2":2,"p3":3}]"#);
+    let mut expired_provider_counts = Vec::new();
+    for mode in MODES {
+        let control = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(v(r#"{"a":"dept"}"#));
+        vm.set_explanation_recorder(Box::new(control.clone()));
+        assert_eq!(execute(&mut vm, mode)?, expected);
+        assert_eq!(
+            control
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, CallRecord::Reused(_, _)))
+                .count(),
+            4,
+            "{mode:?}: direct references must warm all four providers"
+        );
+
+        let fixture = Fixture::default();
+        vm.set_explanation_recorder(Box::new(SlowCallReuse(fixture.clone())));
+        vm.set_execution_timer_config(Some(ExecutionTimerConfig {
+            limit: std::time::Duration::from_millis(100),
+            check_interval: NonZeroU32::MIN,
+        }));
+        let outcome = vm.execute();
+        assert!(
+            matches!(outcome, Err(VmError::TimeLimitExceeded { .. })),
+            "{mode:?}: expected deadline error, got {outcome:?}"
+        );
+        let calls = fixture.calls();
+        expired_provider_counts.push((
+            mode,
+            calls
+                .iter()
+                .filter(|call| matches!(call, CallRecord::Reused(_, _)))
+                .count(),
+        ));
+        assert!(calls
+            .iter()
+            .any(|call| matches!(call, CallRecord::End(_, None, None))));
+
+        vm.set_execution_timer_config(None);
+        vm.set_explanation_recorder(Box::new(Fixture::default()));
+        assert_eq!(execute(&mut vm, mode)?, expected);
+    }
+    assert!(
+        expired_provider_counts.iter().all(|&(_, count)| count == 1),
+        "callbacks must stop after the first expired provider: {expired_provider_counts:?}"
+    );
+    Ok(())
+}
+
+struct SlowDefaultEnd(Fixture);
+
+impl ExplanationRecorder for SlowDefaultEnd {
+    fn call_start(&mut self, context: &HookContext, event: &CallStartEvent) {
+        self.0.call_start(context, event);
+    }
+
+    fn call_end(&mut self, context: &HookContext, event: &CallEndEvent<'_>) {
+        self.0.call_end(context, event);
+        if event.source == Some(CallResultSource::Default) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+#[test]
+fn invocation_subtree_default_only_providers_check_deadline() -> Result<()> {
+    use regorus::utils::limits::ExecutionTimerConfig;
+    use std::num::NonZeroU32;
+
+    let mut engine = Engine::new();
+    engine.add_policy(
+        "target.rego".into(),
+        "package target.dept\ndefault p0 := 0\ndefault p1 := 1\ndefault p2 := 2\ndefault p3 := 3\n"
+            .into(),
+    )?;
+    engine.add_policy(
+        "t.rego".into(),
+        "package t\nr := data.target[input.a]\n".into(),
+    )?;
+    let compiled = engine.compile_with_entrypoint(&Rc::from("data.t.r"))?;
+    let program = Compiler::compile_from_policy(&compiled, &["data.t.r"])?;
+    let expected = v(r#"{"p0":0,"p1":1,"p2":2,"p3":3}"#);
+    let mut expired_provider_counts = Vec::new();
+    for mode in MODES {
+        let control = Fixture::default();
+        let mut vm = RegoVM::new();
+        vm.load_program(program.clone());
+        vm.set_execution_mode(mode);
+        vm.set_input(v(r#"{"a":"dept"}"#));
+        vm.set_explanation_recorder(Box::new(control.clone()));
+        assert_eq!(execute(&mut vm, mode)?, expected);
+        assert_eq!(
+            control
+                .calls()
+                .iter()
+                .filter(|call| matches!(
+                    call,
+                    CallRecord::End(_, Some(CallResultSource::Default), _)
+                ))
+                .count(),
+            4,
+            "{mode:?}: the control must evaluate all four defaults"
+        );
+
+        let fixture = Fixture::default();
+        vm.set_explanation_recorder(Box::new(SlowDefaultEnd(fixture.clone())));
+        vm.set_execution_timer_config(Some(ExecutionTimerConfig {
+            limit: std::time::Duration::from_millis(100),
+            check_interval: NonZeroU32::MIN,
+        }));
+        let outcome = vm.execute();
+        assert!(
+            matches!(outcome, Err(VmError::TimeLimitExceeded { .. })),
+            "{mode:?}: expected deadline error, got {outcome:?}"
+        );
+        let calls = fixture.calls();
+        expired_provider_counts.push((
+            mode,
+            calls
+                .iter()
+                .filter(|call| {
+                    matches!(call, CallRecord::End(_, Some(CallResultSource::Default), _))
+                })
+                .count(),
+        ));
+        assert!(calls
+            .iter()
+            .any(|call| matches!(call, CallRecord::End(_, None, None))));
+
+        vm.set_execution_timer_config(None);
+        vm.set_explanation_recorder(Box::new(Fixture::default()));
+        assert_eq!(execute(&mut vm, mode)?, expected);
+    }
+    assert!(
+        expired_provider_counts.iter().all(|&(_, count)| count == 1),
+        "defaults must stop after the first expired provider: {expired_provider_counts:?}"
+    );
+    Ok(())
 }
 
 struct SlowReset;

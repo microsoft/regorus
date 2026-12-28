@@ -9,16 +9,22 @@
 //! from, and the rule or function that owns it. Explanation capture records
 //! only program counters; reports resolve them through this table.
 //!
-//! Only programs compiled from Rego are decoded, as identified by
+//! Programs compiled from Rego or Azure Policy are decoded, as identified by
 //! [`ProgramMetadata::language`](crate::rvm::program::ProgramMetadata::language)
-//! (`"rego"`, or empty for the Rego compiler's programs). Programs from any
-//! other language, such as Azure Policy, have no sites until that language
-//! has its own decoder, so their conditions and their reads of the `context`
-//! root are not described rather than misdescribed.
+//! (`"rego"` or empty for Rego, `"azure_policy"` for Azure Policy). Programs from any
+//! other language have no sites. Azure Policy sites retain JSON conditions,
+//! native operators and normalized input/context path templates. This is
+//! static metadata, not runtime capture or a report producer. Azure Policy
+//! includes collection-count operations and native checks within templates;
+//! sites do not assert that the VM currently delivers events for them.
+//! Recompile older Azure Policy programs to obtain JSON owners for template
+//! operations whose saved spans only identify a synthetic expression source.
+
+mod azure_policy;
 
 use super::report::{ConditionKind, Operator, RuleKind, SourceLocation};
 use crate::lexer::{Lexer, Source, Token, TokenKind};
-use crate::rvm::instructions::{GuardMode, Instruction};
+use crate::rvm::instructions::{GuardMode, Instruction, PolicyOp};
 use crate::rvm::program::{Program, SpanInfo};
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
@@ -32,7 +38,9 @@ use core::num::{NonZeroU32, NonZeroUsize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SiteId(pub u32);
 
-/// The rule body or function definition that a check belongs to.
+/// The rule body or function definition that a check belongs to. Azure
+/// Policy uses a synthetic `main` owner (rule/definition/body zero), not an
+/// index into its empty compiled rule table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SiteOwner {
@@ -80,10 +88,32 @@ pub struct CheckSite {
     /// Reference the left operand (or the checked value) was read from, as
     /// written, for example `input.user.role`. A value bound by iteration
     /// reads as the collection followed by `[_]`, for example
-    /// `input.items[_]`. `None` for literals and computed values.
+    /// `input.items[_]`. Azure Policy uses normalized input/context paths
+    /// with JSON-quoted key subscripts and unquoted numeric indices. These
+    /// remain static templates, not captured concrete element identities.
+    /// A coalesced field keeps its source path even if absent at runtime.
+    /// `None` for literals, computed values and unresolved dynamic keys.
     pub left_path: Option<String>,
     /// Reference the right operand was read from, as for `left_path`.
     pub right_path: Option<String>,
+    /// Azure Policy metadata, separate from Rego's operator semantics.
+    /// `None` for Rego sites.
+    pub azure_policy: Option<AzurePolicySite>,
+}
+
+/// Language-specific static metadata of an Azure Policy check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AzurePolicySite {
+    /// Native operator, including its Azure Policy casing and null semantics.
+    /// `None` for a collection loop or count. Internal value guards are not sites.
+    pub operator: Option<PolicyOp>,
+    /// Authored JSON operator, if source metadata is available. This can
+    /// differ from `operator` after count optimization or within a template.
+    pub source_operator: Option<PolicyOp>,
+    /// The enclosing JSON condition's declared `field`, preserving aliases
+    /// and dynamic selector expressions. Not a captured concrete input path.
+    pub field: Option<String>,
 }
 
 /// Static provenance of every check in a program. See the module docs.
@@ -102,6 +132,9 @@ fn is_rego(program: &Program) -> bool {
 impl Provenance {
     /// Decodes the checks of `program`.
     pub fn new(program: &Program) -> Self {
+        if program.metadata.language == "azure_policy" {
+            return azure_policy::decode(program);
+        }
         if !is_rego(program) || program.rule_infos.is_empty() {
             return Self::default();
         }
@@ -163,6 +196,7 @@ impl Provenance {
                     location,
                     left_path: path(shape.left),
                     right_path: path(shape.right),
+                    azure_policy: None,
                 });
                 ordinal = ordinal.saturating_add(1);
             }
@@ -219,6 +253,10 @@ fn check_shape(program: &Program, pc: usize, instruction: &Instruction) -> Optio
                 .checked_sub(1)
                 .and_then(|previous| program.instructions.get(previous));
             let comparison = |operator, left, right| {
+                if left == register || right == register {
+                    // The VM cannot recover an operand overwritten by the result.
+                    return shape(ConditionKind::Truthiness, None, Some(register), None);
+                }
                 shape(
                     ConditionKind::Comparison,
                     Some(operator),
@@ -249,7 +287,7 @@ fn check_shape(program: &Program, pc: usize, instruction: &Instruction) -> Optio
                     dest,
                     collection,
                     value,
-                }) if dest == register => shape(
+                }) if dest == register && collection != register && value != register => shape(
                     ConditionKind::Membership,
                     Some(Operator::In),
                     Some(value),
@@ -260,10 +298,8 @@ fn check_shape(program: &Program, pc: usize, instruction: &Instruction) -> Optio
                         shape(ConditionKind::Negation, None, Some(operand), None)
                     })
                 }
-                // A loop's result guard: an `every` is checked at its
-                // `LoopStart` site. The VM doesn't yet report the guard that
-                // fails an `every` iteration when a `some ... in` or indexed
-                // loop in its body matches nothing, so it has no site either.
+                // Loop result guards (including `some` and indexed loops in
+                // an `every` body) report at the existing `LoopStart` site.
                 Some(Instruction::LoopNext {
                     body_start,
                     loop_end,
@@ -624,6 +660,16 @@ impl<'a> SourceIndex<'a> {
             .flatten()
     }
 
+    fn negative_number(&self, index: usize) -> bool {
+        self.tokens.get(index).is_some_and(|token| {
+            token.kind == TokenClass::Number
+                && self
+                    .content
+                    .get(token.start..token.end)
+                    .is_some_and(|number| number.starts_with('-'))
+        })
+    }
+
     fn is_keyword(&self, index: usize) -> bool {
         self.tokens.get(index).is_some_and(|token| {
             token.kind == TokenClass::Name
@@ -720,7 +766,8 @@ impl<'a> SourceIndex<'a> {
     }
 
     /// Whether an operand can start at token `first` and end at `last`:
-    /// neither continues the term or statement around it.
+    /// neither continues the term or statement around it, and no top-level
+    /// keyword, statement separator or adjacent operand separates the operands.
     fn bounded(&self, first: usize, last: usize) -> bool {
         let before = first.wrapping_sub(1);
         let starts = match (self.tokens.get(before), self.tokens.get(first)) {
@@ -736,7 +783,61 @@ impl<'a> SourceIndex<'a> {
             token.kind != TokenClass::Symbol || matches!(self.symbol(last), Some(")" | "]" | "}"))
         });
         let next = last.saturating_add(1);
-        starts && ends && self.symbol(next) != Some(".") && !self.continues(next)
+        let mut depth = 0_usize;
+        let one_expression = (first..=last).all(|index| {
+            let previous = index.wrapping_sub(1);
+            let follows_operand = index > first
+                && self.tokens.get(previous).is_some_and(|token| {
+                    token.kind != TokenClass::Symbol
+                        || matches!(self.symbol(previous), Some(")" | "]" | "}"))
+                });
+            let bracket = self.bracket(index);
+            // Parentheses may be arguments to spaced or indirect calls.
+            if depth == 0
+                && bracket == 1
+                && follows_operand
+                && self.symbol(index) != Some("(")
+                && !self.continues(index)
+            {
+                return false;
+            }
+            depth = match bracket {
+                1 => depth.saturating_add(1),
+                -1 => depth.saturating_sub(1),
+                _ => depth,
+            };
+            // Keyword spellings can also be operands, such as `contains`
+            // in v1 or unimported future keywords in v0.
+            depth != 0
+                || (self.symbol(index) != Some(";")
+                    && (!follows_operand
+                        || (!self.is_keyword(index)
+                            && (self.symbol(index).is_some() || self.negative_number(index)))))
+        });
+        starts
+            && ends
+            && one_expression
+            // The lexer includes an unspaced subtraction sign in the number.
+            && !self.negative_number(next)
+            && !matches!(
+                self.symbol(next),
+                Some(
+                    "." | "|"
+                        | "&"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "<"
+                        | "<="
+                        | "=="
+                        | ">="
+                        | ">"
+                        | "!="
+                )
+            )
+            && !self.continues(next)
     }
 
     /// 1 for a token that opens a bracket, -1 for one that closes it.

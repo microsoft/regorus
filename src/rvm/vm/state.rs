@@ -13,11 +13,8 @@ impl RegoVM {
     pub(super) fn reset_run_to_completion_state(&mut self) -> Result<()> {
         self.release_previous_execution_state();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
-        if matches!(
-            self.memory_budget_lifecycle,
-            super::machine::MemoryBudgetLifecycle::FfiResultSerialization
-        ) {
-            // The internal FFI serialization window owns the baseline. Observe the
+        if self.memory_budget_lifecycle.extends_execution() {
+            // The surrounding result-production scope owns the baseline. Observe the
             // post-release trough before initialization so fresh state allocations are
             // charged to that execution.
             self.check_memory_budget()?;
@@ -29,6 +26,8 @@ impl RegoVM {
     }
 
     pub(super) fn release_previous_execution_state(&mut self) {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
         self.evaluated = Value::Undefined;
         self.execution_state = ExecutionState::Ready;
         self.execution_stack.clear();
@@ -45,7 +44,9 @@ impl RegoVM {
         self.release_previous_execution_state();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         {
-            self.finish_active_memory_budget_execution();
+            if !self.memory_budget_lifecycle.extends_execution() {
+                self.finish_active_memory_budget_execution();
+            }
         }
         self.execution_state = ExecutionState::Error {
             error: error.clone(),
@@ -81,6 +82,8 @@ impl RegoVM {
     /// Resource failures also release state; other unbudgeted errors preserve legacy state.
     #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
@@ -104,6 +107,8 @@ impl RegoVM {
 
     #[cfg(any(miri, not(feature = "allocator-memory-limits")))]
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
+        #[cfg(feature = "explanations")]
+        self.explain_abort_calls();
         if matches!(
             error,
             VmError::RuleCallDepthExceeded { .. }
@@ -116,6 +121,8 @@ impl RegoVM {
     }
 
     pub(super) fn initialize_execution_state(&mut self) {
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
         self.builtin_limit_exceeded = false;
         // Reset basic execution state
         self.executed_instructions = 0;

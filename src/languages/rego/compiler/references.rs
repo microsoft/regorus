@@ -191,7 +191,7 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Check if this path could be a prefix of any rules (for virtual document lookup)
+        // Check if this path could be a prefix of any rules or packages (for virtual document lookup)
         // Convert the full chain to a pattern that includes wildcards for dynamic components
         let path_pattern = self.create_path_pattern(&chain.components);
         let matching_rules: BTreeSet<String> = self
@@ -204,8 +204,29 @@ impl<'a> Compiler<'a> {
             .cloned()
             .collect();
 
-        if !matching_rules.is_empty() {
-            // This path is a prefix of some rules - use DataVirtualDocumentLookup
+        // Packages under the read path are part of its value even without rules.
+        let mut matches_package = false;
+        for package_path in &self.package_paths {
+            if path_pattern.len() <= package_path.len()
+                && path_pattern
+                    .iter()
+                    .zip(package_path)
+                    .all(|(p, n)| p.as_ref().is_none_or(|p| p == n))
+            {
+                matches_package = true;
+                let package_path: Vec<&str> = package_path.iter().map(String::as_str).collect();
+                // Errors are ignored: a rule already defined on this path keeps
+                // its leaf (OPA rejects such policies).
+                if let Ok(node @ &mut Value::Undefined) =
+                    self.program.rule_tree.make_or_get_value_mut(&package_path)
+                {
+                    *node = Value::new_object();
+                }
+            }
+        }
+
+        if !matching_rules.is_empty() || matches_package {
+            // This path is a prefix of some rules or packages - use DataVirtualDocumentLookup
             for rule_path in &matching_rules {
                 if !self
                     .rule_worklist
@@ -333,7 +354,24 @@ impl<'a> Compiler<'a> {
         // No rule found; fall back to module-level imports.
         let import_key =
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
-        if let Some(import_expr) = self.policy.inner.imports.get(&import_key) {
+        if let Some(import_expr) = self
+            .policy
+            .inner
+            .imports
+            .get(&(self.current_module_index, import_key))
+        {
+            // Compile the fields as part of the import's ref, so only that part of its target is evaluated.
+            let mut import_chain = parse_reference_chain(import_expr)?;
+            import_chain
+                .components
+                .extend(chain.components.iter().cloned());
+            if let ReferenceRoot::Variable(import_root) = &import_chain.root {
+                match import_root.as_str() {
+                    "data" => return self.compile_data_chain(&import_chain, span),
+                    "input" => return self.compile_input_chain(&import_chain, span),
+                    _ => {}
+                }
+            }
             let import_reg =
                 self.compile_rego_expr_with_span(import_expr, import_expr.span(), false)?;
             if chain.components.is_empty() {
