@@ -43,6 +43,13 @@ impl<'a> Compiler<'a> {
                 rhs_expr, lhs_plan, ..
             } => {
                 let rhs_reg = self.compile_rego_expr_with_span(rhs_expr, rhs_expr.span(), false)?;
+                self.emit_instruction(
+                    Instruction::Guard {
+                        register: rhs_reg,
+                        mode: GuardMode::NotUndefined,
+                    },
+                    span,
+                );
                 let _ = self.apply_destructuring_plan(
                     lhs_plan,
                     rhs_reg,
@@ -269,15 +276,13 @@ impl<'a> Compiler<'a> {
                         },
                         span,
                     );
-                    if context.require_defined_values() {
-                        self.emit_instruction(
-                            Instruction::Guard {
-                                register: element_reg,
-                                mode: GuardMode::NotUndefined,
-                            },
-                            span,
-                        );
-                    }
+                    self.emit_instruction(
+                        Instruction::Guard {
+                            register: element_reg,
+                            mode: GuardMode::NotUndefined,
+                        },
+                        span,
+                    );
                     let _ =
                         self.apply_destructuring_plan(element_plan, element_reg, span, context)?;
                 }

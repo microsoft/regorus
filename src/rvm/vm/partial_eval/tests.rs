@@ -79,6 +79,7 @@ fn reading_an_unknown_is_unsupported() -> anyhow::Result<()> {
 fn checks_on_unknowns_are_unsupported() -> anyhow::Result<()> {
     for (body, instruction) in [
         ("input.u", "Guard"),
+        ("_v := input.u", "Guard"),
         ("input.u == 1", "Eq"),
         ("1 < input.u", "Lt"),
     ] {
@@ -106,7 +107,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
     let unknowns = &["u", "user.role"];
     let cases = [
         (
-            "allow if { _v := input.u }",
+            "allow if { [1 | input.u] }",
             "a value that depends on unknown input is not checked",
         ),
         // The supplied part of `input.user` is incomplete.
@@ -126,7 +127,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
         );
     }
     let twins = [
-        ("allow if { _v := input.k }", Value::from(true)),
+        ("allow if { [1 | input.k] }", Value::from(true)),
         ("allow := input.user.name", Value::from("a")),
     ];
     for (rules, want) in twins {
@@ -134,6 +135,30 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
         assert_eq!(result.status, ResidualStatus::Exact, "{rules}");
         assert_eq!(result.result, want, "{rules}");
     }
+    Ok(())
+}
+
+#[test]
+fn assigning_a_supplied_parent_of_an_unknown_is_exact() -> anyhow::Result<()> {
+    let rego = "package test\nallow if { u := input.user; u.name == \"a\" }";
+    for (input, want) in [
+        (r#"{"user": {"name": "a"}}"#, Value::from(true)),
+        (r#"{"user": {"name": "b"}}"#, Value::Undefined),
+        (r#"{"user": {}}"#, Value::Undefined),
+    ] {
+        let result = pe(rego, input, &["user.role"])?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
+        assert_eq!(result.result, want, "{input}");
+    }
+    // Whether a missing `input.user` is defined depends on the unknown role.
+    let result = pe(rego, "{}", &["user.role"])?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
+    let result = pe(
+        "package test\nallow if { u := input.user; u.role == \"a\" }",
+        r#"{"user": {"name": "a"}}"#,
+        &["user.role"],
+    )?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
     Ok(())
 }
 
@@ -592,10 +617,10 @@ fn fatal_errors_are_not_unsupported() -> anyhow::Result<()> {
         vm.set_partial_eval_settings(settings);
         anyhow::Ok(vm.partial_eval("data.test.allow"))
     };
-    let looping = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
+    let looping = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
     #[cfg(feature = "regex")]
-    let regex = "package test\nallow if { _u := input.u; regex.match(input.p, \"test\") }";
-    let overflow = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
+    let regex = "package test\nallow if { _u := [1 | input.u]; regex.match(input.p, \"test\") }";
+    let overflow = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
     // Nothing is flagged with an unknown under `context`, so those cases
     // only check that the error isn't lost; the unchecked unknown read under
     // `input` must not turn a later fatal error into Unsupported.

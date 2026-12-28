@@ -30,7 +30,7 @@ use crate::explain::{
     ExplainError, PartialEvalResult, PartialEvalSettings, PathSegment, ResidualStatus, RuleKind,
     UnknownRoot,
 };
-use crate::rvm::instructions::{Instruction, LiteralOrRegister};
+use crate::rvm::instructions::{GuardMode, Instruction, LiteralOrRegister};
 use crate::rvm::program::Program;
 use crate::value::Value;
 use alloc::boxed::Box;
@@ -503,6 +503,15 @@ impl RegoVM {
                 }
                 None => Ok(None),
             },
+            // A supplied value is defined whatever the unknown parts of it are.
+            Instruction::Guard {
+                register,
+                mode: GuardMode::NotUndefined,
+            } if matches!(self.pe_taint(register), Some(Taint::Prefix(_)))
+                && self.pe_raw(register)? != Value::Undefined =>
+            {
+                Ok(Some(InstructionOutcome::Continue))
+            }
             Instruction::Index {
                 dest,
                 container,
