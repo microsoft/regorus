@@ -177,7 +177,10 @@ impl<'a> Compiler<'a> {
         Ok(index)
     }
 
-    fn find_module_index_for_rule(&self, rule_ref: &crate::ast::NodeRef<Rule>) -> Result<u32> {
+    pub(super) fn find_module_index_for_rule(
+        &self,
+        rule_ref: &crate::ast::NodeRef<Rule>,
+    ) -> Result<u32> {
         let rule = rule_ref.as_ref();
 
         for (module_idx, module) in self.policy.get_modules().iter().enumerate() {

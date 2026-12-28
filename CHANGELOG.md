@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
 - *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
+- *(rvm)* Calling a rule that is not a function, passing the wrong number of arguments, or passing more than eight is a compile error. Such calls were undefined or returned the rule value.
 - *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
 - *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
 - *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.

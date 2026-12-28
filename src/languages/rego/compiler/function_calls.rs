@@ -26,6 +26,9 @@ use alloc::{
     vec::Vec,
 };
 
+/// Number of argument registers in `FunctionCallParams` and `BuiltinCallParams`.
+const MAX_CALL_ARGS: usize = 8;
+
 /// Resolved destination of a Rego function-call expression. Produced by
 /// [`Compiler::determine_call_target`] and consumed by
 /// [`Compiler::compile_function_call`] to choose which instruction to emit.
@@ -36,7 +39,7 @@ use alloc::{
 enum CallTarget {
     User {
         rule_index: u16,
-        expected_args: Option<usize>,
+        expected_args: usize,
     },
     Builtin {
         builtin_index: u16,
@@ -61,6 +64,7 @@ impl<'a> Compiler<'a> {
         fcn: &ExprRef,
         params: &[ExprRef],
         span: Span,
+        allow_output_arg: bool,
     ) -> Result<Register> {
         let fcn_path = get_path_string(fcn, None)
             .map_err(|_| CompilerError::InvalidFunctionExpression.at(&span))?;
@@ -83,7 +87,7 @@ impl<'a> Compiler<'a> {
         let call_target = self.determine_call_target(&original_fcn_path, &full_fcn_path, &span)?;
 
         let expected_args = match &call_target {
-            CallTarget::User { expected_args, .. } => *expected_args,
+            CallTarget::User { expected_args, .. } => Some(*expected_args),
             CallTarget::Builtin { expected_args, .. } => *expected_args,
             // Both host-await variants have a known fixed arity; carrying it
             // in the variant lets the rest of the compiler depend on the type
@@ -92,7 +96,9 @@ impl<'a> Compiler<'a> {
             CallTarget::RegisteredHostAwait { arg_count, .. } => Some(*arg_count),
         };
 
-        if expected_args.and_then(|expected| expected.checked_add(1)) == Some(params.len()) {
+        if allow_output_arg
+            && expected_args.and_then(|expected| expected.checked_add(1)) == Some(params.len())
+        {
             if let Some(last_param) = params.last() {
                 let plan = self.expect_binding_plan_for_expr(
                     last_param,
@@ -130,6 +136,28 @@ impl<'a> Compiler<'a> {
             }
 
             self.ensure_register_capacity(3)?;
+        }
+
+        if matches!(
+            &call_target,
+            CallTarget::User { .. } | CallTarget::Builtin { .. }
+        ) {
+            if let Some(expected) = expected_args.filter(|&n| n != params_to_compile) {
+                return Err(CompilerError::ArityMismatch {
+                    name: original_fcn_path,
+                    expected,
+                    actual: params.len(),
+                }
+                .at(&span));
+            }
+            if params_to_compile > MAX_CALL_ARGS {
+                return Err(CompilerError::TooManyArguments {
+                    name: original_fcn_path,
+                    actual: params_to_compile,
+                    max: MAX_CALL_ARGS,
+                }
+                .at(&span));
+            }
         }
 
         let mut arg_regs = Vec::new();
@@ -442,7 +470,7 @@ impl<'a> Compiler<'a> {
 
     fn lookup_builtin_arity(&self, name: &str) -> Option<usize> {
         if name == "print" {
-            Some(2)
+            None // variadic
         } else {
             builtins::BUILTINS
                 .get(name)
@@ -452,6 +480,33 @@ impl<'a> Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
+    /// Whether the current package declares a rule at `path` or below it. Such
+    /// a rule is not callable and shadows a builtin of the same name. A package
+    /// can also reach `path` (`net.cidr_contains` in package `a` and
+    /// `cidr_contains` in package `a.net`), but its rules shadow nothing here.
+    fn is_rule_in_current_package(&self, path: &str) -> Result<bool> {
+        let inner = &self.policy.inner;
+        let package_of = |index: u32| {
+            self.policy
+                .get_modules()
+                .get(index as usize)
+                .map(|module| get_path_string(&module.package.refr, Some("data")))
+                .transpose()
+                .map_err(CompilerError::from)
+        };
+        // `current_package` can name another package when several packages
+        // define the same rule path, so use the module being compiled.
+        let current = package_of(self.current_module_index)?;
+        let rules = inner.rules.get(path).into_iter().flatten();
+        let defaults = inner.default_rules.get(path).into_iter().flatten();
+        for rule in rules.chain(defaults.map(|(rule, _)| rule)) {
+            if package_of(self.find_module_index_for_rule(rule)?)? == current {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn determine_call_target(
         &mut self,
         original_fcn_path: &str,
@@ -481,24 +536,21 @@ impl<'a> Compiler<'a> {
             });
         }
 
-        if self.is_user_defined_function(full_fcn_path) {
-            let rule_index = self.get_or_assign_rule_index(full_fcn_path)?;
-            let expected_args = self
-                .policy
-                .inner
-                .functions
-                .get(full_fcn_path)
-                .map(|(_, arity, _)| *arity as usize)
-                .or_else(|| {
-                    self.rule_function_param_count
-                        .get(rule_index as usize)
-                        .and_then(|count| *count)
-                });
+        let arity = self
+            .policy
+            .inner
+            .functions
+            .get(full_fcn_path)
+            .map(|(_, arity, _)| *arity as usize);
+
+        if let Some(expected_args) = arity {
             Ok(CallTarget::User {
-                rule_index,
+                rule_index: self.get_or_assign_rule_index(full_fcn_path)?,
                 expected_args,
             })
-        } else if self.is_builtin(original_fcn_path) {
+        } else if self.is_builtin(original_fcn_path)
+            && !self.is_rule_in_current_package(full_fcn_path)?
+        {
             let builtin_index = self.get_builtin_index(original_fcn_path)?;
             let expected_args = self.lookup_builtin_arity(original_fcn_path);
             Ok(CallTarget::Builtin {
