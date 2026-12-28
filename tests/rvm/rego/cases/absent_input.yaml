@@ -1,0 +1,258 @@
+# No input was given. In OPA `input` is then undefined, not null.
+cases:
+  - note: input_is_true
+    data: {}
+    modules:
+      - |
+        package test
+        p if input
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: input_alone_with_default
+    data: {}
+    modules:
+      - |
+        package test
+        default p := "deny"
+        p := "allow" if { input }
+    query: data.test.p
+    want_result: "deny"
+
+  - note: equals_null
+    data: {}
+    modules:
+      - |
+        package test
+        p if input == null
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: null_equals
+    data: {}
+    modules:
+      - |
+        package test
+        p if null == input
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: not_equal
+    data: {}
+    modules:
+      - |
+        package test
+        p if input != 1
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: not_input
+    data: {}
+    modules:
+      - |
+        package test
+        p if not input
+    query: data.test.p
+    want_result: true
+
+  - note: not_equals_null
+    data: {}
+    modules:
+      - |
+        package test
+        p if not input == null
+    query: data.test.p
+    want_result: true
+
+  - note: value
+    data: {}
+    modules:
+      - |
+        package test
+        p := input
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: value_with_default
+    data: {}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := input
+    query: data.test.p
+    want_result: "d"
+
+  - note: in_array
+    data: {}
+    modules:
+      - |
+        package test
+        p := [input]
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: in_object
+    data: {}
+    modules:
+      - |
+        package test
+        p := {"a": input}
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: in_comprehension
+    data: {}
+    modules:
+      - |
+        package test
+        p := [x | x := input]
+    query: data.test.p
+    want_result: []
+
+  - note: is_null
+    data: {}
+    modules:
+      - |
+        package test
+        p if is_null(input)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: type_name
+    data: {}
+    modules:
+      - |
+        package test
+        p := type_name(input)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: function_argument
+    data: {}
+    modules:
+      - |
+        package test
+        f(_) := 1
+        p := f(input)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: function_argument_null_pattern
+    data: {}
+    modules:
+      - |
+        package test
+        f(null) := 1
+        p := f(input)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: membership
+    data: {}
+    modules:
+      - |
+        package test
+        p if input in [null]
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: compared
+    data: {}
+    modules:
+      - |
+        package test
+        p if input < 1
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: else
+    data: {}
+    modules:
+      - |
+        package test
+        p := 1 if { input } else := 2
+    query: data.test.p
+    want_result: 2
+
+  - note: field
+    data: {}
+    modules:
+      - |
+        package test
+        p := input.a
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: not_field
+    data: {}
+    modules:
+      - |
+        package test
+        p if not input.a
+    query: data.test.p
+    want_result: true
+
+  - note: nested_field
+    data: {}
+    modules:
+      - |
+        package test
+        p := input.a.b[0]
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: iterated
+    data: {}
+    modules:
+      - |
+        package test
+        p := [x | some x in input]
+    query: data.test.p
+    want_result: []
+
+  - note: iterated_field
+    data: {}
+    modules:
+      - |
+        package test
+        p := [x | some x in input.xs]
+    query: data.test.p
+    want_result: []
+
+  - note: every
+    data: {}
+    modules:
+      - |
+        package test
+        p if { every x in input { x == 1 } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: through_rule
+    data: {}
+    modules:
+      - |
+        package test
+        q := input
+        p if q == null
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: partial_object
+    data: {}
+    modules:
+      - |
+        package test
+        p[k] := v if { k := "a"; v := input }
+    query: data.test.p
+    want_result: {}
+
+  - note: rule_without_input
+    data: {}
+    modules:
+      - |
+        package test
+        p := 5
+    query: data.test.p
+    want_result: 5

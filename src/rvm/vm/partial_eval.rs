@@ -415,12 +415,7 @@ impl RegoVM {
                 value = value[&key].clone();
                 self.check_initial_memory_limit()?;
             }
-            // The VM's input is null until it is set; its context is undefined.
-            let absent = matches!(value, Value::Undefined)
-                || (root == UnknownRoot::Input
-                    && segments.is_empty()
-                    && matches!(value, Value::Null));
-            if !absent {
+            if value != Value::Undefined {
                 return Err(ExplainError::UnknownValueSupplied {
                     path: render_path(root, segments, &mut || self.check_initial_memory_limit())?,
                 });

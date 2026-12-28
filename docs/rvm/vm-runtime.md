@@ -45,7 +45,8 @@ fields to responsibilities.
   instruction limits.
 - `load_program`: attaches a compiled `Program`, resizes registers, seeds rule
   cache and resets counters.
-- `set_data` / `set_input`: inject host documents. `set_data` runs
+- `set_data` / `set_input`: inject host documents. `input` is undefined until
+  `set_input` is called. `set_data` runs
   `Program::check_rule_data_conflicts` to guard against rule/data collisions.
 - `set_max_instructions`, `set_execution_mode`, `set_step_mode`: configure
   runtime policy. `set_max_instructions` replaces the limit without resetting

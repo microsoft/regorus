@@ -307,7 +307,10 @@ fn compile_and_run_rvm_with_all_entry_points(
     vm.set_strict_builtin_errors(execution_options.strict_builtin_errors);
     vm.load_program(program);
     vm.set_data(data.clone())?;
-    vm.set_input(input.clone());
+    // Cases without input test a VM whose input was never set.
+    if *input != Value::Undefined {
+        vm.set_input(input.clone());
+    }
     // Recording must not change any result.
     #[cfg(feature = "explanations")]
     vm.set_explanation_recorder(Box::new(IgnoreEvents));
@@ -452,7 +455,7 @@ fn yaml_test_impl(file: &str) -> Result<()> {
                 ValueOrVec::Single(v) => v,
                 ValueOrVec::Many(_) => Value::Null,
             })
-            .unwrap_or(Value::Null);
+            .unwrap_or(Value::Undefined);
 
         if case.input.is_some() {
             engine.set_input(input_value.clone());

@@ -1140,6 +1140,25 @@ fn indexed_unknown_reads_fail_closed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn whole_input_is_unknown_only_when_not_set() -> anyhow::Result<()> {
+    let mut vm = vm("package test\nallow := 5")?;
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![UnknownPath::new(UnknownRoot::Input, [])];
+    vm.set_partial_eval_settings(settings);
+    let result = vm.partial_eval("data.test.allow")?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(5));
+
+    vm.set_input(Value::Null);
+    let error = vm.partial_eval("data.test.allow").map(|_| ());
+    assert_eq!(
+        error.map_err(|e| e.to_string()),
+        Err("a value is supplied for unknown path `input`".into())
+    );
+    Ok(())
+}
+
+#[test]
 fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     let run = |unknowns: Vec<UnknownPath>, input: &str, context: Option<&str>| {
         let mut vm = vm(TWO_CONDITIONS)?;
@@ -1170,7 +1189,7 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
         supplied(r#"context["u"]"#)
     );
     run(vec![context_u()], "{}", Some(r#"{"v": 1}"#))?.map_err(anyhow::Error::msg)?;
-    // Unlike input, context is undefined until it is set, so null is a value.
+    // Context is undefined until it is set, so null is a value.
     assert_eq!(
         run(vec![whole(UnknownRoot::Context)], "{}", Some("null"))?.map(|_| ()),
         supplied("context")
@@ -1189,8 +1208,8 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     let input_u = UnknownPath::input_keys(["u"]);
     run(vec![input_u.clone(), context_u()], "{}", None)?.map_err(anyhow::Error::msg)?;
     assert_eq!(
-        run(vec![whole(UnknownRoot::Input), input_u], "null", None)?.map(|_| ()),
-        Err(r#"invalid unknown path `input["u"]`: overlaps `input`"#.into())
+        run(vec![input_u, whole(UnknownRoot::Input)], "{}", None)?.map(|_| ()),
+        Err(r#"invalid unknown path `input`: overlaps `input["u"]`"#.into())
     );
     // Keys are quoted as JSON strings.
     let odd = UnknownPath::input_keys(["a\"b", ""]);
