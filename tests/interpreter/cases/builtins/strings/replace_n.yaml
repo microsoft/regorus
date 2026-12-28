@@ -1,0 +1,104 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# strings.replace_n follows OPA, which uses Go's strings.NewReplacer with the
+# patterns in sorted key order: one left-to-right scan, no re-replacement of
+# text a pattern already produced, and the first key in sorted order wins when
+# several match at the same position.
+cases:
+  - note: swap does not re-replace its own output
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"a": "b", "b": "a"}, "abba")'
+    want_result:
+      x: "baab"
+
+  - note: chained patterns are applied once
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"a": "b", "b": "c"}, "ab")'
+    want_result:
+      x: "bc"
+
+  - note: swap words
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"cat": "dog", "dog": "cat"}, "cat and dog")'
+    want_result:
+      x: "dog and cat"
+
+  - note: first key in sorted order wins at the same position
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"ab": "2", "a": "1"}, "abc")'
+    want_result:
+      x: "1bc"
+
+  - note: leftmost match wins over a later key
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"ab": "2", "b": "3"}, "abc")'
+    want_result:
+      x: "2c"
+
+  - note: matches do not overlap
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"aa": "x"}, "aaa")'
+    want_result:
+      x: "xa"
+
+  - note: replacement containing its own key is not rescanned
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"a": "aa"}, "aaa")'
+    want_result:
+      x: "aaaaaa"
+
+  - note: empty object leaves the string unchanged
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({}, "abc")'
+    want_result:
+      x: "abc"
+
+  - note: empty key inserts before every character and at the end
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"": "-"}, "ab")'
+    want_result:
+      x: "-a-b-"
+
+  - note: empty key with another pattern
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"": "-", "a": "A"}, "ab")'
+    want_result:
+      x: "-A-b-"
+
+  - note: empty key on empty string
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"": "-"}, "")'
+    want_result:
+      x: "-"
+
+  - note: empty key steps over whole characters
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"": "-", "\u4e16": "W"}, "a\u4e16b")'
+    want_result:
+      x: "-a-W-b-"
+
+  - note: unicode swap
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"\u4e16": "\u754c", "\u754c": "\u4e16"}, "\u4e16\u754c")'
+    want_result:
+      x: "\u754c\u4e16"
+
+  - note: non-string value in pattern object
+    data: {}
+    modules: []
+    query: 'x := strings.replace_n({"a": 1}, "abc")'
+    error: "`strings.replace_n` expects string keys and values in pattern object."

@@ -342,14 +342,19 @@ impl RegoVM {
         vm
     }
 
-    /// Load a complete program for execution
+    /// Load a complete program, discarding any previous execution or suspension.
+    ///
+    /// Outstanding captured invocations end aborted in the old program's context.
+    /// The next evaluation starts a fresh invocation ID sequence.
     pub fn load_program(&mut self, program: Arc<Program>) {
+        self.release_previous_execution_state();
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         if matches!(
             self.memory_budget_lifecycle,
             MemoryBudgetLifecycle::SuspendableExecution
         ) {
-            self.release_previous_execution_state();
             self.finish_active_memory_budget_execution();
         }
 
@@ -1078,6 +1083,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn get_register(&self, index: u8) -> Result<&Value> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref() {
+            pe.note_read(index, self.pc, self.register_stack.len());
+        }
         self.registers
             .get(usize::from(index))
             .ok_or(VmError::RegisterIndexOutOfBounds {
@@ -1093,6 +1102,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn take_register(&mut self, index: u8) -> Result<Value> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref() {
+            pe.note_read(index, self.pc, self.register_stack.len());
+        }
         let register_count = self.registers.len();
 
         let slot = self.registers.get_mut(usize::from(index)).ok_or(
@@ -1108,6 +1121,10 @@ impl RegoVM {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn set_register(&mut self, index: u8, value: Value) -> Result<()> {
+        #[cfg(feature = "explanations")]
+        if let Some(pe) = self.pe.as_deref_mut() {
+            pe.note_write(index, self.pc, self.register_stack.len());
+        }
         let register_count = self.registers.len();
 
         let slot = self.registers.get_mut(usize::from(index)).ok_or(
