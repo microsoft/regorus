@@ -253,7 +253,8 @@ checks do not establish a universal host-stack guarantee.
   internal error. `HostAwait` therefore does not suspend here — it consumes the
   next pre-loaded response for its identifier (see `set_host_await_responses`),
   and raises `VmError::HostAwaitResponseMissing` only when no response is
-  queued for that identifier.
+  queued for that identifier. The error fails the whole query, also when the
+  call is inside a rule body.
 - Instruction budgets trigger `VmError::InstructionLimitExceeded` and switch the
   state to `ExecutionState::Error`.
 
