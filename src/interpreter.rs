@@ -5178,7 +5178,7 @@ mod continuation_tests {
         let error = interpreter
             .finish_statement_loops(
                 alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
-                Err(NativeEvaluationDepthExceeded.into()),
+                Err(NativeEvaluationDepthExceeded { limit: 64 }.into()),
             )
             .err()
             .ok_or_else(|| anyhow!("expected original fatal error"))?;
@@ -5212,7 +5212,7 @@ mod continuation_tests {
         ensure!(format!("{error:#}").contains("ordinary"));
 
         let fatal_evaluation_error = merge_statement_cleanup::<bool>(
-            Err(NativeEvaluationDepthExceeded.into()),
+            Err(NativeEvaluationDepthExceeded { limit: 64 }.into()),
             Err(limit.into()),
         )
         .err()
