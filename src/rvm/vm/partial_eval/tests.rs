@@ -1200,3 +1200,34 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rule_conflicts_from_unknowns_are_unsupported() -> anyhow::Result<()> {
+    // `input.u` is undefined here, so both values are produced. No known value does that.
+    for rule in [
+        r#"allow := 1 if not input.u == 1
+allow := 2 if not input.u == 2"#,
+        r#"f(_) := 1 if not input.u == 1
+f(_) := 2 if not input.u == 2
+allow := f(0)"#,
+    ] {
+        let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{rule}");
+    }
+    // Without a read of the unknown the conflict is an error.
+    let result = pe(
+        &format!(
+            "package test\n{}",
+            r#"allow := 1 if not input.k == 1
+allow := 2 if not input.k == 2"#
+        ),
+        "{}",
+        &["u"],
+    );
+    let error = result.as_ref().err().and_then(|e| e.downcast_ref());
+    assert!(matches!(
+        error,
+        Some(&ExplainError::Vm(VmError::RuleConflict { .. }))
+    ));
+    Ok(())
+}

@@ -15,8 +15,9 @@
 //! Errors the VM treats as fatal, such as resource limits, numeric overflow
 //! and builtin limits, are always returned as errors, even when an unknown
 //! being undefined led to them, so limits are enforced. Any other
-//! evaluation error after a flagged read may come from the unknowns
-//! being undefined, so it is reported as `Unsupported` too, to fail closed.
+//! evaluation error after a flagged read, including a rule conflict, may come
+//! from the unknowns being undefined, so it is reported as `Unsupported`
+//! too, to fail closed.
 //! Rule bodies already absorb such errors, so this mainly applies to errors
 //! outside rules.
 //!
@@ -341,7 +342,9 @@ impl RegoVM {
         self.pe = Some(Box::new(pe_state));
         let run = self.execute_entry_point_by_name(entry);
         if let Err(ref error) = run {
-            if self.is_fatal_vm_error(error) {
+            // A conflict can exist only because an unknown is undefined here.
+            let is_conflict = matches!(*error, VmError::RuleConflict { .. });
+            if self.is_fatal_vm_error(error) && !is_conflict {
                 return Err(error.clone().into());
             }
         }
