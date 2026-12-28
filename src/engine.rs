@@ -353,6 +353,23 @@ impl Engine {
         self.rego_v1 = !rego_v0;
     }
 
+    /// Set the tree-walking interpreter's native evaluation depth limit (default: 64).
+    ///
+    /// The limit applies to nested evaluation frames on this engine and is copied
+    /// when cloning it. Zero rejects operations that need a native evaluation
+    /// frame. Parser and RVM limits are unaffected.
+    ///
+    /// Higher limits can cause stack overflow if the evaluating thread has
+    /// insufficient stack space.
+    pub const fn set_max_native_evaluation_depth(&mut self, max: usize) {
+        self.interpreter.set_max_native_evaluation_depth(max);
+    }
+
+    /// Return this engine's configured native evaluation depth limit.
+    pub const fn max_native_evaluation_depth(&self) -> usize {
+        self.interpreter.max_native_evaluation_depth()
+    }
+
     /// Configure the execution timer.
     ///
     /// Stores the supplied configuration and ensures the next evaluation is checked against those
