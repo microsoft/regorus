@@ -1,0 +1,427 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Reading a package, or a rule by a computed name, in suspendable mode runs the
+# rules it needs before the read completes.
+cases:
+  - note: rule_that_reads_another_rule
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := b
+        b := 2
+        x := 1
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    want_result: {"a": 2, "b": 2, "x": 1}
+
+  - note: deny_read_by_name
+    data: {}
+    input: {"check": "blocked", "user": "eve"}
+    execution_mode: suspendable
+    modules:
+      - |
+        package checks
+        import rego.v1
+        blocked if input.user in denied
+        denied := ["eve"]
+      - |
+        package test
+        import rego.v1
+        default allow := false
+        allow if not deny
+        deny if data.checks[input.check]
+    query: data.test.allow
+    want_result: false
+
+  - note: negated_read_by_name
+    data: {}
+    input: {"check": "blocked", "users": ["bob", "eve"]}
+    execution_mode: suspendable
+    modules:
+      - |
+        package checks
+        import rego.v1
+        blocked if { some user in input.users; user == "eve" }
+      - |
+        package test
+        import rego.v1
+        default allow := false
+        allow if not data.checks[input.check]
+    query: data.test.allow
+    want_result: false
+
+  - note: field_of_a_rule_read_by_name
+    data: {}
+    input: {"rule": "a"}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := {"k": [b, 1]}
+        b := 2
+      - |
+        package test
+        import rego.v1
+        p := x.k[0] if { x := data.lib[input.rule] }
+    query: data.test.p
+    want_result: 2
+
+  - note: chain_of_rules
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := b + 1
+        b := c + 1
+        c := d + 1
+        d := 1
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    want_result: {"a": 4, "b": 3, "c": 2, "d": 1}
+
+  - note: loops_and_comprehensions
+    data: {}
+    input: {"l": [1, 2, 3]}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        any_big if { some x in input.l; x > 2 }
+        any_huge if { some x in input.l; x > 9 }
+        all_small if { every x in input.l { x < 4 } }
+        all_tiny if { every x in input.l { x < 3 } }
+        arr := [y | some x in input.l; y := x * 2]
+        st := {y | some x in input.l; y := x % 2}
+        obj := {k: v | some k, v in input.l; v > 1}
+        nested := [ys | some x in input.l; ys := [y | some y in input.l; y < x]]
+        sum_of_doubles := sum([y | some y in arr])
+      - |
+        package test
+        import rego.v1
+        p := json.marshal(data.lib)
+    query: data.test.p
+    want_result: "{\"all_small\":true,\"any_big\":true,\"arr\":[2,4,6],\"nested\":[[],[1],[1,2]],\"obj\":{\"1\":2,\"2\":3},\"st\":[0,1],\"sum_of_doubles\":12}"
+
+  - note: functions_with_patterns
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        f([x, y]) := x + y
+        g({"k": v}) := f([v, 1])
+        g(1) := "one"
+        a := g({"k": 2})
+        b := g(1)
+        c := g(2)
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    want_result: {"a": 3, "b": "one"}
+
+  - note: defaults_else_and_undefined
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        yes := true
+        no if input.missing
+        default a := "default"
+        a := "value" if no
+        b := 1 if { no } else := 2 if { yes } else := 3
+        c := 1 if { no } else := 2 if { no }
+        d if not no
+        e if not yes
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    want_result: {"a": "default", "b": 2, "d": true, "yes": true}
+
+  - note: partial_rules
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        names := ["a", "b"]
+        o[k] := i if { some i, k in names }
+        o[k] := 9 if { k := concat("", names) }
+        s contains k if { some k in names }
+        s contains count(names)
+        size := count(s)
+      - |
+        package test
+        import rego.v1
+        p := json.marshal(data.lib)
+    query: data.test.p
+    want_result: "{\"names\":[\"a\",\"b\"],\"o\":{\"a\":0,\"ab\":9,\"b\":1},\"s\":[2,\"a\",\"b\"],\"size\":3}"
+
+  - note: package_read_inside_a_package_read
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package outer
+        import rego.v1
+        a := data.inner
+        b := a.x + 1
+      - |
+        package inner
+        import rego.v1
+        x := y
+        y := 5
+      - |
+        package test
+        import rego.v1
+        p := data.outer
+    query: data.test.p
+    want_result: {"a": {"x": 5, "y": 5}, "b": 6}
+
+  - note: subpackages
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := data.lib.sub.b
+      - |
+        package lib.sub
+        import rego.v1
+        b := c
+        c := 3
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    want_result: {"a": 3, "sub": {"b": 3, "c": 3}}
+
+  # The caller continues in suspendable mode after the read.
+  - note: reads_in_a_loop
+    data: {}
+    input: {"names": ["a", "missing", "b"]}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := [x | some x in l]
+        b := count(l)
+        l := [1, 2]
+      - |
+        package test
+        import rego.v1
+        p contains [n, v] if { some n in input.names; v := data.lib[n]; some i in [1, 2]; i == 2 }
+    query: data.test.p
+    want_result:
+      set!: [["a", [1, 2]], ["b", 2]]
+
+  - note: reads_in_comprehensions_and_every
+    data: {}
+    input: {"names": ["a", "b"]}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := [x | some x in l]
+        b := [x | some x in l; x > 1]
+        l := [1, 2]
+      - |
+        package test
+        import rego.v1
+        p := [x | some n in input.names; some x in data.lib[n]]
+        q if { every n in input.names { count(data.lib[n]) > 0 } }
+        r := [p, q, after]
+        after := [y | some y in [3, 4]]
+    query: data.test.r
+    want_result: [[1, 2, 2], true, [3, 4]]
+
+  - note: read_in_a_function
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := b
+        b := 2
+      - |
+        package test
+        import rego.v1
+        get(n) := v if { v := data.lib[n] } else := "none"
+        p := [get("a"), get("missing"), get("b")]
+    query: data.test.p
+    want_result: [2, "none", 2]
+
+  - note: rules_read_after_the_package
+    data: {}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := b
+        b := [x | some x in [1, 2]]
+        c := count(b)
+      - |
+        package test
+        import rego.v1
+        p := [data.lib, data.lib.b, data.lib.a, data.lib.c]
+    query: data.test.p
+    want_result: [{"a": [1, 2], "b": [1, 2], "c": 2}, [1, 2], [1, 2], 2]
+
+  - note: failed_rule_does_not_affect_the_others
+    data: {}
+    input: {"s": "x"}
+    execution_mode: suspendable
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := to_number(s)
+        b := [y | some x in [s]; y := to_number(x)]
+        c := s
+        s := input.s
+      - |
+        package test
+        import rego.v1
+        p := [data.lib.c, object.get(data.lib, "a", "none"), object.get(data.lib, "c", "none"), after]
+        after := [x | some x in [1]]
+    query: data.test.p
+    want_result: ["x", "none", "x", [1]]
+    allow_interpreter_incorrect_behavior: true
+
+  # The host cannot be asked during a package read, so the query fails.
+  - note: host_await_in_a_package
+    data: {}
+    execution_mode: suspendable
+    skip_interpreter: true
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := __builtin_host_await("x", "id")
+        b := 1
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    host_await_responses_suspendable:
+      - id: "id"
+        value: "ok"
+    want_error: "not supported in run-to-completion execution"
+
+  - note: host_await_in_a_negated_read
+    data: {}
+    input: {"check": "blocked"}
+    execution_mode: suspendable
+    skip_interpreter: true
+    modules:
+      - |
+        package checks
+        import rego.v1
+        blocked if answer == true
+        answer := __builtin_host_await("x", "id")
+      - |
+        package test
+        import rego.v1
+        default allow := false
+        allow if not data.checks[input.check]
+    query: data.test.allow
+    host_await_responses_suspendable:
+      - id: "id"
+        value: true
+    want_error: "not supported in run-to-completion execution"
+
+  - note: host_await_before_and_after_a_package_read
+    data: {}
+    execution_mode: suspendable
+    skip_interpreter: true
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := [x | some x in b]
+        b := [1, 2]
+      - |
+        package test
+        import rego.v1
+        p := [__builtin_host_await("x", "id"), data.lib, __builtin_host_await("y", "id"), q]
+        q := __builtin_host_await("z", "id")
+    query: data.test.p
+    host_await_responses_suspendable:
+      - id: "id"
+        args: "x"
+        value: 1
+      - id: "id"
+        args: "y"
+        value: 2
+      - id: "id"
+        args: "z"
+        value: 3
+    want_result: [1, {"a": [1, 2], "b": [1, 2]}, 2, 3]
+
+  - note: host_await_already_answered
+    data: {}
+    execution_mode: suspendable
+    skip_interpreter: true
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := __builtin_host_await("x", "id")
+        b := a
+      - |
+        package test
+        import rego.v1
+        p := [data.lib.a, data.lib]
+    query: data.test.p
+    host_await_responses_suspendable:
+      - id: "id"
+        value: 1
+    want_result: [1, {"a": 1, "b": 1}]
+
+  - note: host_await_in_a_package_run_to_completion
+    data: {}
+    execution_mode: run-to-completion
+    skip_interpreter: true
+    modules:
+      - |
+        package lib
+        import rego.v1
+        a := b
+        b := __builtin_host_await("x", "id")
+      - |
+        package test
+        import rego.v1
+        p := data.lib
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: 1
+    want_result: {"a": 1, "b": 1}
