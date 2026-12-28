@@ -2891,10 +2891,10 @@ fn builtin_error_messages_keep_their_cause() {
 #[test]
 fn iterating_an_undefined_collection_is_reported() {
     let policy = "package t\nallow if { some r in input.user.roles; r == \"admin\" }\n";
-    // The body ends after the loop, without a value.
+    // The body ends after the loop without a value, so it failed.
     let matched_nothing = Event::BodyEnd {
-        outcome: Success,
-        result: Some(Value::Undefined),
+        outcome: Failure,
+        result: None,
     };
     let r = run(policy, "data.t.allow", "{}");
     assert_eq!(

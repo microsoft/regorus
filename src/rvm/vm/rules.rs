@@ -685,8 +685,23 @@ impl RegoVM {
         Ok(())
     }
 
-    pub(super) const fn execute_rule_return(&mut self) -> Result<()> {
-        let _ = self;
+    /// Ends a rule body. A body of a complete rule or function that produced no
+    /// value has failed, so that `else` bodies and the default are tried.
+    pub(super) fn execute_rule_return(&mut self) -> Result<()> {
+        let Some(context) = self.call_rule_stack.last() else {
+            return Ok(());
+        };
+        let result_reg = context.result_reg;
+        if matches!(context.rule_type, RuleType::Complete)
+            && *self.get_register(result_reg)? == Value::Undefined
+        {
+            // The value may be missing only because an unknown is undefined.
+            #[cfg(feature = "explanations")]
+            if self.pe.is_some() {
+                self.pe_body_succeeded(result_reg);
+            }
+            return Err(VmError::AssertionFailed { pc: self.pc });
+        }
         Ok(())
     }
 
