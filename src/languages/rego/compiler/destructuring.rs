@@ -24,7 +24,8 @@ impl PlanContext {
     fn require_defined_values(self) -> bool {
         matches!(
             self,
-            PlanContext::Assignment
+            PlanContext::ColonAssignment
+                | PlanContext::Assignment
                 | PlanContext::FunctionParameter
                 | PlanContext::LoopIndex
                 | PlanContext::SomeIn
@@ -43,6 +44,14 @@ impl<'a> Compiler<'a> {
                 rhs_expr, lhs_plan, ..
             } => {
                 let rhs_reg = self.compile_rego_expr_with_span(rhs_expr, rhs_expr.span(), false)?;
+                // `lhs := <undefined>` (including `_ := ...`) fails the body.
+                self.emit_instruction(
+                    Instruction::Guard {
+                        register: rhs_reg,
+                        mode: GuardMode::NotUndefined,
+                    },
+                    span,
+                );
                 let _ = self.apply_destructuring_plan(
                     lhs_plan,
                     rhs_reg,

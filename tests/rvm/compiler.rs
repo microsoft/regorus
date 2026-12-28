@@ -654,13 +654,20 @@ fn registered_host_await_round_trip_preserves_array_payload() {
 fn registered_host_await_legacy_program_keeps_raw_payload() {
     // Captured before array packing at e39a1d16; SHA-256:
     // 43DFCEED1CFD2761D385F9CAE518CDCBB385F04FB3AA1ADC7DF312E7884DD547.
+    // Version 6 blobs load as Partial (they predate checked `:=` assignments), but the
+    // decoded program must still run.
     let program = match Program::deserialize_binary(include_bytes!(
         "fixtures/host_await_registered_raw_e39a1d16.rvm"
     ))
     .expect("failed to deserialize baseline program")
     {
-        DeserializationResult::Complete(program) => std::sync::Arc::new(program),
-        DeserializationResult::Partial(_) => panic!("expected a complete baseline program"),
+        DeserializationResult::Partial(program) => {
+            assert!(program.needs_recompilation());
+            std::sync::Arc::new(program)
+        }
+        DeserializationResult::Complete(_) => {
+            panic!("expected a version 6 program to need recompilation")
+        }
     };
     let mut vm = RegoVM::new();
     vm.set_execution_mode(ExecutionMode::Suspendable);

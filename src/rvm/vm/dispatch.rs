@@ -127,7 +127,8 @@ impl RegoVM {
                 if self.explain_enabled() {
                     self.explain_arithmetic("plus", &result);
                 }
-                self.set_register(dest, result?)?;
+                let value = self.finish_arithmetic(result)?;
+                self.set_register(dest, value)?;
                 Ok(InstructionOutcome::Continue)
             }
             Sub { dest, left, right } => {
@@ -144,7 +145,8 @@ impl RegoVM {
                 if self.explain_enabled() {
                     self.explain_arithmetic("minus", &result);
                 }
-                self.set_register(dest, result?)?;
+                let value = self.finish_arithmetic(result)?;
+                self.set_register(dest, value)?;
                 Ok(InstructionOutcome::Continue)
             }
             Mul { dest, left, right } => {
@@ -161,7 +163,8 @@ impl RegoVM {
                 if self.explain_enabled() {
                     self.explain_arithmetic("mul", &result);
                 }
-                self.set_register(dest, result?)?;
+                let value = self.finish_arithmetic(result)?;
+                self.set_register(dest, value)?;
                 Ok(InstructionOutcome::Continue)
             }
             Div { dest, left, right } => {
@@ -178,7 +181,8 @@ impl RegoVM {
                 if self.explain_enabled() {
                     self.explain_arithmetic("div", &result);
                 }
-                self.set_register(dest, result?)?;
+                let value = self.finish_arithmetic(result)?;
+                self.set_register(dest, value)?;
                 Ok(InstructionOutcome::Continue)
             }
             Mod { dest, left, right } => {
@@ -195,7 +199,8 @@ impl RegoVM {
                 if self.explain_enabled() {
                     self.explain_arithmetic("rem", &result);
                 }
-                self.set_register(dest, result?)?;
+                let value = self.finish_arithmetic(result)?;
+                self.set_register(dest, value)?;
                 Ok(InstructionOutcome::Continue)
             }
             other => self.execute_comparison_instruction(program, other),

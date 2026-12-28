@@ -18,8 +18,60 @@ cases:
       - "Load { dest: 1, literal_idx: 1 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add"
+
+  - note: arithmetic_add_string_to_int_azure_policy
+    description: Azure Policy keeps arithmetic type errors as errors in non-strict mode
+    metadata_language: "azure_policy"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
     want_error: "Cannot add"
 
+  - note: arithmetic_mod_on_float_azure_policy
+    description: Azure Policy keeps modulo on floats as an error in non-strict mode
+    metadata_language: "azure_policy"
+    literals:
+      - 5.5
+      - 2
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Mod { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_error: "modulo on floating-point number"
+  - note: arithmetic_add_string_to_int_other_language
+    description: Languages other than Rego keep arithmetic type errors as errors in non-strict mode
+    metadata_language: "cedar"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_error: "Cannot add"
+
+  - note: arithmetic_add_string_to_int_rego_language
+    description: Rego programs make arithmetic type errors undefined in non-strict mode
+    metadata_language: "rego"
+    literals:
+      - 1
+      - "text"
+    instructions:
+      - "Load { dest: 0, literal_idx: 0 }"
+      - "Load { dest: 1, literal_idx: 1 }"
+      - "Add { dest: 2, left: 0, right: 1 }"
+      - "Return { value: 2 }"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add"
   - note: arithmetic_mul_bool_by_int
     description: Multiplying boolean by int should error
     example_rego: "true * 5"
@@ -30,7 +82,8 @@ cases:
       - "Load { dest: 1, literal_idx: 0 }"
       - "Mul { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot multiply"
+    want_result: "#undefined"
+    want_error_strict: "Cannot multiply"
 
   - note: arithmetic_div_null_by_int
     description: Dividing null by int should error
@@ -42,7 +95,8 @@ cases:
       - "Load { dest: 1, literal_idx: 0 }"
       - "Div { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot divide"
+    want_result: "#undefined"
+    want_error_strict: "Cannot divide"
 
   - note: arithmetic_sub_array_from_int
     description: Subtracting array from int should error
@@ -55,7 +109,8 @@ cases:
       - "Load { dest: 1, literal_idx: 1 }"
       - "Sub { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot subtract"
+    want_result: "#undefined"
+    want_error_strict: "Cannot subtract"
 
   - note: arithmetic_add_object_to_int
     description: Adding object to int should error
@@ -68,7 +123,8 @@ cases:
       - "Load { dest: 1, literal_idx: 1 }"
       - "Add { dest: 2, left: 0, right: 1 }"
       - "Return { value: 2 }"
-    want_error: "Cannot add"
+    want_result: "#undefined"
+    want_error_strict: "Cannot add"
 
   # Logical operations on non-booleans
   - note: logical_and_string_with_bool

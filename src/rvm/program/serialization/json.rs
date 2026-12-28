@@ -35,6 +35,7 @@ impl Program {
                 "needs_runtime_recursion_check": self.needs_runtime_recursion_check,
                 "has_host_await": self.has_host_await,
                 "needs_recompilation": self.needs_recompilation,
+                "serialization_version": Self::SERIALIZATION_VERSION,
                 "language": self.metadata.language,
                 "annotations": annotations
             },
@@ -130,10 +131,23 @@ impl Program {
             .get("has_host_await")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let serialization_version = metadata
+            .get("serialization_version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if serialization_version > u64::from(Self::SERIALIZATION_VERSION) {
+            return Err(format!(
+                "Unsupported version {}. Maximum supported version is {}",
+                serialization_version,
+                Self::SERIALIZATION_VERSION
+            ));
+        }
+        // Programs from older formats predate checked `:=` assignments; recompile them from sources.
         let needs_recompilation = metadata
             .get("needs_recompilation")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || serialization_version < u64::from(Self::SERIALIZATION_VERSION);
 
         let program_structure = json_data
             .get("program_structure")
