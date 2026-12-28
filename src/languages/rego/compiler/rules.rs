@@ -579,6 +579,8 @@ impl<'a> Compiler<'a> {
                     self.push_context(context);
                     let mut body_entry_points = Vec::new();
                     let mut body_is_else = Vec::new();
+                    // In a complete rule or function, an `else` without a value is `true`.
+                    let else_is_true = rule_type == RuleType::Complete;
 
                     if bodies.is_empty() {
                         let value_expr_opt = self.context_stack.last().unwrap().value_expr.clone();
@@ -646,9 +648,8 @@ impl<'a> Compiler<'a> {
                                 .and_then(|ctx| ctx.value_expr.clone());
                             let mut body_value_expr =
                                 body.assign.as_ref().map(|assign| assign.value.clone());
-                            // Every body uses the head's value, except an `else`
-                            // without a value, which is `true`.
-                            if body_value_expr.is_none() && !body.is_else {
+                            // Every other body uses the head's value.
+                            if body_value_expr.is_none() && !(body.is_else && else_is_true) {
                                 body_value_expr = previous_value_expr.clone();
                             }
 
@@ -712,7 +713,7 @@ impl<'a> Compiler<'a> {
                         for b in bodies {
                             let mut bve: Option<ExprRef> =
                                 b.assign.as_ref().map(|a| a.value.clone());
-                            if bve.is_none() && !b.is_else {
+                            if bve.is_none() && !(b.is_else && else_is_true) {
                                 bve = head_value.clone();
                             }
                             match Self::static_value_of_expr(&bve) {
