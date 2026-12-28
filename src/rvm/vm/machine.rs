@@ -67,6 +67,8 @@ pub struct RegoVM {
     /// The compiled program containing instructions, literals, and metadata
     pub(super) program: Arc<Program>,
     pub(super) program_tree_error: Option<crate::utils::depth::DepthCheckError>,
+    /// Paths of the program's functions, checked against base data when called.
+    pub(super) function_paths: BTreeMap<usize, Vec<Value>>,
     pub(super) builtin_limit_exceeded: bool,
 
     /// Reference to the compiled policy for default rule access
@@ -273,6 +275,7 @@ impl RegoVM {
             pc: 0,
             program: Arc::new(Program::default()),
             program_tree_error: None,
+            function_paths: BTreeMap::new(),
             builtin_limit_exceeded: false,
             compiled_policy: None,
             rule_cache: Vec::new(),
@@ -361,6 +364,7 @@ impl RegoVM {
         self.program = program.clone();
         self.program_tree_error =
             crate::utils::depth::check_value(&program.rule_tree, Program::MAX_PATH_DEPTH).err();
+        self.function_paths = program.function_paths();
 
         // Use the dispatch window size from the program for initial register allocation
         let dispatch_size = usize::from(program.dispatch_window_size).max(2); // Ensure at least 2 registers

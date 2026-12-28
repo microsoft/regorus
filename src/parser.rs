@@ -2028,8 +2028,10 @@ impl<'source> Parser<'source> {
                 span.end = self.end;
 
                 // Determine whether to create a set or a compr
-                let is_set_follower = !self.is_keyword(self.token_text())
-                    && !self.is_imported_future_keyword(self.token_text());
+                // In v0, a body-less set rule may be followed by a default rule.
+                let is_set_follower = (!self.rego_v1 && self.token_text() == "default")
+                    || (!self.is_keyword(self.token_text())
+                        && !self.is_imported_future_keyword(self.token_text()));
                 if assign.is_none() && is_set_follower {
                     match rule_ref.as_ref() {
                         Expr::RefBrack { refr, index, .. }
@@ -2252,6 +2254,51 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    /// Default values must be constants, as in OPA. Comprehensions are allowed
+    /// since they never evaluate to undefined.
+    fn check_default_value(expr: &ExprRef) -> Result<()> {
+        use Expr::*;
+        let (kind, span) = match expr.as_ref() {
+            String { .. } | RawString { .. } | Number { .. } | Bool { .. } | Null { .. } => {
+                return Ok(())
+            }
+
+            // Uminus of number is treated as a single expression,
+            UnaryExpr { expr, .. } if matches!(expr.as_ref(), Number { .. }) => return Ok(()),
+
+            ArrayCompr { .. } | SetCompr { .. } | ObjectCompr { .. } => return Ok(()),
+
+            Array { items, .. } | Set { items, .. } => {
+                for item in items {
+                    Self::check_default_value(item)?;
+                }
+                return Ok(());
+            }
+
+            Object { fields, .. } => {
+                for (_, key, value) in fields {
+                    Self::check_default_value(key)?;
+                    Self::check_default_value(value)?;
+                }
+                return Ok(());
+            }
+
+            Var { span, .. } => ("var", span),
+            RefDot { span, .. } | RefBrack { span, .. } => ("ref", span),
+            Call { span, .. }
+            | UnaryExpr { span, .. }
+            | BinExpr { span, .. }
+            | BoolExpr { span, .. }
+            | ArithExpr { span, .. }
+            | AssignExpr { span, .. }
+            | Membership { span, .. } => ("call", span),
+            #[cfg(feature = "rego-extensions")]
+            OrExpr { span, .. } => ("call", span),
+        };
+
+        Err(span.error(format!("illegal default rule (value cannot contain {kind})").as_str()))
+    }
+
     pub fn parse_default_rule(&mut self) -> Result<Rule> {
         let mut span = self.tok.1.clone();
         self.expect("default", "while parsing default rule")?;
@@ -2292,6 +2339,7 @@ impl<'source> Parser<'source> {
         // todo: Rego errors for binary expressions here, but they are
         // somehow valid in a comprehension
         let value = Ref::new(self.parse_term()?);
+        Self::check_default_value(&value)?;
         span.end = self.end;
         Ok(Rule::Default {
             span,

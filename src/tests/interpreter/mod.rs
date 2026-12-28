@@ -211,6 +211,111 @@ fn rule_conflict_percent_encodes_percent_sequences_in_previous_file_label() {
     assert!(message.contains("| p := 2"));
 }
 
+// OPA rejects this policy when it is loaded. Regorus reports the conflict only
+// when the conflicting rule is evaluated, against the current base data.
+#[test]
+fn rule_data_conflict_is_reported_when_the_rule_is_evaluated() {
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "test.rego".to_string(),
+            "package test\np := 1\nq := 2\nr := x if { x := p with data.test.p as 7 }\n"
+                .to_string(),
+        )
+        .unwrap();
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"p": 5}}"#).unwrap())
+        .unwrap();
+
+    let conflict = "Conflict: rule defines path 'test.p' but data also provides this path";
+    for query in ["data.test.p", "data.test"] {
+        let error = engine.eval_query(query.to_string(), false).unwrap_err();
+        assert!(error.to_string().contains(conflict), "{query}: {error}");
+    }
+    let error = engine.eval_rule("data.test.p".to_string()).unwrap_err();
+    assert!(error.to_string().contains(conflict));
+
+    assert_eq!(
+        engine.eval_rule("data.test.q".to_string()).unwrap(),
+        Value::from(2)
+    );
+    let results = engine.eval_query("data.test.q".to_string(), false).unwrap();
+    assert_eq!(results.result[0].expressions[0].value, Value::from(2));
+    // `with` replaces the rule, which is then not evaluated.
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string()).unwrap(),
+        Value::from(7)
+    );
+
+    engine.clear_data();
+    assert_eq!(
+        engine.eval_rule("data.test.p".to_string()).unwrap(),
+        Value::from(1)
+    );
+}
+
+// The conflict must not be discarded like other errors, also in non-strict mode.
+// Only the given rule is evaluated so that the conflict is reached through `with`
+// or a default function. The RVM supports neither.
+#[test]
+fn rule_data_conflict_is_not_discarded_by_with_or_default_functions() {
+    let policies = [
+        (
+            "p := 1\nf(x) := x\nr := x if { x := f(1) with f as p }\n",
+            r#"{"test": {"p": 5}}"#,
+        ),
+        (
+            "default f(_) := 0\ng(x) := f(x)\ng(_) := true\nr := g(0)\n",
+            r#"{"test": {"f": 1}}"#,
+        ),
+        ("default f(_) := 0\nr := f(0)\n", r#"{"test": {"f": 1}}"#),
+    ];
+    for (policy, data) in policies {
+        for strict in [true, false] {
+            let mut engine = Engine::new();
+            engine.set_strict_builtin_errors(strict);
+            engine
+                .add_policy("test.rego".to_string(), format!("package test\n{policy}"))
+                .unwrap();
+            engine
+                .add_data(Value::from_json_str(data).unwrap())
+                .unwrap();
+            let error = engine.eval_rule("data.test.r".to_string()).unwrap_err();
+            assert!(
+                error.to_string().contains("Conflict: rule defines path"),
+                "{policy} strict={strict}: {error}"
+            );
+        }
+    }
+}
+
+// Functions are checked once per evaluation; data added later must be checked again.
+#[test]
+fn function_data_conflict_is_checked_after_data_changes() {
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "test.rego".to_string(),
+            "package test\nf(x) := x\nr := f(1)\n".to_string(),
+        )
+        .unwrap();
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"g": 1}}"#).unwrap())
+        .unwrap();
+    assert_eq!(
+        engine.eval_rule("data.test.r".to_string()).unwrap(),
+        Value::from(1)
+    );
+    engine
+        .add_data(Value::from_json_str(r#"{"test": {"f": 1}}"#).unwrap())
+        .unwrap();
+    let error = engine.eval_rule("data.test.r".to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("Conflict: rule defines path"),
+        "{error}"
+    );
+}
+
 mod timer_test_support {
     use super::{ExecutionTimerTestConfig, TimeSourceTestConfig};
     #[cfg(any(test, not(feature = "std")))]

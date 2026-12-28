@@ -808,6 +808,10 @@ impl Engine {
     /// The merge is atomic: if any conflict is detected (including one deep in a nested
     /// document), the call fails and the existing data document is left unchanged.
     ///
+    /// Base data must not hold a value at the path of a rule or function, below it, or
+    /// as a non-object above it. OPA rejects such a policy when it is loaded; regorus
+    /// reports the conflict when the rule is evaluated.
+    ///
     /// ```
     /// # use regorus::*;
     /// # fn main() -> anyhow::Result<()> {
@@ -1552,7 +1556,6 @@ impl Engine {
             }
         }
 
-        self.interpreter.check_default_rules()?;
         for module in self.modules.clone().iter() {
             for rule in &module.policy {
                 self.interpreter.eval_rule(module, rule)?;

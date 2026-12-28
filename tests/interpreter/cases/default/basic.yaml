@@ -102,7 +102,7 @@ cases:
         package t
         default a = x
     query: data
-    error: invalid `var` in default value
+    error: illegal default rule (value cannot contain var)
 
   - note: invalid-var-in-set-aray
     data: {}
@@ -111,7 +111,7 @@ cases:
         package t
         default a = [ {x} ]
     query: data
-    error: invalid `var` in default value
+    error: illegal default rule (value cannot contain var)
 
   - note: invalid-var-in-object-key
     data: {}
@@ -120,7 +120,7 @@ cases:
         package t
         default a = { x : 5 }
     query: data
-    error: invalid `var` in default value
+    error: illegal default rule (value cannot contain var)
 
   - note: invalid-var-in-object-value
     data: {}
@@ -129,7 +129,7 @@ cases:
         package t
         default a = { "x" : x }
     query: data
-    error: invalid `var` in default value
+    error: illegal default rule (value cannot contain var)
 
   - note: valid-var-in-array-compr-output
     data: {}
@@ -213,7 +213,7 @@ cases:
         package t
         default a = incr(5)
     query: data
-    error: invalid `call` in default value
+    error: illegal default rule (value cannot contain call)
 
   - note: invalid-unaryexpr
     data: {}
@@ -222,7 +222,7 @@ cases:
         package t
         default a = -b
     query: data
-    error: invalid `unaryexpr` in default value
+    error: illegal default rule (value cannot contain call)
 
   - note: invalid-refdot
     data: {}
@@ -231,7 +231,7 @@ cases:
         package t
         default a = {"b" : 5}.b
     query: data
-    error: invalid `ref` in default value
+    error: illegal default rule (value cannot contain ref)
 
   - note: invalid-refbrack
     data: {}
@@ -240,7 +240,7 @@ cases:
         package t
         default a = ["abc"][0]
     query: data
-    error: invalid `ref` in default value
+    error: illegal default rule (value cannot contain ref)
 
   - note: invalid-binexpr
     data: {}
@@ -249,7 +249,7 @@ cases:
         package t
         default a = ({5} | {6})
     query: data
-    error: invalid `binexpr` in default value
+    error: illegal default rule (value cannot contain call)
 
   - note: invalid-boolexpr
     data: {}
@@ -258,7 +258,7 @@ cases:
         package t
         default a = (5 > 6)
     query: data
-    error: invalid `boolexpr` in default value
+    error: illegal default rule (value cannot contain call)
 
   - note: invalid-arithexpr
     data: {}
@@ -267,7 +267,7 @@ cases:
         package t
         default a = (5 + 6)
     query: data
-    error: invalid `arithexpr` in default value
+    error: illegal default rule (value cannot contain call)
 
   - note: invalid-assignexpr
     data: {}

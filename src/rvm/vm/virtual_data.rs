@@ -103,6 +103,11 @@ impl RegoVM {
             self.memory_check()?;
             match action {
                 Action::Visit(node) => match *node {
+                    Value::Number(_) if self.program.is_function_leaf(node) => {
+                        if let Some(index) = self.program.function_leaf_index(node) {
+                            self.check_function_data_conflict(index)?;
+                        }
+                    }
                     Value::Number(ref rule_idx) => {
                         if let Some(rule_index) = rule_idx.as_u64() {
                             // Walk the evaluated cache using root_path then relative_path,
@@ -255,6 +260,7 @@ impl RegoVM {
             })?
             .clone();
 
+        let absent = Value::Undefined;
         let mut current_node = &self.program.rule_tree["data"];
         let mut data_ref = &self.data;
         let mut string_fallback_indices = Vec::new();
@@ -274,7 +280,14 @@ impl RegoVM {
                 rule_child = &current_node[&key_value];
                 data_child = &data_ref[&key_value];
             }
-            current_node = rule_child;
+            // A function is not a value in the data document.
+            current_node = match self.program.function_leaf_index(rule_child) {
+                Some(index) => {
+                    self.check_function_data_conflict(index)?;
+                    &absent
+                }
+                None => rule_child,
+            };
             data_ref = data_child;
             components_consumed = self.checked_add_one(i, "path components traversed")?;
 

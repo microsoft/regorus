@@ -168,7 +168,8 @@ impl Program {
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            6 => {
+            // Version 7 adds functions to the rule tree; the layout is unchanged.
+            6..=7 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -271,7 +272,7 @@ impl Program {
         let version = Self::read_u32(data, 4).ok();
 
         match version {
-            Some(1..=6) => Ok(true),
+            Some(1..=7) => Ok(true),
             _ => Ok(false),
         }
     }

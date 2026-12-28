@@ -17,8 +17,8 @@ use super::execution_model::{
 use super::machine::RegoVM;
 
 impl RegoVM {
-    /// Returns true if the error represents a resource-limit violation that
-    /// must never be silently absorbed by rule evaluation.
+    /// Returns true if the error represents a resource-limit violation or a
+    /// rule/data conflict, which must never be silently absorbed by rule evaluation.
     pub(super) const fn is_fatal_vm_error(&self, err: &VmError) -> bool {
         self.builtin_limit_exceeded
             || matches!(
@@ -31,6 +31,7 @@ impl RegoVM {
                     | VmError::SerializationDepthExceeded { .. }
                     | VmError::InstructionLimitExceeded { .. }
                     | VmError::NumericOverflow { .. }
+                    | VmError::RuleDataConflict { .. }
             )
     }
 
@@ -474,6 +475,8 @@ impl RegoVM {
         Ok(())
     }
     pub(super) fn execute_call_rule(&mut self, dest: u8, rule_index: u16) -> Result<()> {
+        // A reference to a function without arguments, e.g. `data.pkg.f`.
+        self.check_function_data_conflict(usize::from(rule_index))?;
         match self.execution_mode {
             ExecutionMode::RunToCompletion => self.execute_call_rule_common(dest, rule_index, None),
             ExecutionMode::Suspendable => {

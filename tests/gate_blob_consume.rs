@@ -98,6 +98,16 @@ fn future_version_is_rejected() {
 }
 
 #[test]
+fn previous_version_with_the_same_layout_is_complete() {
+    let mut blob = sample();
+    blob[4..8].copy_from_slice(&6u32.to_le_bytes());
+    match consume(&blob).expect("version 6 must be accepted") {
+        DeserializationResult::Complete(p) => assert_eq!(p.rule_tree, regorus::Value::from(7i64)),
+        DeserializationResult::Partial(_) => panic!("version 6 must not need recompilation"),
+    }
+}
+
+#[test]
 fn legacy_versions_still_take_the_recompile_path() {
     // Pinned on purpose: the decision above is about CURRENT-version blobs only. Do not turn the
     // documented legacy path into an error.

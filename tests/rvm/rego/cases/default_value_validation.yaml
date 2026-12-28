@@ -1,0 +1,198 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A default value must be a constant (comprehensions are allowed). Like OPA,
+# both engines reject other values when the policy is parsed.
+
+cases:
+  - note: input_ref
+    modules:
+      - |
+        package test
+        default p := input.a
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: data_ref
+    data:
+      foo: 1
+    modules:
+      - |
+        package test
+        default p := data.foo
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: rule_var
+    modules:
+      - |
+        package test
+        q := 1
+        default p := q
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain var)
+
+  - note: wildcard
+    modules:
+      - |
+        package test
+        default p := _
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain var)
+
+  - note: builtin_call
+    modules:
+      - |
+        package test
+        default p := count([1])
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain call)
+
+  - note: function_call
+    modules:
+      - |
+        package test
+        f(x) := x
+        default p := f(1)
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain call)
+
+  - note: arithmetic
+    modules:
+      - |
+        package test
+        default p := (1 + 2)
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain call)
+
+  - note: comparison
+    modules:
+      - |
+        package test
+        default p := (1 == 1)
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain call)
+
+  - note: ref_into_constant
+    modules:
+      - |
+        package test
+        default p := {"b": 5}.b
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: ref_in_array
+    modules:
+      - |
+        package test
+        default p := [1, input.a]
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: var_in_set
+    modules:
+      - |
+        package test
+        x := 1
+        default p := {1, x}
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain var)
+
+  - note: ref_in_object_key
+    modules:
+      - |
+        package test
+        default p := {input.a: 1}
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: ref_in_nested_object_value
+    modules:
+      - |
+        package test
+        default p := {"a": [{"b": input.c}]}
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: function_default_argument
+    modules:
+      - |
+        package test
+        default f(x) := x
+        p := f(1)
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain var)
+
+  - note: ref_head_default
+    modules:
+      - |
+        package test
+        default p.q := input.a
+    query: data.test.p.q
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: v0_input_ref
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default p = input.a
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: v0_var
+    rego_v0: true
+    modules:
+      - |
+        package test
+        q = 1
+        default p = q
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain var)
+
+  - note: rejected_in_second_module
+    modules:
+      - |
+        package test
+        p := 1
+      - |
+        package test
+        default q := input.a
+    query: data.test.p
+    want_error: illegal default rule (value cannot contain ref)
+
+  - note: constants_are_allowed
+    modules:
+      - |
+        package test
+        default a := -1.5
+        default b := "s"
+        default c := null
+        default d := set()
+        default e := {"a": [1, {2}], "b": {"c": false}}
+        p := [a, b, c, d, e]
+    query: data.test.p
+    want_result: [-1.5, "s", null, {"set!": []}, {"a": [1, {"set!": [2]}], "b": {"c": false}}]
+
+  - note: comprehensions_are_allowed
+    modules:
+      - |
+        package test
+        default a := [x | x := 1]
+        default b := {x | some x in [2]}
+        default c := {"k": [y | y := 2]}
+        p := [a, b, c]
+    query: data.test.p
+    want_result: [[1], {"set!": [2]}, {"k": [2]}]
+
+  - note: comprehensions_are_allowed_suspendable
+    execution_mode: suspendable
+    modules:
+      - |
+        package test
+        default a := [x | x := 1]
+        default b := {x | some x in [2]}
+        default c := {"k": [y | y := 2]}
+        p := [a, b, c]
+    query: data.test.p
+    want_result: [[1], {"set!": [2]}, {"k": [2]}]

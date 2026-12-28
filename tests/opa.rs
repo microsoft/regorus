@@ -465,6 +465,12 @@ fn run_opa_tests(opa_tests_dir: String, folders: &[String]) -> Result<()> {
                 // Mocks non-existent jwt builtin.
                 println!("skipping mock test for io.jwt.decode_verify: {}", case.note);
                 continue;
+            } else if case.note == "baseandvirtualdocs/base/virtual: conflicts" {
+                // OPA's test runner skips the rule/base data conflict check that
+                // `opa eval`, bundles and the server perform, so base data wins.
+                // Regorus reports the conflict like `opa eval`.
+                println!("skipping rule/base data conflict test: {}", case.note);
+                continue;
             } else {
                 let tests_with_unsupported_builtins = ["jsonbuiltins/yaml round-trip"];
                 if tests_with_unsupported_builtins.contains(&case.note.as_str()) {
