@@ -389,6 +389,10 @@ pub struct PrecomputedRemap {
     pub source_field: String,
     /// Field to write within each element.
     pub target_field: String,
+    /// Whether the keys the remap reads are lowercase, so it can look them
+    /// up exactly. The normalizer lowercases every key except those below
+    /// the first level of `tags` and `identity`.
+    pub exact: bool,
 }
 
 /// A precomputed reverse remap for denormalization, including the forward
@@ -401,8 +405,13 @@ pub struct PrecomputedReverseRemap {
     pub source_field: String,
     /// Field to write within each element (was the forward source).
     pub target_field: String,
-    /// The forward target field to remove after remapping.
+    /// The forward target field, which the remap removes from each element as
+    /// it moves the value (the same path as `source_field`).
     pub cleanup_field: String,
+    /// Whether the alias's arrays sit at the resource root rather than under
+    /// `properties` (any ASCII case, quoted or not), with the same names as
+    /// in its normalized short name once sub-resource elements are flattened.
+    pub at_root: bool,
 }
 
 /// A resolved alias entry with its default path and optional versioned paths.

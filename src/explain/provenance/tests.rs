@@ -649,12 +649,9 @@ fn loop_values_without_keys() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Azure Policy programs have no rule information, so their conditions are
-/// not decoded. Reads of the `context` root, such as
-/// `[resourceGroup().name]`, therefore never produce a site or a path.
 #[cfg(feature = "azure_policy")]
 #[test]
-fn azure_policy_programs_have_no_sites() -> anyhow::Result<()> {
+fn azure_policy_conditions_keep_json_and_context_paths() -> anyhow::Result<()> {
     use crate::languages::azure_policy::{compiler, parser};
     let json = r#"{
   "if": {
@@ -678,27 +675,491 @@ fn azure_policy_programs_have_no_sites() -> anyhow::Result<()> {
         .iter()
         .any(|i| matches!(i, Instruction::PolicyCondition { .. })));
     let provenance = Provenance::new(&program);
-    assert_eq!(provenance.sites(), &[]);
-    assert_eq!(provenance.rule(0), None);
+    let sites = provenance.sites();
+    assert_eq!(sites.len(), 3);
+    let first = sites
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("first condition"))?;
+    assert_eq!(
+        first.text,
+        r#"{ "field": "location", "notEquals": "[resourceGroup().location]" }"#
+    );
+    assert_eq!(at(first), Some(("policy.json", 4, 7)));
+    assert_eq!(
+        first.left_path.as_deref(),
+        Some(r#"input["resource"]["location"]"#)
+    );
+    assert_eq!(
+        first.right_path.as_deref(),
+        Some(r#"context["resourceGroup"]["location"]"#)
+    );
+    assert_eq!(first.operator, None);
+    assert_eq!(
+        first.azure_policy,
+        Some(AzurePolicySite {
+            operator: Some(crate::rvm::instructions::PolicyOp::NotEquals),
+            source_operator: Some(crate::rvm::instructions::PolicyOp::NotEquals),
+            field: Some("location".into()),
+        })
+    );
+    let paths: Vec<_> = sites
+        .iter()
+        .map(|s| (s.left_path.as_deref(), s.right_path.as_deref()))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            (
+                Some(r#"input["resource"]["location"]"#),
+                Some(r#"context["resourceGroup"]["location"]"#)
+            ),
+            (Some(r#"context["resourceGroup"]["name"]"#), None),
+            (Some(r#"context["subscription"]["subscriptionId"]"#), None),
+        ]
+    );
+    assert_eq!(
+        provenance.rule(0).map(|r| (r.name.as_str(), r.kind)),
+        Some(("main", RuleKind::Complete))
+    );
+    for (index, site) in sites.iter().enumerate() {
+        assert_eq!(site.id, SiteId(u32::try_from(index)?));
+        assert_eq!(site.ordinal, index);
+        assert_eq!(
+            site.owner,
+            SiteOwner {
+                rule: 0,
+                definition: 0,
+                body: Some(0)
+            }
+        );
+        assert_eq!(provenance.site_at(site.pc), Some(site));
+    }
     Ok(())
 }
 
-/// Sites are decoded only for Rego programs. A program from another
-/// language gets no sites, even when it carries rule information, rather
-/// than being read as Rego.
+/// A language's instructions must not be interpreted as another language's
+/// checks, even when the program carries Rego rule information.
 #[test]
-fn only_rego_programs_are_decoded() -> anyhow::Result<()> {
+fn languages_have_separate_decoders() -> anyhow::Result<()> {
     let rego = "package test\nimport rego.v1\n\nallow if input.x == 1\n";
     let program = compile(&[("p.rego", rego)], &["data.test.allow"])?;
     assert_eq!(program.metadata.language, "");
     assert_eq!(Provenance::new(&program).sites().len(), 1);
-    for (language, sites) in [("rego", 1), ("cedar", 0), ("azure_policy", 0)] {
+    for (language, sites, owner) in [
+        ("rego", 1, true),
+        ("cedar", 0, false),
+        ("azure_policy", 0, true),
+    ] {
         let mut program = (*program).clone();
         program.metadata.language = language.to_owned();
         let provenance = Provenance::new(&program);
         assert_eq!(provenance.sites().len(), sites, "{language}");
-        assert_eq!(provenance.rule(0).is_some(), sites > 0, "{language}");
+        assert_eq!(provenance.rule(0).is_some(), owner, "{language}");
     }
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+fn compile_azure(json: &str) -> anyhow::Result<crate::Rc<Program>> {
+    use crate::languages::azure_policy::{compiler, parser};
+    let source = crate::lexer::Source::from_contents("policy.json".into(), json.into())?;
+    let rule = parser::parse_policy_rule(&source).map_err(|e| anyhow::anyhow!("{e}"))?;
+    compiler::compile_policy_rule(&rule)
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_count_where_tracks_elements_not_counts() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    for comparison in [r#""greater": 1"#, r#""greater": 0"#] {
+        let condition = alloc::format!(
+            r#"{{
+    "count": {{
+      "field": "items[*]",
+      "where": {{ "field": "items[*].state", "equals": "open" }}
+    }},
+    {comparison}
+}}"#
+        );
+        let json = alloc::format!(r#"{{"if": {condition}, "then": {{ "effect": "deny" }} }}"#);
+        let program = compile_azure(&json)?;
+        let provenance = Provenance::new(&program);
+        let loop_site = provenance
+            .sites()
+            .iter()
+            .find(|s| s.kind == ConditionKind::Iteration)
+            .ok_or_else(|| anyhow::anyhow!("count loop"))?;
+        assert_eq!(
+            loop_site.left_path.as_deref(),
+            Some(r#"input["resource"]["items"]"#)
+        );
+        let predicate = provenance
+            .sites()
+            .iter()
+            .find(|s| s.azure_policy.as_ref().and_then(|p| p.operator) == Some(PolicyOp::Equals))
+            .ok_or_else(|| anyhow::anyhow!("where predicate"))?;
+        assert_eq!(
+            predicate.left_path.as_deref(),
+            Some(r#"input["resource"]["items"][_]["state"]"#)
+        );
+        assert_eq!(
+            predicate.text,
+            r#"{ "field": "items[*].state", "equals": "open" }"#
+        );
+        assert_eq!(
+            predicate
+                .azure_policy
+                .as_ref()
+                .and_then(|p| p.field.as_deref()),
+            Some("items[*].state")
+        );
+        let comparisons: Vec<_> = provenance
+            .sites()
+            .iter()
+            .filter(|s| s.azure_policy.as_ref().and_then(|p| p.operator) == Some(PolicyOp::Greater))
+            .collect();
+        assert_eq!(
+            comparisons.len(),
+            usize::from(comparison == r#""greater": 1"#)
+        );
+        for site in comparisons {
+            assert_eq!(
+                site.left_path, None,
+                "a computed count is not its collection"
+            );
+            assert_eq!(site.text, condition);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_templates_and_reused_registers_do_not_invent_origins() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    let program = compile_azure(
+        r#"{
+  "if": {
+    "allOf": [
+      { "value": "[concat(resourceGroup().name, '-prod')]", "equals": "rg-prod" },
+      { "field": "[if(true, 'type', 'name')]", "notEquals": "vm" },
+      { "not": { "field": "location", "in": ["eastus"] } },
+      { "field": "name", "exists": true }
+    ]
+  },
+  "then": { "effect": "deny" }
+}"#,
+    )?;
+    let provenance = Provenance::new(&program);
+    let sites = provenance.sites();
+    assert_eq!(
+        sites.len(),
+        5,
+        "no synthetic value guard or logical-block checks"
+    );
+    let operators: Vec<_> = sites
+        .iter()
+        .map(|s| s.azure_policy.as_ref().and_then(|p| p.operator))
+        .collect();
+    assert_eq!(
+        operators,
+        vec![
+            Some(PolicyOp::Equals),
+            Some(PolicyOp::NotEquals),
+            Some(PolicyOp::In),
+            Some(PolicyOp::Not),
+            Some(PolicyOp::Exists)
+        ]
+    );
+    let first = sites
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("computed check"))?;
+    assert_eq!(first.left_path, None);
+    let second = sites
+        .get(1)
+        .ok_or_else(|| anyhow::anyhow!("dynamic field"))?;
+    assert_eq!(second.left_path, None);
+    assert_eq!(
+        second
+            .azure_policy
+            .as_ref()
+            .and_then(|p| p.field.as_deref()),
+        Some("[if(true, 'type', 'name')]")
+    );
+    let negation = sites.get(3).ok_or_else(|| anyhow::anyhow!("negation"))?;
+    assert_eq!(negation.kind, ConditionKind::Negation);
+    assert_eq!(
+        negation.right_path, None,
+        "register zero is unused by PolicyOp::Not"
+    );
+    assert_eq!(
+        negation.text,
+        r#"{ "not": { "field": "location", "in": ["eastus"] } }"#
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_quoted_paths_and_missing_sources() -> anyhow::Result<()> {
+    let json = r#"{
+	"if": { "field": "tags['a.b[0]\"é']", "equals": "[resourceGroup()['0']]" },
+	"then": { "effect": "deny" }
+}"#
+    .replace('\n', "\r\n");
+    let program = compile_azure(&json)?;
+    let provenance = Provenance::new(&program);
+    let site = provenance
+        .sites()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("quoted check"))?;
+    assert_eq!(at(site), Some(("policy.json", 2, 11)));
+    assert_eq!(
+        site.left_path.as_deref(),
+        Some(r#"input["resource"]["tags"]["a.b[0]\"é"]"#)
+    );
+    assert_eq!(
+        site.right_path.as_deref(),
+        Some(r#"context["resourceGroup"]["0"]"#)
+    );
+    assert_eq!(
+        site.azure_policy.as_ref().and_then(|p| p.field.as_deref()),
+        Some("tags['a.b[0]\"é']")
+    );
+
+    let mut stripped = (*program).clone();
+    stripped.sources.clear();
+    stripped.instruction_spans.clear();
+    let without_sources = Provenance::new(&stripped);
+    let stripped_site = without_sources
+        .sites()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("stripped check"))?;
+    assert!(stripped_site.text.is_empty());
+    assert_eq!(stripped_site.location, None);
+    assert_eq!(stripped_site.left_path, site.left_path);
+    assert_eq!(stripped_site.right_path, site.right_path);
+    assert_eq!(
+        stripped_site.azure_policy.as_ref().and_then(|p| p.operator),
+        site.azure_policy.as_ref().and_then(|p| p.operator)
+    );
+    assert_eq!(
+        stripped_site
+            .azure_policy
+            .as_ref()
+            .and_then(|p| p.source_operator),
+        None
+    );
+    let numeric = compile_azure(
+        r#"{"if":{"value":"[resourceGroup().names[0]]","equals":"x"},"then":{"effect":"deny"}}"#,
+    )?;
+    let numeric = Provenance::new(&numeric);
+    assert_eq!(
+        numeric.sites().first().and_then(|s| s.left_path.as_deref()),
+        Some(r#"context["resourceGroup"]["names"][0]"#)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_aliases_keep_declared_and_normalized_names() -> anyhow::Result<()> {
+    use crate::languages::azure_policy::{aliases::AliasRegistry, compiler, parser};
+    let mut aliases = AliasRegistry::new();
+    aliases.load_from_json(
+        r#"[{
+        "namespace":"Contoso",
+        "resourceTypes":[{"resourceType":"widgets","aliases":[{
+            "name":"Contoso/widgets/skuAlias",
+            "defaultPath":"properties.sku.name"
+        }]}]
+    }]"#,
+    )?;
+    let json = r#"{"if":{"field":"Contoso/widgets/skuAlias","equals":"premium"},"then":{"effect":"deny"}}"#;
+    let source = crate::lexer::Source::from_contents("alias.json".into(), json.into())?;
+    let rule = parser::parse_policy_rule(&source).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let program = compiler::compile_policy_rule_with_aliases(&rule, crate::Rc::new(aliases))?;
+    let provenance = Provenance::new(&program);
+    let site = provenance
+        .sites()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("alias site"))?;
+    assert_eq!(
+        site.left_path.as_deref(),
+        Some(r#"input["resource"]["skualias"]"#)
+    );
+    assert_eq!(
+        site.azure_policy.as_ref().and_then(|p| p.field.as_deref()),
+        Some("Contoso/widgets/skuAlias")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_native_template_checks_keep_their_json_owner() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    let first = r#"{ "field": "[if(equals(resourceGroup().name, 'rg'), 'type', 'name')]", "equals": "vm" }"#;
+    let second =
+        r#"{ "field": "name", "notEquals": "[if(equals(resourceGroup().name, 'rg'), 'x', 'y')]" }"#;
+    let json = alloc::format!(
+        r#"{{
+  "if": {{ "allOf": [
+    {first},
+    {second}
+  ] }},
+  "then": {{ "effect": "deny" }}
+}}"#
+    );
+    let program = compile_azure(&json)?;
+    let provenance = Provenance::new(&program);
+    assert_eq!(provenance.sites().len(), 4);
+    for (index, site) in provenance.sites().iter().enumerate() {
+        let (expected, line) = if index < 2 { (first, 3) } else { (second, 4) };
+        assert_eq!(site.text, expected, "native template check {index}");
+        assert_eq!(at(site), Some(("policy.json", line, 5)));
+    }
+    let associations: Vec<_> = provenance
+        .sites()
+        .iter()
+        .skip(2)
+        .map(|site| {
+            (
+                site.azure_policy.as_ref().and_then(|p| p.operator),
+                site.azure_policy.as_ref().and_then(|p| p.source_operator),
+                site.left_path.as_deref(),
+                site.right_path.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        associations,
+        vec![
+            (
+                Some(PolicyOp::Equals),
+                Some(PolicyOp::NotEquals),
+                Some(r#"context["resourceGroup"]["name"]"#),
+                None
+            ),
+            (
+                Some(PolicyOp::NotEquals),
+                Some(PolicyOp::NotEquals),
+                Some(r#"input["resource"]["name"]"#),
+                None
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_count_restores_its_parent_template_owner() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    let inner = r#"{"field":"items[*].state","equals":"open"}"#;
+    let outer = alloc::format!(
+        r#"{{"count":{{"field":"items[*]","where":{inner}}},"greater":"[if(equals(resourceGroup().name, 'rg'), 1, 2)]"}}"#
+    );
+    let json = alloc::format!(r#"{{"if":{outer},"then":{{"effect":"deny"}}}}"#);
+    let program = compile_azure(&json)?;
+    let provenance = Provenance::new(&program);
+    let comparisons: Vec<_> = provenance
+        .sites()
+        .iter()
+        .filter(|s| s.azure_policy.as_ref().and_then(|p| p.operator) == Some(PolicyOp::Equals))
+        .collect();
+    assert_eq!(comparisons.len(), 2);
+    assert_eq!(comparisons.first().map(|s| s.text.as_str()), Some(inner));
+    let restored = comparisons
+        .get(1)
+        .ok_or_else(|| anyhow::anyhow!("parent template"))?;
+    assert_eq!(restored.text, outer);
+    assert_eq!(
+        restored
+            .azure_policy
+            .as_ref()
+            .and_then(|p| p.source_operator),
+        Some(PolicyOp::Greater)
+    );
+    assert_eq!(
+        restored.left_path.as_deref(),
+        Some(r#"context["resourceGroup"]["name"]"#)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_effect_templates_keep_their_json_owner() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    let then = r#"{"effect":"[if(equals(resourceGroup().location, 'eastus'), 'deny', 'audit')]"}"#;
+    let json = alloc::format!(r#"{{"if":{{"field":"type","equals":"vm"}},"then":{then}}}"#);
+    let program = compile_azure(&json)?;
+    let provenance = Provenance::new(&program);
+    let site = provenance
+        .sites()
+        .iter()
+        .find(|s| s.left_path.as_deref() == Some(r#"context["resourceGroup"]["location"]"#))
+        .ok_or_else(|| anyhow::anyhow!("effect template"))?;
+    assert_eq!(site.text, then);
+    assert_eq!(
+        site.azure_policy.as_ref().and_then(|p| p.operator),
+        Some(PolicyOp::Equals)
+    );
+    assert_eq!(
+        site.azure_policy.as_ref().and_then(|p| p.source_operator),
+        None
+    );
+    assert_eq!(
+        site.azure_policy.as_ref().and_then(|p| p.field.as_deref()),
+        None
+    );
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_optimized_counts_preserve_authored_operators() -> anyhow::Result<()> {
+    use crate::rvm::instructions::PolicyOp;
+    for (operator, expected) in [("greater", PolicyOp::Greater), ("equals", PolicyOp::Equals)] {
+        let condition = alloc::format!(r#"{{"count":{{"field":"items[*]"}},"{operator}":0}}"#);
+        let json = alloc::format!(r#"{{"if":{condition},"then":{{"effect":"deny"}}}}"#);
+        let program = compile_azure(&json)?;
+        let provenance = Provenance::new(&program);
+        let site = provenance
+            .sites()
+            .iter()
+            .find(|s| s.kind == ConditionKind::Iteration)
+            .ok_or_else(|| anyhow::anyhow!("optimized count"))?;
+        assert_eq!(site.text, condition);
+        assert_eq!(
+            site.azure_policy.as_ref().and_then(|p| p.source_operator),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "azure_policy")]
+#[test]
+fn azure_policy_nested_counts_keep_inner_collection_sites() -> anyhow::Result<()> {
+    let program = compile_azure(
+        r#"{"if":{"count":{"field":"a[*].b[*]"},"greater":1},"then":{"effect":"deny"}}"#,
+    )?;
+    let provenance = Provenance::new(&program);
+    let collections: Vec<_> = provenance
+        .sites()
+        .iter()
+        .filter(|s| s.kind == ConditionKind::Iteration)
+        .map(|s| s.left_path.as_deref())
+        .collect();
+    assert_eq!(
+        collections,
+        vec![
+            Some(r#"input["resource"]["a"]"#),
+            Some(r#"input["resource"]["a"][_]["b"]"#)
+        ]
+    );
     Ok(())
 }
 
@@ -1102,6 +1563,225 @@ fn operations_beside_names_of_the_same_length() -> anyhow::Result<()> {
 }
 
 #[test]
+fn operation_iteration_text_respects_root_boundaries() -> anyhow::Result<()> {
+    for (body, expected) in [
+        ("a|b&cccc", "a|b&cccc"),
+        ("a|b&cc", "a|b&cc"),
+        ("a&b|cccc", "a&b|cccc"),
+        ("(a|b&cccc)", "(a|b&cccc)"),
+        ("a|b&cccc; x == 1", "a|b&cccc"),
+        ("input.in|input.some", "input.in|input.some"),
+        ("a|{input.x in input.xs}", "a|{input.x in input.xs}"),
+    ] {
+        let provenance = allow(&alloc::format!(
+            "a := input.a\nb := input.b\ncc := input.cc\ncccc := input.cccc\n  some x in {body}\n"
+        ))?;
+        let loops: Vec<_> = provenance
+            .sites()
+            .iter()
+            .filter(|site| site.kind == ConditionKind::Iteration)
+            .map(|site| (site.text.as_str(), at(site)))
+            .collect();
+        assert_eq!(loops, vec![(expected, Some(("p.rego", 9, 13)))], "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_iteration_text_keeps_contains_identifiers() -> anyhow::Result<()> {
+    for expression in [
+        "contains|input.b",
+        "input.b|contains",
+        "input.a|contains&input.b",
+        "(contains|input.b)",
+        "input.contains|input.b",
+        "contains.values|input.b",
+        "contains[0]|input.b",
+        "input.b|contains[0]",
+    ] {
+        let provenance = allow(&alloc::format!(
+            "  contains := input.a\n  some x in {expression}\n"
+        ))?;
+        let loops: Vec<_> = provenance
+            .sites()
+            .iter()
+            .filter(|site| site.kind == ConditionKind::Iteration)
+            .map(|site| (site.text.as_str(), at(site)))
+            .collect();
+        assert_eq!(
+            loops,
+            vec![(expression, Some(("p.rego", 6, 13)))],
+            "{expression}"
+        );
+    }
+    Ok(())
+}
+
+fn check_operation_iteration_boundary(body: &str, expected: &str) -> anyhow::Result<()> {
+    let provenance = allow(&alloc::format!(
+        "aa := input.aa\naaa := input.aaa\nb := input.b\nc := input.c\nd := input.d\n  {body}\n"
+    ))?;
+    let loops: Vec<_> = provenance
+        .sites()
+        .iter()
+        .filter(|site| site.kind == ConditionKind::Iteration)
+        .map(|site| (site.text.as_str(), at(site)))
+        .collect();
+    assert_eq!(loops, vec![(expected, Some(("p.rego", 10, 13)))], "{body}");
+    Ok(())
+}
+
+#[test]
+fn operation_iteration_text_stops_at_semicolons() -> anyhow::Result<()> {
+    check_operation_iteration_boundary("some x in aa&b|c; d", "aa&b|c")
+}
+
+#[test]
+fn operation_iteration_text_stops_at_adjacent_operands() -> anyhow::Result<()> {
+    check_operation_iteration_boundary("some x in aaa&b|c\n  d", "aaa&b|c")
+}
+
+#[test]
+fn operation_iteration_text_keeps_negative_number_boundaries() -> anyhow::Result<()> {
+    check_operation_iteration_boundary("some x in aaa&b|c\n  d-1", "aaa&b|c")
+}
+
+#[test]
+fn operation_iteration_text_stops_at_bracketed_statements() -> anyhow::Result<()> {
+    for following in ["[d]", "{d}"] {
+        check_operation_iteration_boundary(
+            &alloc::format!("some x in aaa&b|c\n{following}"),
+            "aaa&b|c",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_iteration_boundary_controls() -> anyhow::Result<()> {
+    for (body, expected) in [
+        ("some x in aaa&b|c\n  d - 1", "aaa&b|c"),
+        ("some x in (aa&b|c); d", "(aa&b|c)"),
+        ("some x in (aaa&b|c)\n  d", "(aaa&b|c)"),
+    ] {
+        check_operation_iteration_boundary(body, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_candidates_do_not_stop_before_an_operator() {
+    for suffix in ["&c", "+c", "- c", "-1", "==c", "[0]", "(c)"] {
+        let content = alloc::format!("a|b{suffix}");
+        let source = SourceIndex::new("p.rego", &content);
+        assert!(!source.bounded(0, 2), "{content}");
+        assert!(source.bounded(0, source.tokens.len() - 1), "{content}");
+    }
+}
+
+#[test]
+fn operation_iteration_text_keeps_contains_calls() -> anyhow::Result<()> {
+    for expression in ["contains(input.a)|input.b", "contains (input.a)|input.b"] {
+        let provenance = provenance(
+            &alloc::format!("package test\nimport rego.v1\ncontains(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
+            &["data.test.allow"],
+        )?;
+        let loops: Vec<_> = provenance
+            .sites()
+            .iter()
+            .filter(|site| site.kind == ConditionKind::Iteration)
+            .map(|site| (site.text.as_str(), at(site)))
+            .collect();
+        assert_eq!(
+            loops,
+            vec![(expression, Some(("p.rego", 5, 13)))],
+            "{expression}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_iteration_text_keeps_indirect_and_multiline_calls() -> anyhow::Result<()> {
+    for expression in ["input.a|f\n(input.b)", "input.a|data.test[\"f\"] (input.b)"] {
+        let provenance = provenance(
+            &alloc::format!("package test\nimport rego.v1\nf(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
+            &["data.test.allow"],
+        )?;
+        let loops: Vec<_> = provenance
+            .sites()
+            .iter()
+            .filter(|site| site.kind == ConditionKind::Iteration)
+            .map(|site| (site.text.as_str(), at(site)))
+            .collect();
+        assert_eq!(
+            loops,
+            vec![(expression, Some(("p.rego", 5, 13)))],
+            "{expression}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_text_keeps_rego_v0_future_keyword_identifiers() -> anyhow::Result<()> {
+    for identifier in ["contains", "every", "if", "in"] {
+        for expression in [
+            alloc::format!("{identifier}|input.b"),
+            alloc::format!("input.a|{identifier}&input.b"),
+        ] {
+            let mut engine = Engine::new();
+            engine.set_rego_v0(true);
+            engine.add_policy(
+                "p.rego".into(),
+                alloc::format!(
+                    "package test\nallow {{\n  {identifier} := input.a\n  {expression}\n}}\n"
+                ),
+            )?;
+            let entry_points = ["data.test.allow"];
+            let compiled = engine.compile_with_entrypoint(&entry_points[0].into())?;
+            let program = Compiler::compile_from_policy(&compiled, &entry_points)?;
+            let provenance = Provenance::new(&program);
+            let sites: Vec<_> = provenance
+                .sites()
+                .iter()
+                .map(|site| (site.text.as_str(), at(site)))
+                .collect();
+            assert_eq!(
+                sites,
+                vec![(expression.as_str(), Some(("p.rego", 4, 3)))],
+                "{expression}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn operation_text_does_not_end_before_a_binary_operator() -> anyhow::Result<()> {
+    // `aaa; a|b` has the same length as `a|b&cccc`, but stops before `&`.
+    for expression in ["a|b&cccc", "(a|b)&cccc"] {
+        let provenance = allow(&alloc::format!(
+            "a := input.a\nb := input.b\ncccc := input.cccc\naaa := input.aaa\n  aaa; {expression}\n"
+        ))?;
+        let sites: Vec<_> = provenance
+            .sites()
+            .iter()
+            .map(|site| (site.text.as_str(), at(site)))
+            .collect();
+        assert_eq!(
+            sites,
+            vec![
+                ("aaa", Some(("p.rego", 9, 3))),
+                (expression, Some(("p.rego", 9, 8))),
+            ],
+            "{expression}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
     let provenance = allow(
         "  input.s == set()\n  some {\"a\": 1, \"b\": x} in input.items\n  some y in sort (input.ys)\n  y == x\n",
@@ -1159,6 +1839,133 @@ fn keyed_membership_is_not_reported_as_negation() -> anyhow::Result<()> {
     assert_eq!(site.operator, Some(Operator::In));
     assert_eq!(site.left_path.as_deref(), Some("input.subject"));
     assert_eq!(site.right_path.as_deref(), Some("data.roles"));
+    Ok(())
+}
+
+#[test]
+fn comparisons_with_aliased_results_are_truthiness_checks() -> anyhow::Result<()> {
+    for (symbol, operator) in [
+        ("==", Operator::Eq),
+        ("!=", Operator::Ne),
+        ("<", Operator::Lt),
+        ("<=", Operator::Le),
+        (">", Operator::Gt),
+        (">=", Operator::Ge),
+        ("in", Operator::In),
+    ] {
+        let source =
+            alloc::format!("package test\nallow if {{\n  input.left {symbol} input.right\n}}\n");
+        let program = compile(&[("p.rego", &source)], &["data.test.allow"])?;
+        let site = Provenance::new(&program)
+            .sites()
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{symbol}: check was not decoded"))?;
+        let kind = if operator == Operator::In {
+            ConditionKind::Membership
+        } else {
+            ConditionKind::Comparison
+        };
+        assert_eq!((site.kind, site.operator), (kind, Some(operator)));
+        assert_eq!(site.left_path.as_deref(), Some("input.left"));
+        assert_eq!(site.right_path.as_deref(), Some("input.right"));
+        let writer_pc = site
+            .pc
+            .checked_sub(1)
+            .ok_or_else(|| anyhow::anyhow!("{symbol}: check starts at pc 0"))?;
+        let (dest, left, right) = match program.instructions.get(writer_pc).copied() {
+            Some(Instruction::Eq { dest, left, right })
+            | Some(Instruction::Ne { dest, left, right })
+            | Some(Instruction::Lt { dest, left, right })
+            | Some(Instruction::Le { dest, left, right })
+            | Some(Instruction::Gt { dest, left, right })
+            | Some(Instruction::Ge { dest, left, right }) => (dest, left, right),
+            Some(Instruction::Contains {
+                dest,
+                collection,
+                value,
+            }) => (dest, value, collection),
+            _ => anyhow::bail!("{symbol}: unexpected comparison lowering"),
+        };
+        assert!(dest != left && dest != right && left != right);
+        // Operand-to-operand aliasing is safe; overwriting either operand is not.
+        for (lhs, rhs, overwritten, left_path, right_path) in [
+            (left, right, false, Some("input.left"), Some("input.right")),
+            (left, left, false, Some("input.left"), Some("input.left")),
+            (
+                right,
+                right,
+                false,
+                Some("input.right"),
+                Some("input.right"),
+            ),
+            (dest, right, true, None, None),
+            (left, dest, true, None, None),
+            (dest, dest, true, None, None),
+        ] {
+            let mut altered = (*program).clone();
+            let slot = altered
+                .instructions
+                .get_mut(writer_pc)
+                .ok_or_else(|| anyhow::anyhow!("{symbol}: comparison instruction missing"))?;
+            *slot = match operator {
+                Operator::Eq => Instruction::Eq {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::Ne => Instruction::Ne {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::Lt => Instruction::Lt {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::Le => Instruction::Le {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::Gt => Instruction::Gt {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::Ge => Instruction::Ge {
+                    dest,
+                    left: lhs,
+                    right: rhs,
+                },
+                Operator::In => Instruction::Contains {
+                    dest,
+                    collection: rhs,
+                    value: lhs,
+                },
+            };
+            let provenance = Provenance::new(&altered);
+            let actual = provenance
+                .site_at(site.pc)
+                .ok_or_else(|| anyhow::anyhow!("{symbol}: altered check was not decoded"))?;
+            let expected = if overwritten {
+                (ConditionKind::Truthiness, None, None, None)
+            } else {
+                (kind, Some(operator), left_path, right_path)
+            };
+            assert_eq!(
+                (
+                    actual.kind,
+                    actual.operator,
+                    actual.left_path.as_deref(),
+                    actual.right_path.as_deref(),
+                ),
+                expected,
+                "{symbol}: dest={dest}, left={lhs}, right={rhs}"
+            );
+        }
+    }
     Ok(())
 }
 

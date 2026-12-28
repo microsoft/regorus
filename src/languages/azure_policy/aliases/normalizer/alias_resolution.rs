@@ -7,7 +7,6 @@
 use crate::Rc;
 use crate::Value;
 
-use super::super::obj_map::remove_element_field;
 use super::super::obj_map::{
     collision_safe_key, is_root_field_collision, obj_contains, obj_insert, obj_insert_rc,
     obj_remove, set_nested_lowercased, ObjMap,
@@ -45,7 +44,9 @@ pub fn apply_alias_entries(
         let value = navigate_arm_path_segments(raw, segments);
 
         if let Some(value) = value {
-            let value = normalize_value(&value, &entry.short_name, None);
+            // Flatten nested sub-resource arrays too (e.g. `x.y` under plain `x`);
+            // otherwise this overwrites what `merge_properties` flattened.
+            let value = normalize_value(&value, &entry.short_name, Some(sub_resource_set));
 
             if is_root_field_collision(&entry.short_name, &entry.default_path) {
                 let target = collision_safe_key(&entry.short_name);
@@ -68,16 +69,28 @@ pub fn apply_alias_entries(
     });
 
     for remap in &agg.element_remaps {
+        // Moves the value, so the stale ARM source key does not survive to
+        // produce a duplicate during casing restoration.
         apply_element_remap_precomputed(result, remap);
-        // Remove the original ARM field so the normalized output only has the
-        // alias short name.  Without this, the stale source key survives and
-        // casing restoration during denormalization can produce a duplicate.
-        remove_element_field(result, &remap.array_chain, &remap.source_field);
     }
 
     for (source_lc, target_lc) in &agg.array_renames_normalize {
         if !obj_contains(result, target_lc.as_str()) {
             if let Some(val) = obj_remove(result, source_lc.as_str()) {
+                // A plain alias the loop above did not resolve (for example,
+                // its ARM key has different casing) gets its value here.
+                // Flatten it the same way, since the denormalizer re-wraps
+                // where the alias writes.
+                let is_plain_alias = entries.get(target_lc.as_str()).is_some_and(|entry| {
+                    !entry.is_wildcard
+                        && !sub_resource_set.contains(target_lc.as_str())
+                        && !is_root_field_collision(&entry.short_name, &entry.default_path)
+                });
+                let val = if is_plain_alias {
+                    normalize_value(&val, target_lc, Some(sub_resource_set))
+                } else {
+                    val
+                };
                 obj_insert(result, target_lc, val);
             }
         }

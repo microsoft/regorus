@@ -74,6 +74,18 @@ impl RegoVM {
         Ok(())
     }
 
+    fn ensure_object_at(target: &mut Value, path: &[Value]) -> Result<()> {
+        let mut node = target;
+        for key in path {
+            // Base data that is not an object wins over a package without rules.
+            let Value::Object(ref mut map) = *node else {
+                return Ok(());
+            };
+            node = crate::Rc::make_mut(map).get_or_insert_with(key.clone(), Value::new_object);
+        }
+        Ok(())
+    }
+
     fn traverse_rule_tree_subobject(
         &mut self,
         rule_tree_node: &Value,
@@ -127,6 +139,18 @@ impl RegoVM {
                             let rule_result = if let Some(cached) = cached_result {
                                 self.cache_hits =
                                     self.checked_add_one(self.cache_hits, "cache hits counter")?;
+                                #[cfg(feature = "explanations")]
+                                if self.explain_enabled() {
+                                    let rule_index_u16 =
+                                        u16::try_from(rule_index).map_err(|_| {
+                                            VmError::InvalidRuleIndex {
+                                                rule_index: Value::Number(rule_idx.clone()).into(),
+                                                pc: self.pc,
+                                            }
+                                        })?;
+                                    self.explain_reuse_call(rule_index_u16);
+                                    self.execution_timer_tick(1)?;
+                                }
                                 cached
                             } else {
                                 let temp_reg =
@@ -145,6 +169,10 @@ impl RegoVM {
                                     }
                                 })?;
                                 self.execute_call_rule_common(temp_reg, rule_index_u16, None)?;
+                                #[cfg(feature = "explanations")]
+                                if self.explain_enabled() {
+                                    self.execution_timer_tick(1)?;
+                                }
                                 let register_count = self.registers.len();
                                 let result = self.registers.pop().ok_or(
                                     VmError::RegisterIndexOutOfBounds {
@@ -173,7 +201,14 @@ impl RegoVM {
                                 result
                             };
 
-                            Self::set_nested_value(result_subobject, &relative_path, rule_result)?;
+                            // An undefined rule contributes no key to its package's document.
+                            if rule_result != Value::Undefined {
+                                Self::set_nested_value(
+                                    result_subobject,
+                                    &relative_path,
+                                    rule_result,
+                                )?;
+                            }
                         } else {
                             return Err(VmError::InvalidRuleIndex {
                                 rule_index: Value::Number(rule_idx.clone()).into(),
@@ -182,6 +217,8 @@ impl RegoVM {
                         }
                     }
                     Value::Object(ref obj) => {
+                        // Subpackages are present even when all their rules are undefined.
+                        Self::ensure_object_at(result_subobject, &relative_path)?;
                         pending.push(Action::Children(obj.iter()));
                     }
                     _ => {}
