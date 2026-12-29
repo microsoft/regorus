@@ -1,0 +1,130 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# `some .. in` over a value that is not a collection has no solutions.
+cases:
+  - note: every_kind_of_value
+    input: {"values": [null, true, 5, 1.5, "abc", [7], {"k": 8}]}
+    modules:
+      - |
+        package test
+        p contains [i, x] if { some i, v in input.values; some x in v }
+    query: data.test.p
+    want_result: {set!: [[5, 7], [6, 8]]}
+
+  - note: key_and_value
+    input: {"v": "abc"}
+    modules:
+      - |
+        package test
+        p contains [k, x] if some k, x in input.v
+    query: data.test.p
+    want_result: {set!: []}
+
+  - note: set
+    input: {}
+    modules:
+      - |
+        package test
+        values := {"a": {1}, "b": 1}
+        p contains [k, x] if { some k, v in values; some x in v }
+    query: data.test.p
+    want_result: {set!: [["a", 1]]}
+
+  - note: default_value
+    input: {"v": "abc"}
+    modules:
+      - |
+        package test
+        default p := "none"
+        p := x if some x in input.v
+    query: data.test.p
+    want_result: "none"
+
+  - note: else_branch
+    input: {"v": 5}
+    modules:
+      - |
+        package test
+        p := x if { some x in input.v } else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: other_rules_still_run
+    input: {"v": 5}
+    modules:
+      - |
+        package test
+        p contains x if some x in input.v
+        p contains "other"
+    query: data.test.p
+    want_result: {set!: ["other"]}
+
+  - note: comprehensions
+    input: {"v": 5}
+    modules:
+      - |
+        package test
+        p := [count([x | some x in input.v]), {x | some x in input.v}, {k: x | some k, x in input.v}]
+    query: data.test.p
+    want_result: [0, {set!: []}, {}]
+
+  - note: pattern
+    input: {"v": "abc"}
+    modules:
+      - |
+        package test
+        p := count([x | some {"a": x} in input.v])
+    query: data.test.p
+    want_result: 0
+
+  - note: function
+    input: {"vs": [5, [1, 2]]}
+    modules:
+      - |
+        package test
+        f(v) := count([x | some x in v])
+        p := [f(v) | some v in input.vs]
+    query: data.test.p
+    want_result: [0, 2]
+
+  - note: not
+    input: {"v": "a"}
+    modules:
+      - |
+        package test
+        p if not q
+        q if { some x in input.v; x == "a" }
+    query: data.test.p
+    want_result: true
+
+  - note: inside_every
+    input: {"vs": [[1], 5]}
+    modules:
+      - |
+        package test
+        default p := false
+        p if { every v in input.vs { some x in v; x > 0 } }
+    query: data.test.p
+    want_result: false
+
+  - note: strict_mode
+    input: {"v": "abc"}
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        p := count([x | some x in input.v])
+    query: data.test.p
+    want_result: 0
+
+  - note: v0_rule
+    input: {"v": "abc"}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        import future.keywords.in
+        p[x] { some x in input.v }
+    query: data.test.p
+    want_result: {set!: []}

@@ -2278,15 +2278,6 @@ impl Interpreter {
                 bail!("internal error: missing binding plan for some..in expression");
             };
             let value = self.eval_expr(collection)?;
-            if !matches!(
-                value,
-                Value::Array(_) | Value::Set(_) | Value::Object(_) | Value::Undefined
-            ) {
-                bail!(collection.span().error(
-                    format!("`some .. in collection` expects array/set/object. Got `{value}`")
-                        .as_str()
-                ));
-            }
             Ok(StatementLoop {
                 position: self.statement_position(tail)?,
                 cursor: statement_cursor(value, &mut || {
