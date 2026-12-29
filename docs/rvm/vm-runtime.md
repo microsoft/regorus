@@ -37,7 +37,7 @@ fields to responsibilities.
 | `next_execution_mode`                 | Mode selected for the next initial execution.                | `machine.rs` |
 | memory-budget usage scalar            | Per-VM requested-byte total retained across suspendable segments. | `machine.rs`, allocator shim |
 | `frame_pc_overridden`                 | Tracks manual PC updates inside frames.                     | `execution.rs`, `loops.rs`, `comprehension.rs` |
-| `strict_builtin_errors`               | Configures builtin failure handling (error vs `undefined`).  | `machine.rs`, `arithmetic.rs`, `dispatch.rs` |
+| `strict_builtin_errors`               | Configures builtin failure handling (error vs `undefined`).  | `machine.rs`, `arithmetic.rs`, `functions.rs` |
 
 ### Key methods
 
@@ -125,7 +125,7 @@ a hard interruption guarantee: builtins and other internal VM comparisons
 are not wired to these checks, and interpreter comparisons do not gain timer
 checks here.
 
-Strict comparison and shared builtin argument diagnostics report structural
+Shared builtin argument diagnostics report structural
 summaries such as `Array(len=1)` or `String(bytes=4096)`, without rendering the
 contents. Public Value Debug and successful JSON output are unchanged.
 Display, `to_json_str`, `to_json_str_compact`, `QueryResults::to_json_str`, and
@@ -326,8 +326,9 @@ flow hinges on the `InstructionOutcome` enum:
   return) to exit to the owning frame without returning a value.
 - `Suspend { reason }`: used exclusively in suspendable mode.
 
-Arithmetic and comparison opcodes live in `arithmetic.rs`, honouring
-`strict_builtin_errors` when operand types differ. Collection, loop, and
+Arithmetic opcodes live in `arithmetic.rs`. With `strict_builtin_errors`,
+division and modulo by zero are errors instead of `undefined`. `<`, `<=`, `>` and `>=` order values of
+different types by type and never report a type error. Collection, loop, and
 virtual-data operations share helpers that convert `Value` variants with runtime
 type checking. Errors become `VmError` variants to ensure consistent reporting.
 `Halt` returns the value stored in register 0, allowing bytecode to terminate

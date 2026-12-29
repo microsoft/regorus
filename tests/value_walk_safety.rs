@@ -359,7 +359,7 @@ fn vm_walks() {
             assert_eq!(vm.execute().unwrap(), Value::Bool(true));
         }
 
-        vm.load_program(program(Instruction::Lt {
+        vm.load_program(program(Instruction::Div {
             dest: 2,
             left: 0,
             right: 1,
@@ -369,10 +369,10 @@ fn vm_walks() {
         vm.set_strict_builtin_errors(true);
         vm.set_execution_timer_config(None);
         let error = vm.execute().unwrap_err().to_string();
-        assert!(error.contains("left=Array(len=1), right=Number"), "{error}");
+        assert!(error.contains("Array(len=1)"), "{error}");
         assert!(error.len() < 256);
-        vm.set_input(Value::from(0));
-        assert_eq!(vm.execute().unwrap(), Value::Bool(true));
+        vm.set_input(Value::from(2));
+        assert_eq!(vm.execute().unwrap(), Value::from(2));
 
         let mut echo = Program::new();
         echo.instructions = vec![

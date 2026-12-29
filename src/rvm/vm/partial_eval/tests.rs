@@ -518,7 +518,7 @@ fn other_errors_after_a_read_are_unsupported() -> anyhow::Result<()> {
     program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
     program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
     program.add_instruction(
-        Instruction::Lt {
+        Instruction::Div {
             dest: 0,
             left: 0,
             right: 1,
@@ -546,7 +546,7 @@ fn other_errors_after_a_read_are_unsupported() -> anyhow::Result<()> {
         assert!(
             matches!(
                 result,
-                Err(ExplainError::Vm(VmError::ArithmeticError { .. }))
+                Err(ExplainError::Vm(VmError::InvalidDivision { .. }))
             ),
             "{unknowns:?}: {result:?}"
         );

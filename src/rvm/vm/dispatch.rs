@@ -5,7 +5,6 @@ use crate::rvm::instructions::{GuardMode, Instruction, LiteralOrRegister};
 use crate::rvm::program::Program;
 use crate::value::Value;
 use alloc::vec::Vec;
-use core::mem;
 
 use super::errors::{Result, VmError};
 use super::execution_model::{ExecutionMode, SuspendReason};
@@ -244,27 +243,6 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    let error = VmError::ArithmeticError {
-                        message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={}, right={})",
-                            a.summary(), b.summary()
-                        ),
-                        pc: self.pc,
-                    };
-                    #[cfg(feature = "explanations")]
-                    if self.explain_enabled() {
-                        self.explain_comparison_error(
-                            program,
-                            crate::explain::Operator::Lt,
-                            dest,
-                            left,
-                            right,
-                        );
-                    }
-                    return Err(error);
-                }
-
                 let result = self.compare_registers(left, right, false)?.is_lt();
                 self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
@@ -276,27 +254,6 @@ impl RegoVM {
                 if a == &Value::Undefined || b == &Value::Undefined {
                     self.set_register(dest, Value::Undefined)?;
                     return Ok(InstructionOutcome::Continue);
-                }
-
-                if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    let error = VmError::ArithmeticError {
-                        message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={}, right={})",
-                            a.summary(), b.summary()
-                        ),
-                        pc: self.pc,
-                    };
-                    #[cfg(feature = "explanations")]
-                    if self.explain_enabled() {
-                        self.explain_comparison_error(
-                            program,
-                            crate::explain::Operator::Le,
-                            dest,
-                            left,
-                            right,
-                        );
-                    }
-                    return Err(error);
                 }
 
                 let result = self.compare_registers(left, right, false)?.is_le();
@@ -312,27 +269,6 @@ impl RegoVM {
                     return Ok(InstructionOutcome::Continue);
                 }
 
-                if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    let error = VmError::ArithmeticError {
-                        message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={}, right={})",
-                            a.summary(), b.summary()
-                        ),
-                        pc: self.pc,
-                    };
-                    #[cfg(feature = "explanations")]
-                    if self.explain_enabled() {
-                        self.explain_comparison_error(
-                            program,
-                            crate::explain::Operator::Gt,
-                            dest,
-                            left,
-                            right,
-                        );
-                    }
-                    return Err(error);
-                }
-
                 let result = self.compare_registers(left, right, false)?.is_gt();
                 self.set_register(dest, Value::Bool(result))?;
                 Ok(InstructionOutcome::Continue)
@@ -344,27 +280,6 @@ impl RegoVM {
                 if a == &Value::Undefined || b == &Value::Undefined {
                     self.set_register(dest, Value::Undefined)?;
                     return Ok(InstructionOutcome::Continue);
-                }
-
-                if self.strict_builtin_errors && mem::discriminant(a) != mem::discriminant(b) {
-                    let error = VmError::ArithmeticError {
-                        message: alloc::format!(
-                            "#undefined: cannot compare values of different types (left={}, right={})",
-                            a.summary(), b.summary()
-                        ),
-                        pc: self.pc,
-                    };
-                    #[cfg(feature = "explanations")]
-                    if self.explain_enabled() {
-                        self.explain_comparison_error(
-                            program,
-                            crate::explain::Operator::Ge,
-                            dest,
-                            left,
-                            right,
-                        );
-                    }
-                    return Err(error);
                 }
 
                 let result = self.compare_registers(left, right, false)?.is_ge();

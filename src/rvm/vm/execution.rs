@@ -941,7 +941,7 @@ mod tests {
         program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
         program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
         program.add_instruction(
-            Instruction::Lt {
+            Instruction::Div {
                 dest: 2,
                 left: 0,
                 right: 1,
@@ -956,7 +956,7 @@ mod tests {
         let result = vm.execute();
         assert!(matches!(
             result,
-            Err(VmError::ArithmeticError { pc: 2, .. })
+            Err(VmError::InvalidDivision { pc: 2, .. })
         ));
         assert_eq!(vm.executed_instructions, 3);
     }
