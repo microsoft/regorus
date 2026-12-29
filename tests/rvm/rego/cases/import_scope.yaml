@@ -1,0 +1,155 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# An import binds its alias only in its own module. In another module of the package
+# the same name is a variable.
+cases:
+  - note: complete_rule
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p := y if { y := k; k = 1 }
+    query: data.test.p
+    want_result: 1
+
+  - note: partial_set
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p contains y if { y := k + 1; k = [1, 2][_] }
+    query: data.test.p
+    want_result: {set!: [2, 3]}
+
+  - note: partial_object
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p[k] := y if { y := k * 10; k = [1, 2][_] }
+    query: data.test.p
+    want_result: {1: 10, 2: 20}
+
+  - note: function
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        f(n) := y if { y := k + n; k = 1 }
+        p := f(1)
+    query: data.test.p
+    want_result: 2
+
+  - note: comprehension
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p := [y | y := k + 1; k = [1, 2][_]]
+    query: data.test.p
+    want_result: [2, 3]
+
+  - note: some_declaration
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p := y if { some k; y := k + 1; k = 1 }
+    query: data.test.p
+    want_result: 2
+
+  - note: every
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p if { every v in [1, 2] { w := k; k = v; w > 0 } }
+    query: data.test.p
+    want_result: true
+
+  - note: import_without_an_alias
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        import data.x
+        r := x
+      - |
+        package test
+        p := y if { y := x; x = 1 }
+    query: data.test.p
+    want_result: 1
+
+  - note: importing_module_reads_the_import
+    data: {"x": 5}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p := [q, k] if k = 1
+    query: data.test.p
+    want_result: [5, 1]
+
+  - note: two_modules_import_the_same_alias
+    data: {"x": 5, "y": 6}
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        import data.y as k
+        p := [q, k]
+    query: data.test.p
+    want_result: [5, 6]
+
+  - note: v0_rule
+    data: {"x": 5}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        import data.x as k
+        q := k
+      - |
+        package test
+        p = y { y := k; k = 1 }
+    query: data.test.p
+    want_result: 1

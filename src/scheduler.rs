@@ -335,13 +335,6 @@ impl Analyzer {
                 };
                 scope.unscoped.insert(var);
             }
-
-            for import in &m.imports {
-                // Ensure default alias imports (e.g. import data.pkg.mod) are visible to this scope.
-                if let Some(alias_span) = import_alias_span(import) {
-                    scope.unscoped.insert(alias_span.source_str());
-                }
-            }
         }
 
         Ok(())
@@ -349,12 +342,18 @@ impl Analyzer {
 
     fn analyze_module(&mut self, m: &Module) -> Result<()> {
         let path = get_path_string(&m.package.refr, Some("data"))?;
-        let scope = match self.packages.get(&path) {
-            Some(s) => s,
+        let mut scope = match self.packages.get(&path) {
+            Some(s) => s.clone(),
             _ => bail!("internal error: package scope missing"),
         };
+        // Imports, also those without an alias, bind only in the module that declares them.
+        for import in &m.imports {
+            if let Some(alias_span) = import_alias_span(import) {
+                scope.unscoped.insert(alias_span.source_str());
+            }
+        }
         self.current_module_path = path;
-        self.scopes.push(scope.clone());
+        self.scopes.push(scope);
         for r in &m.policy {
             self.analyze_rule(r)?;
         }
