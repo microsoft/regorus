@@ -138,13 +138,14 @@ struct StatementLoop<'a> {
     key_plan: Option<DestructuringPlan>,
     value_plan: Option<DestructuringPlan>,
     // Hoisted loops introduce a scope and a cached expression value. Some-in
-    // instead backtracks in its existing scope and keeps WITH active over its
-    // continuation. Keep these lifetimes distinct.
+    // instead backtracks in its existing scope. Keep these lifetimes distinct.
     target: Option<ExprRef>,
     previous_loop_value: Option<Value>,
     saved_scope: Option<Scope>,
     query_result: Option<QueryResult>,
-    saved_state: Option<State>,
+    // The state with the WITH modifiers of a some-in statement. It is active only
+    // while the patterns are matched, not for the statements that follow.
+    with_state: Option<State>,
     started: bool,
     success: bool,
 }
@@ -1561,6 +1562,18 @@ impl Interpreter {
         }
     }
 
+    fn replace_state(&mut self, state: State) -> State {
+        (
+            core::mem::replace(&mut self.with_document, state.0),
+            core::mem::replace(&mut self.input, state.1),
+            core::mem::replace(&mut self.data, state.2),
+            core::mem::replace(&mut self.processed, state.3),
+            core::mem::replace(&mut self.processed_paths, state.4),
+            core::mem::replace(&mut self.with_functions, state.5),
+            core::mem::replace(&mut self.rule_values, state.6),
+        )
+    }
+
     fn restore_state(&mut self, saved_state: Option<State>) -> Result<()> {
         if let Some(s) = saved_state {
             (
@@ -1753,23 +1766,37 @@ impl Interpreter {
             if let Some(target) = &frame.target {
                 self.set_loop_var_value(target, value.clone())?;
             }
-            let key_matches = match &frame.key_plan {
-                Some(plan) => self.execute_destructuring_plan(plan, &key)? == Value::Bool(true),
-                None => true,
+            let matches = match frame.with_state.take() {
+                Some(with_state) => {
+                    let state = self.replace_state(with_state);
+                    let matches = self.match_statement_iteration(frame, &key, &value);
+                    frame.with_state = Some(self.replace_state(state));
+                    matches?
+                }
+                None => self.match_statement_iteration(frame, &key, &value)?,
             };
-            let value_matches = key_matches
-                && match &frame.value_plan {
-                    Some(plan) => {
-                        self.execute_destructuring_plan(plan, &value)? == Value::Bool(true)
-                    }
-                    None => true,
-                };
-            if value_matches {
+            if matches {
                 frame.started = true;
                 return Ok(true);
             }
             self.reset_statement_iteration(frame)?;
         }
+    }
+
+    fn match_statement_iteration(
+        &mut self,
+        frame: &StatementLoop<'_>,
+        key: &Value,
+        value: &Value,
+    ) -> Result<bool> {
+        for (plan, item) in [(&frame.key_plan, key), (&frame.value_plan, value)] {
+            if let Some(plan) = plan {
+                if self.execute_destructuring_plan(plan, item)? != Value::Bool(true) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn finish_statement_loop(&mut self, frame: StatementLoop<'_>) -> Result<()> {
@@ -1791,11 +1818,7 @@ impl Interpreter {
         } else {
             Ok(())
         };
-        let state_result = self.restore_state(frame.saved_state);
-        merge_statement_cleanup(
-            merge_statement_cleanup(scope_result, cache_result),
-            state_result,
-        )
+        merge_statement_cleanup(scope_result, cache_result)
     }
 
     fn finish_statement_loops(
@@ -2299,14 +2322,16 @@ impl Interpreter {
                 previous_loop_value: None,
                 saved_scope,
                 query_result: None,
-                saved_state: None,
+                with_state: None,
                 started: false,
                 success: false,
             })
         })();
         match result {
             Ok(mut frame) => {
-                frame.saved_state = saved_state;
+                if let Some(state) = saved_state {
+                    frame.with_state = Some(self.replace_state(state));
+                }
                 Ok(Some(frame))
             }
             Err(error) => {
@@ -2415,7 +2440,7 @@ impl Interpreter {
                             previous_loop_value,
                             saved_scope: None,
                             query_result,
-                            saved_state: None,
+                            with_state: None,
                             started: false,
                             success: false,
                         });
@@ -5185,11 +5210,11 @@ mod continuation_tests {
         Scope, StatementLoop, StatementPosition,
     };
     use crate::{LimitError, Rc, Value};
-    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::format;
     use anyhow::{anyhow, ensure, Result};
 
-    fn missing_scope_frame(input: bool) -> StatementLoop<'static> {
+    // A some-in frame restores its scope in place; the frame of a hoisted loop pops it.
+    fn missing_scope_frame(saved_scope: Option<Scope>) -> StatementLoop<'static> {
         StatementLoop {
             position: StatementPosition {
                 stmts: &[],
@@ -5201,17 +5226,9 @@ mod continuation_tests {
             value_plan: None,
             target: None,
             previous_loop_value: None,
-            saved_scope: Some(Scope::new()),
+            saved_scope,
             query_result: None,
-            saved_state: Some((
-                Value::new_object(),
-                input.into(),
-                Value::new_object(),
-                BTreeSet::new(),
-                Value::new_object(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-            )),
+            with_state: None,
             started: true,
             success: false,
         }
@@ -5223,7 +5240,10 @@ mod continuation_tests {
         interpreter.scopes.clear();
         let error = interpreter
             .finish_statement_loops(
-                alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
+                alloc::vec![
+                    missing_scope_frame(None),
+                    missing_scope_frame(Some(Scope::new()))
+                ],
                 Err(NativeEvaluationDepthExceeded { limit: 64 }.into()),
             )
             .err()
@@ -5232,19 +5252,22 @@ mod continuation_tests {
             .downcast_ref::<NativeEvaluationDepthExceeded>()
             .is_some());
         ensure!(format!("{error:#}").contains("no active scope"));
-        ensure!(interpreter.input == Value::Bool(false));
+        ensure!(format!("{error:#}").contains("no statement loop scope to restore"));
 
         // An independent cleanup failure is still an error on a successful
-        // evaluation path, and must not prevent the outer WITH restoration.
+        // evaluation path, and must not prevent the cleanup of the outer frame.
         let cleanup_error = interpreter
             .finish_statement_loops(
-                alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
+                alloc::vec![
+                    missing_scope_frame(None),
+                    missing_scope_frame(Some(Scope::new()))
+                ],
                 Ok(true),
             )
             .err()
             .ok_or_else(|| anyhow!("successful evaluation must not hide cleanup failures"))?;
         ensure!(format!("{cleanup_error:#}").contains("no active scope"));
-        ensure!(interpreter.input == Value::Bool(false));
+        ensure!(format!("{cleanup_error:#}").contains("no statement loop scope to restore"));
         Ok(())
     }
 
