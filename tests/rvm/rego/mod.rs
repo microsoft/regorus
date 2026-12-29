@@ -27,6 +27,7 @@ mod rule_conflict_differential;
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct TestCase {
     pub data: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_input")]
     pub input: Option<ValueOrVec>,
     pub modules: Vec<String>,
     pub note: String,
@@ -60,6 +61,14 @@ fn default_strict() -> bool {
     true
 }
 
+/// Keeps `input: null` apart from a case without input.
+fn deserialize_input<'de, D>(deserializer: D) -> Result<Option<ValueOrVec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ValueOrVec::deserialize(deserializer).map(Some)
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct YamlTest {
     pub cases: Vec<TestCase>,
@@ -87,7 +96,25 @@ struct RvmExecutionOptions {
     host_await_responses_run_to_completion: Option<Vec<(Value, Vec<Value>)>>,
     host_await_responses_suspendable: Option<HostAwaitResponseMap>,
     host_await_builtins: Option<Vec<(String, usize)>>,
+    /// The YAML case to also run in the other execution mode, if any.
+    compare_modes: Option<CaseId>,
 }
+
+#[derive(Debug, Clone)]
+struct CaseId {
+    file: String,
+    note: String,
+}
+
+/// Cases whose result still depends on the execution mode: (file, note).
+/// Remove an entry once the two modes agree.
+const KNOWN_MODE_DIFFERENCES: &[(&str, &str)] = &[
+    // Suspendable mode fails the query on an error inside a comprehension.
+    (
+        "rule_body_isolation.yaml",
+        "error_in_comprehension_does_not_affect_later_bodies",
+    ),
+];
 
 impl Default for RvmExecutionOptions {
     fn default() -> Self {
@@ -97,6 +124,7 @@ impl Default for RvmExecutionOptions {
             host_await_responses_run_to_completion: None,
             host_await_responses_suspendable: None,
             host_await_builtins: None,
+            compare_modes: None,
         }
     }
 }
@@ -187,7 +215,66 @@ fn build_execution_options(case: &TestCase) -> anyhow::Result<RvmExecutionOption
         host_await_responses_run_to_completion: rtc_responses,
         host_await_responses_suspendable: suspendable_responses,
         host_await_builtins: ha_builtins,
+        compare_modes: None,
     })
+}
+
+impl TestCase {
+    /// Host-await cases set up responses for one mode, and the native depth cases expect
+    /// each mode to count depth differently.
+    fn runs_in_both_modes(&self, file_name: &str) -> bool {
+        file_name != "native_depth.yaml"
+            && self.host_await_responses.is_none()
+            && self.host_await_responses_run_to_completion.is_none()
+            && self.host_await_responses_suspendable.is_none()
+            && self.host_await_builtins.is_none()
+    }
+}
+
+fn known_mode_differences(file: &str) -> impl Iterator<Item = &'static str> + '_ {
+    KNOWN_MODE_DIFFERENCES
+        .iter()
+        .filter(move |(known_file, _)| *known_file == file)
+        .map(|(_, note)| *note)
+}
+
+fn check_other_mode(
+    case: &CaseId,
+    program: &Arc<Program>,
+    entry_points: &[&str],
+    data: &Value,
+    input: &Value,
+    execution_options: &RvmExecutionOptions,
+    result: &anyhow::Result<Vec<Value>>,
+) {
+    let mode = execution_options.execution_mode;
+    let other_mode = match mode {
+        ExecutionMode::RunToCompletion => ExecutionMode::Suspendable,
+        ExecutionMode::Suspendable => ExecutionMode::RunToCompletion,
+    };
+    let other_options = RvmExecutionOptions {
+        execution_mode: other_mode,
+        ..execution_options.clone()
+    };
+    let other = run_program(program, entry_points, data, input, &other_options);
+    let agree = match (result, &other) {
+        (Ok(result), Ok(other)) => result == other,
+        (Err(_), Err(_)) => true,
+        _ => false,
+    };
+    let known = known_mode_differences(&case.file).any(|note| note == case.note);
+    assert!(
+        agree || known,
+        "case '{}' in {} depends on the execution mode:\n{mode:?}: {result:?}\n{other_mode:?}: {other:?}",
+        case.note,
+        case.file
+    );
+    assert!(
+        !agree || !known,
+        "case '{}' in {} now agrees in both modes; remove it from KNOWN_MODE_DIFFERENCES",
+        case.note,
+        case.file
+    );
 }
 
 fn dump_rvm_listing(case_note: &str, listing: &Option<String>) {
@@ -304,11 +391,36 @@ fn compile_and_run_rvm_with_all_entry_points(
 
     *listing_out = Some(render_program_listing(program.as_ref()));
 
+    let result = run_program(&program, entry_points, data, input, execution_options);
+    if let Some(case) = &execution_options.compare_modes {
+        check_other_mode(
+            case,
+            &program,
+            entry_points,
+            data,
+            input,
+            execution_options,
+            &result,
+        );
+    }
+    result
+}
+
+fn run_program(
+    program: &Arc<Program>,
+    entry_points: &[&str],
+    data: &Value,
+    input: &Value,
+    execution_options: &RvmExecutionOptions,
+) -> anyhow::Result<Vec<Value>> {
     let mut vm = RegoVM::new();
     vm.set_strict_builtin_errors(execution_options.strict_builtin_errors);
-    vm.load_program(program);
+    vm.load_program(program.clone());
     vm.set_data(data.clone())?;
-    vm.set_input(input.clone());
+    // Cases without input test a VM whose input was never set.
+    if *input != Value::Undefined {
+        vm.set_input(input.clone());
+    }
     // Recording must not change any result.
     #[cfg(feature = "explanations")]
     vm.set_explanation_recorder(Box::new(IgnoreEvents));
@@ -415,6 +527,19 @@ fn yaml_test_impl(file: &str) -> Result<()> {
         println!("🔍 Test case filter active: '{filter}'");
     }
 
+    let file_name = std::path::Path::new(file)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for note in known_mode_differences(&file_name) {
+        anyhow::ensure!(
+            test.cases.iter().any(|case| case.note == note
+                && case.skip != Some(true)
+                && case.runs_in_both_modes(&file_name)),
+            "KNOWN_MODE_DIFFERENCES names '{note}', which {file_name} does not run in both modes"
+        );
+    }
+
     let mut executed_count = 0usize;
     let mut skipped_count = 0usize;
 
@@ -453,7 +578,7 @@ fn yaml_test_impl(file: &str) -> Result<()> {
                 ValueOrVec::Single(v) => v,
                 ValueOrVec::Many(_) => Value::Null,
             })
-            .unwrap_or(Value::Null);
+            .unwrap_or(Value::Undefined);
 
         if case.input.is_some() {
             engine.set_input(input_value.clone());
@@ -468,7 +593,7 @@ fn yaml_test_impl(file: &str) -> Result<()> {
             Some(engine.eval_rule(case.query.clone()))
         };
 
-        let execution_options = match build_execution_options(&case) {
+        let mut execution_options = match build_execution_options(&case) {
             Ok(options) => options,
             Err(options_error) => {
                 // A malformed host-await fixture (e.g. an `args:` expectation on
@@ -496,6 +621,13 @@ fn yaml_test_impl(file: &str) -> Result<()> {
                 return Err(options_error);
             }
         };
+        // Miri is too slow to run every case twice.
+        if !cfg!(miri) && case.runs_in_both_modes(&file_name) {
+            execution_options.compare_modes = Some(CaseId {
+                file: file_name.clone(),
+                note: case.note.clone(),
+            });
+        }
 
         if let Err(compilation_error) = &compilation_result {
             if let (None, Some(expected_error)) = (&case.want_result, &case.want_error) {
@@ -1485,6 +1617,14 @@ fn keyed_membership_loaded_artifacts_preserve_pairs() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn known_mode_differences_name_existing_files() {
+    for (file, _) in KNOWN_MODE_DIFFERENCES {
+        let path = std::path::Path::new("tests/rvm/rego/cases").join(file);
+        assert!(path.exists(), "{} does not exist", path.display());
+    }
 }
 
 #[test_resources("tests/rvm/rego/cases/*.yaml")]

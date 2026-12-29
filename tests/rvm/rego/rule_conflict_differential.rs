@@ -640,12 +640,9 @@ fn cases() -> Vec<Case> {
                 "",
                 "data.query.parent",
                 BOTH,
-                // Known RVM divergence: the RVM reads `data.test.p` as the value
-                // of `p.q` (see the next case) and currently names the parent
-                // rule `data.test.p` in the error. Only the RVM reports a rule
-                // name, so the expected name is not verified against OPA; the
-                // error itself is.
-                conflict("data.test.p"),
+                // Only the RVM reports a rule name, so the expected name is not
+                // verified against OPA; the error itself is.
+                conflict("data.test.p.q"),
             )
         },
         Case {
@@ -655,11 +652,7 @@ fn cases() -> Vec<Case> {
                 "",
                 "data.query.parent",
                 ONLY_A,
-                // The RVM returns the value of `p.q` instead of `{"q": 1}`.
-                Expect::RvmDiverges {
-                    want: r#"{"q": 1}"#,
-                    rvm: "1",
-                },
+                Expect::Value(r#"{"q": 1}"#),
             )
         },
     ]

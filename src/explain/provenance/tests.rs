@@ -1208,6 +1208,16 @@ fn statements_that_start_with_brackets() -> anyhow::Result<()> {
                 None,
                 None
             ),
+            // Its type check.
+            row(
+                allow,
+                Some(0),
+                "[a, b] := input.pair",
+                Truthiness,
+                None,
+                None,
+                None
+            ),
             // The values come from the destructuring, not a reference.
             row(
                 allow,
@@ -1226,6 +1236,7 @@ fn statements_that_start_with_brackets() -> anyhow::Result<()> {
         vec![
             Some(("p.rego", 6, 3)),
             Some(("p.rego", 7, 3)),
+            Some(("p.rego", 8, 3)),
             Some(("p.rego", 8, 3)),
             Some(("p.rego", 9, 3)),
         ]
@@ -1338,6 +1349,16 @@ fn destructured_values_are_not_references() -> anyhow::Result<()> {
     assert_eq!(
         rows(&provenance),
         vec![
+            // The type check of the pattern.
+            row(
+                allow,
+                Some(0),
+                "{\"role\": role} := input.user",
+                Truthiness,
+                None,
+                None,
+                None
+            ),
             row(
                 allow,
                 Some(0),
@@ -1356,8 +1377,9 @@ fn destructured_values_are_not_references() -> anyhow::Result<()> {
                 Some("input.pairs"),
                 None
             ),
-            // The length and element checks of the pattern.
+            // The length, type and element checks of the pattern.
             row(allow, Some(0), "[x, 1]", Comparison, eq, None, None),
+            row(allow, Some(0), "[x, 1]", Truthiness, None, None, None),
             row(allow, Some(0), "[x, 1]", Comparison, eq, None, None),
             row(
                 allow,
@@ -1388,11 +1410,8 @@ fn destructured_values_are_not_references() -> anyhow::Result<()> {
             ),
         ]
     );
-    let columns: Vec<_> = provenance.sites().iter().skip(2).take(2).map(at).collect();
-    assert_eq!(
-        columns,
-        vec![Some(("p.rego", 7, 8)), Some(("p.rego", 7, 8))]
-    );
+    let columns: Vec<_> = provenance.sites().iter().skip(3).take(3).map(at).collect();
+    assert_eq!(columns, vec![Some(("p.rego", 7, 8)); 3]);
     Ok(())
 }
 
@@ -1797,7 +1816,8 @@ fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
         vec![
             ("input.s == set()", Some(("p.rego", 5, 3))),
             ("input.items", Some(("p.rego", 6, 28))),
-            // The check of the `"a": 1` field of the pattern.
+            // The checks of the pattern's type and its `"a": 1` field.
+            pattern,
             pattern,
             ("sort (input.ys)", Some(("p.rego", 7, 13))),
             ("y == x", Some(("p.rego", 8, 3))),

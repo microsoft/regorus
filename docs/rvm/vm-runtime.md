@@ -45,7 +45,8 @@ fields to responsibilities.
   instruction limits.
 - `load_program`: attaches a compiled `Program`, resizes registers, seeds rule
   cache and resets counters.
-- `set_data` / `set_input`: inject host documents. `set_data` runs
+- `set_data` / `set_input`: inject host documents. `input` is undefined until
+  `set_input` is called. `set_data` runs
   `Program::check_rule_data_conflicts` to guard against rule/data collisions.
 - `set_max_instructions`, `set_execution_mode`, `set_step_mode`: configure
   runtime policy. `set_max_instructions` replaces the limit without resetting
@@ -171,10 +172,12 @@ successful destruction under physical allocator exhaustion is not guaranteed.
 
 ### Interpreter statement continuations
 
-The tree-walking interpreter retains its separate native evaluation nesting
-budget of 64. Recursive expression, rule/function, nested-query, and output-loop
-evaluation remain guarded; a resource error is not undefined, a rule default,
-or a successful negation, even with non-strict builtin errors.
+The tree-walking interpreter has a separate native evaluation nesting budget
+of 64 by default. Use `Engine::set_max_native_evaluation_depth` to configure it
+per engine; raising it requires enough stack space on the evaluating thread.
+Recursive expression, rule/function, nested-query, and output-loop evaluation
+remain guarded; a resource error is not undefined, a rule default, or a
+successful negation, even with non-strict builtin errors.
 
 Sequential statement continuations, including `some .. in` and hoisted index
 or `walk` loops, use explicit heap-backed backtracking frames instead of nested
@@ -253,7 +256,8 @@ checks do not establish a universal host-stack guarantee.
   internal error. `HostAwait` therefore does not suspend here — it consumes the
   next pre-loaded response for its identifier (see `set_host_await_responses`),
   and raises `VmError::HostAwaitResponseMissing` only when no response is
-  queued for that identifier.
+  queued for that identifier. The error fails the whole query, also when the
+  call is inside a rule body.
 - Instruction budgets trigger `VmError::InstructionLimitExceeded` and switch the
   state to `ExecutionState::Error`.
 
@@ -270,6 +274,11 @@ checks do not establish a universal host-stack guarantee.
 - Suspension: `InstructionOutcome::Suspend` records a `SuspendReason` (host
   await, breakpoint, step) and stores the last result snapshot. Host code calls
   `resume(resume_value)` to continue.
+- Reading a package (`data.pkg`), or a rule by a computed name (`data.pkg[name]`),
+  runs the rules it needs to completion on the native stack. A `HostAwait` in one
+  of those rules cannot suspend and fails the query with
+  `VmError::UnsupportedSuspendInRunToCompletion`. A rule that was already
+  evaluated is not run again.
 - Completion: when `execution_stack` becomes empty the VM sets
   `ExecutionState::Completed { result }`.
 - With `allocator-memory-limits`, the VM retains a checked requested-byte

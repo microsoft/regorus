@@ -1051,3 +1051,20 @@ cases:
         args: ["alpha-beta", "beta"]
         value: false
     want_result: false
+
+  # The output argument form is only a statement, not a value.
+  - note: registered_builtin_output_argument_in_a_value
+    data: {}
+    input: {}
+    skip_interpreter: true
+    execution_mode: suspendable
+    host_await_builtins:
+      - name: lookup
+        arg_count: 1
+    modules:
+      - |
+        package demo
+        import rego.v1
+        allow if { z := lookup(1, 5); z }
+    query: data.demo.allow
+    want_error: "expects 1 input arguments, got 2"
