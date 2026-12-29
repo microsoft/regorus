@@ -1,0 +1,187 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The definitions of a function can be in several modules of a package. Each one is
+# evaluated with the imports and statements of its own module.
+cases:
+  - note: same_alias_in_two_modules
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        import data.x as v
+        f(1) := v
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package test
+        p := [r | some i in [1, 2, 3]; r := f(i)]
+    query: data.test.p
+    want_result: ["X", "Y"]
+
+  - note: modules_in_another_order
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        p := [r | some i in [1, 2, 3]; r := f(i)]
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package test
+        import data.x as v
+        f(1) := v
+    query: data.test.p
+    want_result: ["X", "Y"]
+
+  - note: alias_only_in_the_second_module
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        f(1) := "one"
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package test
+        p := [r | some i in [1, 2, 3]; r := f(i)]
+    query: data.test.p
+    want_result: ["one", "Y"]
+
+  - note: called_from_another_package
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        import data.x as v
+        f(1) := v
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package main
+        import data.test as v
+        p := [r | some i in [1, 2]; r := v.f(i)]
+    query: data.main.p
+    want_result: ["X", "Y"]
+
+  - note: comprehension_in_the_second_module
+    modules:
+      - |
+        package test
+        f(1) := [1]
+      - |
+        package test
+        f(2) := [y | y = x * 10; x = [1, 2][_]]
+      - |
+        package test
+        p := [f(1), f(2)]
+    query: data.test.p
+    want_result: [[1], [10, 20]]
+
+  # OPA rejects an import in a parameter. It is resolved in the module of the definition.
+  - note: parameter_compared_with_an_import
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        f(1, _) := "one"
+      - |
+        package test
+        import data.cfg as c
+        f(2, c.key) := "key"
+      - |
+        package test
+        p := [f(1, 0), f(2, "a"), [r | r := f(2, "b")]]
+    query: data.test.p
+    want_result: ["one", "key", []]
+
+  - note: else_in_the_second_module
+    input: {"n": 5}
+    modules:
+      - |
+        package test
+        f(1) := "one"
+      - |
+        package test
+        import input.n as n
+        f(2) := "large" if { n > 9 } else := n
+      - |
+        package test
+        p := [f(1), f(2)]
+    query: data.test.p
+    want_result: ["one", 5]
+
+  - note: function_calls_a_function_of_another_module
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        import data.x as v
+        f(1) := v
+        g(n) := [v, f(n), v]
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package test
+        p := g(2)
+    query: data.test.p
+    want_result: ["X", "Y", "X"]
+
+  - note: caller_keeps_its_imports
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        import data.x as v
+        f(1) := v
+      - |
+        package test
+        import data.y as v
+        f(2) := v
+      - |
+        package test
+        import data.cfg as v
+        p := [f(2), v.key, f(1), v.key]
+    query: data.test.p
+    want_result: ["Y", "a", "X", "a"]
+
+  - note: v0_modules
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        import data.x as v
+        f(1) = v
+      - |
+        package test
+        import data.y as v
+        f(2) = v
+      - |
+        package test
+        p = [f(1), f(2)]
+    query: data.test.p
+    want_result: ["X", "Y"]
+
+  # The second `x` is compared in the module of the definition.
+  - note: pattern_that_repeats_a_variable_in_another_package
+    modules:
+      - |
+        package lib
+        ks := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        f([x, x]) := x
+      - |
+        package test
+        p := data.lib.f([1, 1])
+    query: data.test.p
+    want_result: 1

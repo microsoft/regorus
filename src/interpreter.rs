@@ -2954,6 +2954,35 @@ impl Interpreter {
         Ok(Value::Bool(true))
     }
 
+    /// Match the values with the parameters of a function in the current module.
+    fn bind_params(
+        &mut self,
+        span: &Span,
+        params: &[ExprRef],
+        param_values: &[Value],
+    ) -> Result<bool> {
+        let module_idx = self.current_module_index;
+        for (param, value) in params.iter().zip(param_values) {
+            let Some(BindingPlan::Parameter {
+                destructuring_plan, ..
+            }) = self
+                .loop_hoisting_table(module_idx)
+                .get_expr_binding_plan(module_idx, param.as_ref().eidx())
+                .map_err(|err| anyhow!("loop hoisting table out of bounds: {err}"))?
+                .cloned()
+            else {
+                return Err(span.error(&format!(
+                    "binding plan not found for parameter {}",
+                    param.span().text()
+                )));
+            };
+            if self.execute_destructuring_plan(&destructuring_plan, value)? != Value::from(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn eval_call_impl(
         &mut self,
         span: &Span,
@@ -3018,8 +3047,8 @@ impl Interpreter {
 
         let mut extension = None;
         let empty: Vec<Ref<Rule>> = vec![];
-        let (fcns_rules, fcn_module) = match self.lookup_function_by_name(&selected_fcn_path) {
-            Some((fcns, m)) => (fcns, Some(m.clone())),
+        let fcns_rules = match self.lookup_function_by_name(&selected_fcn_path) {
+            Some((fcns, _)) => fcns,
             _ => {
                 if self
                     .compiled_policy
@@ -3031,12 +3060,12 @@ impl Interpreter {
                         .contains_key(&get_path_string(fcn, Some(&self.current_module_path))?)
                 {
                     // process default functions later.
-                    (&empty, self.module.clone())
+                    &empty
                 }
                 // Look up extension.
                 else if let Some(ext) = self.extensions.get_mut(&selected_fcn_path) {
                     extension = Some(ext);
-                    (&empty, None)
+                    &empty
                 } else if selected_fcn_path == "print" {
                     return self.eval_print(span, params, param_values);
                 }
@@ -3088,7 +3117,7 @@ impl Interpreter {
         let mut results: Vec<Value> = Vec::new();
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
-        'outer: for fcn_rule in fcns {
+        for fcn_rule in fcns {
             let (args, output_expr, bodies) = match fcn_rule.as_ref() {
                 Rule::Spec {
                     head: RuleHead::Func { args, assign, .. },
@@ -3111,6 +3140,11 @@ impl Interpreter {
                 ));
             }
 
+            // The definitions can be in several modules of the package. Match the
+            // parameters and evaluate the bodies in the module of this one.
+            let module = self.get_rule_module(&fcn_rule)?;
+            let prev_module = self.set_current_module(Some(module))?;
+
             // Back up local variables of current function and empty
             // the local variables of callee function.
             let scopes = core::mem::take(&mut self.scopes);
@@ -3119,45 +3153,12 @@ impl Interpreter {
             let args_scope = Scope::new();
             self.scopes.push(args_scope);
 
-            // Determine the module index for the callee so we can fetch binding plans
-            let callee_module_idx = fcn_module
-                .as_ref()
-                .map(|module| self.find_module_index(module))
-                .unwrap_or(self.current_module_index);
-
-            for (idx, a) in args.iter().enumerate() {
-                // Fetch the binding plan for this function parameter
-                let module_idx = callee_module_idx;
-                let expr_idx = a.as_ref().eidx();
-
-                let param_value = param_values
-                    .get(idx)
-                    .ok_or_else(|| anyhow!("internal error: missing param value"))?;
-
-                let binding_success = if let Some(BindingPlan::Parameter {
-                    destructuring_plan,
-                    ..
-                }) = self
-                    .loop_hoisting_table(module_idx)
-                    .get_expr_binding_plan(module_idx, expr_idx)
-                    .map_err(|err| anyhow!("loop hoisting table out of bounds: {err}"))?
-                    .cloned()
-                {
-                    // Execute the destructuring plan with the parameter value
-                    self.execute_destructuring_plan(&destructuring_plan, param_value)?
-                        == Value::from(true)
-                } else {
-                    // Raise error if binding plan is not found
-                    return Err(span.error(&format!(
-                        "binding plan not found for parameter {}",
-                        a.span().text()
-                    )));
-                };
-
-                if !binding_success {
-                    self.scopes = scopes;
-                    continue 'outer;
-                }
+            let args_match = self.bind_params(span, args, &param_values);
+            if !matches!(args_match, Ok(true)) {
+                self.set_current_module(prev_module)?;
+                self.scopes = scopes;
+                args_match?;
+                continue;
             }
 
             let ctx = Context {
@@ -3166,7 +3167,6 @@ impl Interpreter {
                 ..Context::default()
             };
 
-            let prev_module = self.set_current_module(fcn_module.clone())?;
             let value = match self.eval_rule_bodies(ctx, span, bodies) {
                 Ok(v) => v,
                 Err(e) => {
@@ -3256,7 +3256,11 @@ impl Interpreter {
                 if let Some(rules) = rules {
                     for (rule, _) in rules.iter() {
                         if let Rule::Default { value, .. } = rule.as_ref() {
-                            match self.eval_expr(value) {
+                            let prev_module =
+                                self.set_current_module(Some(self.get_rule_module(rule)?))?;
+                            let default_value = self.eval_expr(value);
+                            self.set_current_module(prev_module)?;
+                            match default_value {
                                 Ok(v) => results.push(v),
                                 Err(e) if is_evaluation_limit_error(&e) => {
                                     self.scopes = scopes;
@@ -3883,12 +3887,12 @@ impl Interpreter {
     }
 
     fn get_rule_module(&self, rule: &Ref<Rule>) -> Result<Ref<Module>> {
-        for m in self.compiled_policy.modules.iter() {
-            if m.policy.iter().any(|r| r == rule) {
-                return Ok(m.clone());
-            }
-        }
-        bail!("internal error: could not find module for rule");
+        self.compiled_policy
+            .rule_modules
+            .get(rule)
+            .and_then(|index| self.compiled_policy.modules.get(*index))
+            .cloned()
+            .ok_or_else(|| anyhow!("internal error: could not find module for rule"))
     }
 
     fn eval_rule_bodies(
@@ -4823,6 +4827,7 @@ impl Interpreter {
 
     fn clear_rule_registrations(&mut self) {
         let compiled_policy = self.compiled_policy_mut();
+        compiled_policy.rule_modules.clear();
         compiled_policy.rules.clear();
         compiled_policy.default_rules.clear();
         compiled_policy.rule_paths.clear();
@@ -4875,10 +4880,13 @@ impl Interpreter {
     pub fn gather_rules(&mut self) -> Result<()> {
         self.clear_rule_registrations();
         let result = (|| -> Result<()> {
-            for module in self.compiled_policy.modules.clone().iter() {
+            for (module_index, module) in self.compiled_policy.modules.clone().iter().enumerate() {
                 let prev_module = self.set_current_module(Some(module.clone()))?;
                 let registration_result = (|| -> Result<()> {
                     for rule in &module.policy {
+                        self.compiled_policy_mut()
+                            .rule_modules
+                            .insert(rule.clone(), module_index);
                         let refr = Self::get_rule_refr(rule);
 
                         if let Rule::Spec { .. } = rule.as_ref() {
