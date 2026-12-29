@@ -26,6 +26,7 @@ mod package_value_differential;
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct TestCase {
     pub data: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_input")]
     pub input: Option<ValueOrVec>,
     pub modules: Vec<String>,
     pub note: String,
@@ -57,6 +58,14 @@ struct TestCase {
 
 fn default_strict() -> bool {
     true
+}
+
+/// Keeps `input: null` apart from a case without input.
+fn deserialize_input<'de, D>(deserializer: D) -> Result<Option<ValueOrVec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ValueOrVec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -421,7 +430,10 @@ fn run_program(
     vm.set_strict_builtin_errors(execution_options.strict_builtin_errors);
     vm.load_program(program.clone());
     vm.set_data(data.clone())?;
-    vm.set_input(input.clone());
+    // Cases without input test a VM whose input was never set.
+    if *input != Value::Undefined {
+        vm.set_input(input.clone());
+    }
     // Recording must not change any result.
     #[cfg(feature = "explanations")]
     vm.set_explanation_recorder(Box::new(IgnoreEvents));
@@ -579,7 +591,7 @@ fn yaml_test_impl(file: &str) -> Result<()> {
                 ValueOrVec::Single(v) => v,
                 ValueOrVec::Many(_) => Value::Null,
             })
-            .unwrap_or(Value::Null);
+            .unwrap_or(Value::Undefined);
 
         if case.input.is_some() {
             engine.set_input(input_value.clone());
