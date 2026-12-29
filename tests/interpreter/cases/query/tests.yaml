@@ -24,3 +24,179 @@ cases:
     modules: []
     query: "1 == 2; 1 == 1"
     no_result: true
+
+  - note: false statement before an assignment
+    input: {"n": 3}
+    modules: []
+    rego_v0: false
+    query: "input.n == 5; x := 1"
+    no_result: true
+
+  - note: false statement between assignments
+    modules: []
+    rego_v0: false
+    query: "x := 1; 1 == 2; y := 2"
+    no_result: true
+
+  - note: undefined statement after an assignment
+    modules: []
+    rego_v0: false
+    query: "x := 1; input.missing"
+    no_result: true
+
+  - note: false statement alone
+    input: {"n": 3}
+    modules: []
+    rego_v0: false
+    query: "input.n == 5"
+    want_result: false
+
+  - note: negation that fails
+    modules: []
+    rego_v0: false
+    query: "not true; x := 1"
+    no_result: true
+
+  - note: negation that fails alone
+    modules: []
+    rego_v0: false
+    query: "not true"
+    no_result: true
+
+  - note: negation that succeeds
+    modules: []
+    rego_v0: false
+    query: "not false; x := 1"
+    want_result: {"x": 1}
+
+  - note: every that fails
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 2 }; x := 1"
+    no_result: true
+
+  - note: every that fails alone
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 2 }"
+    no_result: true
+
+  - note: every that succeeds
+    modules: []
+    rego_v0: false
+    query: "every v in [1] { v == 1 }; x := 1"
+    want_result: {"x": 1}
+
+  - note: later statement fails for every item
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "data.a[i] = x; x > 5"
+    no_result: true
+
+  - note: later statement fails for one item
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "data.a[i] = x; x != 2"
+    want_result:
+      many!:
+        - {"i": 0, "x": 1}
+        - {"i": 2, "x": 3}
+
+  - note: bindings of an enclosing loop
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "data.a[i] = x; x > 1; data.b[j] = y"
+    want_result:
+      many!:
+        - {"i": 1, "x": 2, "j": 0, "y": "p"}
+        - {"i": 2, "x": 3, "j": 0, "y": "p"}
+
+  - note: bindings before a loop
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "k := 7; data.b[i] = x"
+    want_result: {"k": 7, "i": 0, "x": "p"}
+
+  - note: bindings of nested some in
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; some y in [3]"
+    want_result:
+      many!:
+        - {"x": 1, "y": 3}
+        - {"x": 2, "y": 3}
+
+  - note: expressions of nested some in
+    modules: []
+    rego_v0: false
+    query: "some _ in [1, 2]; some _ in [3]"
+    want_result:
+      many!:
+        - [true, true]
+        - [true, true]
+
+  - note: expressions of some in with a filter
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "some _ in [1, 2]; data.b[_] == \"p\""
+    want_result:
+      many!:
+        - [true, true]
+        - [true, true]
+
+  - note: negation filters some in
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 2]; not x == 1"
+    want_result: {"x": 2}
+
+  - note: every filters some in
+    modules: []
+    rego_v0: false
+    query: "some x in [1, 3]; every y in [2] { y > x }"
+    want_result: {"x": 1}
+
+  - note: comprehension reads a loop variable
+    data: {"a": [1, 2, 3], "b": ["p"]}
+    modules: []
+    rego_v0: false
+    query: "data.a[i] = x; ys := [y | y := data.a[_]; y < x]"
+    want_result:
+      many!:
+        - {"i": 0, "x": 1, "ys": []}
+        - {"i": 1, "x": 2, "ys": [1]}
+        - {"i": 2, "x": 3, "ys": [1, 2]}
+
+  - note: variables of a called function are not bound
+    modules:
+      - |
+        package t
+        import rego.v1
+        f(n) := m if m := n + 1
+    rego_v0: false
+    query: "some x in [1]; y := data.t.f(x)"
+    want_result: {"x": 1, "y": 2}
+
+  - note: loop after reading all of data
+    modules:
+      - |
+        package a
+        import rego.v1
+        r := data.b
+      - |
+        package b
+        import rego.v1
+        default d := 1
+        d := 2 if false
+        e := 5
+    rego_v0: false
+    query: "count(data) > 0; some x in [1, 2]; ys := [y | some y in [x]]"
+    want_result:
+      many!:
+        - {"x": 1, "ys": [1]}
+        - {"x": 2, "ys": [2]}
