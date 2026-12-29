@@ -462,6 +462,15 @@ impl RegoVM {
         Ok(())
     }
     pub(super) fn execute_call_rule(&mut self, dest: u8, rule_index: u16) -> Result<()> {
+        // A function with parameters has no value unless it is called.
+        let function_info = self
+            .program
+            .rule_infos
+            .get(usize::from(rule_index))
+            .and_then(|info| info.function_info.as_ref());
+        if function_info.is_some_and(|info| info.num_params > 0) {
+            return self.set_register(dest, Value::Undefined);
+        }
         match self.execution_mode {
             ExecutionMode::RunToCompletion => self.execute_call_rule_common(dest, rule_index, None),
             ExecutionMode::Suspendable => {

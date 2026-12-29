@@ -166,10 +166,9 @@ impl<'a> Compiler<'a> {
             .map_err(CompilerError::from)?;
 
         for (rule_path, rule_index) in rule_paths_to_evaluate {
-            let default_literal_index = if self.rule_function_param_count[rule_index].is_some() {
-                self.function_default(&rule_path)
-            } else {
-                self.evaluate_default_rule(&rule_path)?
+            let default_literal_index = match self.rule_function_param_count[rule_index] {
+                None | Some(0) => self.evaluate_default_rule(&rule_path)?,
+                Some(_) => self.function_default(&rule_path),
             };
             if let Some(default_literal_index) = default_literal_index {
                 if let Some(rule_info) = rule_infos_map.get_mut(&rule_index) {

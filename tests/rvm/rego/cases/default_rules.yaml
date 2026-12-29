@@ -434,3 +434,48 @@ cases:
         x := 1
     query: data.test.r
     want_result: {"x": 1}
+
+  - note: zero_argument_function_default
+    data: {}
+    modules:
+      - |
+        package test
+        import data.lib
+        default f() := 5
+        f() := 1 if input.x
+        default g := 6
+        g() := 1 if input.x
+        r := [f, g, lib.h]
+      - |
+        package lib
+        default h() := 7
+        h() := 1 if input.x
+    query: data.test.r
+    want_result: [5, 6, 7]
+
+  # OPA rejects a reference to a function. It must not have the default as its value.
+  - note: function_default_is_not_the_value_of_a_reference
+    data: {}
+    modules:
+      - |
+        package test
+        import data.lib
+        default f(_) := 9
+        f(1) := 2
+        s := array.concat([x | x := f], [x | x := lib.g])
+      - |
+        package lib
+        default g(_) := 9
+        g(1) := 2
+    query: data.test.s
+    want_result: []
+
+  - note: function_default_is_not_the_value_of_an_entry_point
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := 9
+        f(1) := 2
+    query: data.test.f
+    want_result: "#undefined"
