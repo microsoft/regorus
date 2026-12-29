@@ -1,0 +1,310 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A rule whose bodies all yield the same constant stops at its first solution.
+# Squaring 1e300 is a fatal error in the RVM, so a case fails if evaluation
+# continues to that element.
+
+cases:
+  - note: some_in
+    modules:
+      - |
+        package test
+        r if { some x in input.numbers; x * x + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: true
+
+  - note: index
+    modules:
+      - |
+        package test
+        r if { x := input.numbers[_]; x * x + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: true
+
+  - note: nested_some_in
+    modules:
+      - |
+        package test
+        r if { some g in input.groups; some x in g; x * x + 0.5 > 0 }
+    input: {"groups": [[], [0, 1], [1e300]]}
+    query: data.test.r
+    want_result: true
+
+  - note: nested_index
+    modules:
+      - |
+        package test
+        r if { x := input.groups[_][_]; x * x + 0.5 > 0 }
+    input: {"groups": [[], [0, 1], [1e300]]}
+    query: data.test.r
+    want_result: true
+
+  - note: object_values
+    modules:
+      - |
+        package test
+        r if { some k, x in input.limits; x * x + 0.5 > 0; k != "" }
+    input: {"limits": {"a": 1, "b": 1e300}}
+    query: data.test.r
+    want_result: true
+
+  - note: false_value
+    modules:
+      - |
+        package test
+        r := false if { some x in input.numbers; x * x + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: false
+
+  - note: array_value
+    modules:
+      - |
+        package test
+        r := [1, {"a": -1}] if { some x in input.numbers; x * x + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: [1, {"a": -1}]
+    allow_interpreter_incorrect_behavior: true
+
+  - note: function
+    modules:
+      - |
+        package test
+        f(numbers) if { some x in numbers; x * x + 0.5 > 0 }
+        r := f(input.numbers)
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: true
+    allow_interpreter_incorrect_behavior: true
+
+  - note: default_value_can_differ
+    modules:
+      - |
+        package test
+        default r := 0
+        r := 1 if { some x in input.numbers; x * x + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: 1
+
+  - note: definitions_with_the_same_value
+    modules:
+      - |
+        package test
+        r := 1 if { some x in input.numbers; x * x + 0.5 > 0 }
+        r := 1 if { input.numbers[1] * input.numbers[1] + 0.5 > 0 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: 1
+    allow_interpreter_incorrect_behavior: true
+
+  - note: second_body_uses_the_head_value
+    modules:
+      - |
+        package test
+        r := 1 if { input.numbers[0] == 1 } { some x in input.numbers; x * x + 0.5 > 0; x > 1 }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: 1
+
+  - note: else_with_the_same_value
+    modules:
+      - |
+        package test
+        r := 1 if { some x in input.numbers; x * x + 0.5 > 0 } else := 1 if { true }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: 1
+
+  - note: else_without_a_value
+    modules:
+      - |
+        package test
+        r if { some x in input.numbers; x * x + 0.5 > 0 } else if { true }
+    input: {"numbers": [1, 1e300]}
+    query: data.test.r
+    want_result: true
+
+  - note: loop_after_a_failed_iteration
+    modules:
+      - |
+        package test
+        r if { some x in input.numbers; x > 0; some y in input.numbers; y * x + 0.5 > 10 }
+    input: {"numbers": [1, 11, 20]}
+    query: data.test.r
+    want_result: true
+
+  # A loop without a solution must not count as one for the loop around it.
+  - note: no_solution
+    modules:
+      - |
+        package test
+        r if { some x in input.numbers; x > 5 }
+    input: {"numbers": [1, 2]}
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: empty_inner_loops
+    modules:
+      - |
+        package test
+        r if { some g in input.groups; some x in g; x > 0 }
+    input: {"groups": [[], []]}
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: empty_inner_index_loops
+    modules:
+      - |
+        package test
+        r if { x := input.groups[_][_]; x > 0 }
+    input: {"groups": [[], []]}
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: inner_loop_over_a_number
+    modules:
+      - |
+        package test
+        r if { some g in input.groups; some x in g; x > 0 }
+    input: {"groups": [1, [2]]}
+    query: data.test.r
+    want_result: true
+    allow_interpreter_incorrect_behavior: true
+
+  - note: no_solution_uses_else
+    modules:
+      - |
+        package test
+        r := 1 if { some g in input.groups; some x in g; x > 5 } else := 1 if { count(input.groups) == 2 }
+    input: {"groups": [[], [1]]}
+    query: data.test.r
+    want_result: 1
+
+  - note: no_solution_uses_default
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { some g in input.groups; some x in g; x > 5 }
+    input: {"groups": [[], [1]]}
+    query: data.test.allow
+    want_result: false
+
+  - note: function_without_a_solution
+    modules:
+      - |
+        package test
+        f(groups) if { some g in groups; some x in g; x > 5 }
+        r := {g | some g in input.names; f(input.groups[g])}
+    input: {"names": ["a", "b"], "groups": {"a": [[], [1]], "b": [[], [7]]}}
+    query: data.test.r
+    want_result: {"set!": ["b"]}
+
+  # Rules that can yield different values evaluate every solution. In
+  # run-to-completion mode the RVM still drops these strict errors.
+  - note: different_else_value
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        r := 1 if { some x in input.items; to_number(x) > 0 } else := 2 if { true }
+    input: {"items": ["1", "a"]}
+    query: data.test.r
+    want_error: could not parse string as number
+    allow_interpreter_success: true
+
+  - note: different_definition_values
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        r := 1 if { some x in input.items; to_number(x) > 0 }
+        r := 2 if { false }
+    input: {"items": ["1", "a"]}
+    query: data.test.r
+    want_error: could not parse string as number
+    allow_interpreter_success: true
+
+  - note: different_function_values
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        f(items) := 1 if { some x in items; to_number(x) > 0 }
+        f(items) := 2 if { false }
+        r := f(input.items)
+    input: {"items": ["1", "a"]}
+    query: data.test.r
+    want_error: could not parse string as number
+
+  - note: variable_value
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        r := y if { some x in input.items; to_number(x) > 0; y := 1 }
+    input: {"items": ["1", "a"]}
+    query: data.test.r
+    want_error: could not parse string as number
+
+  - note: partial_set
+    execution_mode: suspendable
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        r contains 1 if { some x in input.items; to_number(x) > 0 }
+    input: {"items": ["1", "a"]}
+    query: data.test.r
+    want_error: could not parse string as number
+    allow_interpreter_success: true
+
+  - note: partial_set_keeps_every_element
+    modules:
+      - |
+        package test
+        r contains x if { some x in input.numbers }
+    input: {"numbers": [1, 2]}
+    query: data.test.r
+    want_result: {"set!": [1, 2]}
+
+  - note: comprehension_in_a_constant_rule
+    modules:
+      - |
+        package test
+        r if { xs := [x | some x in input.numbers]; count(xs) == 2 }
+    input: {"numbers": [1, 2]}
+    query: data.test.r
+    want_result: true
+
+  - note: every_in_a_constant_rule
+    modules:
+      - |
+        package test
+        r if { every x in input.numbers { x < 2 } }
+    input: {"numbers": [1, 2]}
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: host_call_stops_at_the_first_solution
+    skip_interpreter: true
+    execution_mode: suspendable
+    modules:
+      - |
+        package test
+        r if { some id in input.ids; __builtin_host_await(id, "check") == "yes" }
+    input: {"ids": ["a", "b"]}
+    query: data.test.r
+    host_await_responses:
+      - id: "check"
+        value: "yes"
+    want_result: true

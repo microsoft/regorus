@@ -2155,7 +2155,12 @@ fn undefined_inner_collections_are_reported_only_once() {
 
 #[test]
 fn loops_outside_every_do_not_report_a_result_check() {
-    for body in ["some y in input.xs; y", "y := input.xs[_]; y"] {
+    for body in [
+        "some y in input.xs; y",
+        "y := input.xs[_]; y",
+        "some x in [1, 2]; some y in input.xs; y",
+        "x := [1, 2][_]; y := input.xs[_]; y",
+    ] {
         let policy = format!("package t\nallow if {{ {body} }}\n");
         for (input, expected) in [
             (r#"{"xs":[]}"#, Value::Undefined),

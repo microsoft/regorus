@@ -113,6 +113,15 @@ const KNOWN_MODE_DIFFERENCES: &[(&str, &str)] = &[
         "rule_body_isolation.yaml",
         "error_in_comprehension_does_not_affect_later_bodies",
     ),
+    // Run-to-completion mode drops strict builtin errors.
+    ("constant_rule_early_exit.yaml", "different_else_value"),
+    (
+        "constant_rule_early_exit.yaml",
+        "different_definition_values",
+    ),
+    ("constant_rule_early_exit.yaml", "different_function_values"),
+    ("constant_rule_early_exit.yaml", "variable_value"),
+    ("constant_rule_early_exit.yaml", "partial_set"),
 ];
 
 impl Default for RvmExecutionOptions {

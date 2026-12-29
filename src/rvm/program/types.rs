@@ -101,9 +101,9 @@ pub struct RuleInfo {
     /// accumulate independent bodies but must short-circuit else branches.
     #[serde(default)]
     pub else_bodies: Vec<Vec<bool>>,
-    /// If true, all definitions are statically known to produce the same result
-    /// value, so the VM can stop after the first successful definition without
-    /// checking consistency with remaining definitions.
+    /// If true, every body of every definition is statically known to produce the
+    /// same result value, so the VM can stop after the first successful body
+    /// without checking consistency with the remaining ones.
     #[serde(default)]
     pub early_exit_on_first_success: bool,
 }

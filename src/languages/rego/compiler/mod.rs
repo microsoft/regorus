@@ -25,7 +25,6 @@ use crate::lexer::{Source, Span};
 use crate::rvm::program::{Program, RuleType, SpanInfo};
 use crate::utils::{get_rule_path_components, PathComponent};
 use crate::CompiledPolicy;
-use crate::Value;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -128,10 +127,9 @@ pub struct Compiler<'a> {
     rule_definition_destructuring_patterns: Vec<Vec<Option<u32>>>,
     /// Per-rule, per-definition marker for bodies introduced by `else`.
     rule_definition_else_bodies: Vec<Vec<Vec<bool>>>,
-    /// Per-rule, per-definition: the static value produced by this definition,
-    /// or `None` if the value is dynamic or differs across else-branches.
+    /// Per rule, whether every body yields the same constant.
     /// Used to compute `RuleInfo::early_exit_on_first_success`.
-    rule_definition_static_values: Vec<Vec<Option<Value>>>,
+    rule_constant_output: Vec<bool>,
     rule_types: Vec<RuleType>,
     rule_function_param_count: Vec<Option<usize>>,
     rule_result_registers: Vec<u8>,
@@ -146,6 +144,8 @@ pub struct Compiler<'a> {
     current_call_stack: Vec<u16>,
     entry_points: IndexMap<String, usize>,
     soft_assert_mode: bool,
+    /// The rule being compiled needs only one solution.
+    stop_at_first_solution: bool,
     /// Registered host-awaitable builtins: name → expected arg count.
     /// When the compiler encounters a call to one of these names, it emits a
     /// `HostAwait` instruction instead of a regular function or builtin call.
@@ -182,7 +182,7 @@ impl<'a> Compiler<'a> {
             rule_definition_function_params: Vec::new(),
             rule_definition_destructuring_patterns: Vec::new(),
             rule_definition_else_bodies: Vec::new(),
-            rule_definition_static_values: Vec::new(),
+            rule_constant_output: Vec::new(),
             rule_types: Vec::new(),
             rule_function_param_count: Vec::new(),
             rule_result_registers: Vec::new(),
@@ -197,6 +197,7 @@ impl<'a> Compiler<'a> {
             current_call_stack: Vec::new(),
             entry_points: IndexMap::new(),
             soft_assert_mode: false,
+            stop_at_first_solution: false,
             host_await_builtins: BTreeMap::new(),
         }
     }
