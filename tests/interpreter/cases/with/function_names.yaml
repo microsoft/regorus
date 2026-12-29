@@ -1,0 +1,231 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A function replaced by `with`: its short and full names mean the same in the
+# target, in the replacement and in the calls. Names are resolved as in calls.
+cases:
+  - note: full target, short call
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        p := y if y := f(1) with data.test.f as g
+    query: data.test.p
+    want_result: 10
+
+  - note: short target, full call
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        p := y if y := data.test.f(1) with f as g
+    query: data.test.p
+    want_result: 10
+
+  - note: value for a full target
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        p := y if y := f(1) with data.test.f as 7
+    query: data.test.p
+    want_result: 7
+
+  - note: dotted function name
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        a.f(x) := x + 1
+        p := y if y := data.test.a.f(1) with a.f as g
+    query: data.test.p
+    want_result: 10
+
+  - note: call in another function
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        k(x) := f(x)
+        p := y if y := k(1) with data.test.f as g
+    query: data.test.p
+    want_result: 10
+
+  - note: call in a rule of another package
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        r := f(1)
+      - |
+        package main
+        import rego.v1
+        p := y if y := data.test.r with data.test.f as 9
+    query: data.main.p
+    want_result: 9
+
+  - note: negated call
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        p if not data.test.f(1) == 2 with f as g
+    query: data.test.p
+    want_result: true
+
+  - note: function with the name of a builtin
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        count(x) := 5
+        p := y if y := data.test.count([1]) with count as g3
+        g3(_) := 9
+    query: data.test.p
+    want_result: 9
+
+  - note: default-only target
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        default d(_) := 3
+        p := {"g": x, "value": y} if { x := d(1) with d as g; y := data.test.d(1) with d as 8 }
+    query: data.test.p
+    want_result: {"g": 10, "value": 8}
+
+  - note: default-only replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        default d(_) := 3
+        p := {"short": x, "full": y} if { x := f(1) with f as d; y := f(1) with f as data.test.d }
+    query: data.test.p
+    want_result: {"short": 3, "full": 3}
+
+  - note: default-only replacement with other parameters
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        default d(_, _) := 3
+        p := y if y := f(1) with f as d
+    query: data.test.p
+    error: "mismatch in number of arguments. supplied 1, expected 2"
+
+  - note: default of the target does not apply
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        default d(_) := 3
+        d(x) := x if x > 5
+        h(x) := x if x > 5
+        default p := "undefined"
+        p := y if y := d(1) with d as h
+    query: data.test.p
+    want_result: "undefined"
+
+  - note: import alias in the replacement
+    modules:
+      - |
+        package lib
+        import rego.v1
+        g(x) := 1000 + x
+        k := 6
+      - |
+        package test
+        import rego.v1
+        import data.lib as l
+        f(x) := x
+        p := {"g": x, "k": y} if { x := f(1) with f as l.g; y := f(1) with f as l.k }
+    query: data.test.p
+    want_result: {"g": 1001, "k": 6}
+
+  - note: import alias with the name of a rule in another module
+    modules:
+      - |
+        package lib
+        import rego.v1
+        g(x) := 1000 + x
+        k := 6
+      - |
+        package test
+        import rego.v1
+        l.g := 7
+      - |
+        package test
+        import rego.v1
+        import data.lib as l
+        f(x) := x
+        p := y if y := f(1) with f as l.g
+    query: data.test.p
+    want_result: 1001
+
+  - note: local variable with the name of an import alias
+    modules:
+      - |
+        package lib
+        import rego.v1
+        g(x) := 1000 + x
+        k := 6
+      - |
+        package test
+        import rego.v1
+        import data.lib as l
+        f(x) := x
+        p := y if { l := {"g": 3}; y := f(1) with f as l.g }
+    query: data.test.p
+    want_result: 3
+
+  - note: undefined rule with the name of a builtin
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        abs := input.missing
+        default p := "undefined"
+        p := y if y := f(1) with f as abs
+    query: data.test.p
+    want_result: "undefined"
+
+  - note: error in the replacement
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        g(x) := x * 10
+        m := 1
+        m := 2
+        p := y if y := f(1) with f as m
+    query: data.test.p
+    error: "rule conflicts with rule"
