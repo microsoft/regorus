@@ -1,0 +1,121 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Comprehensions in the key of a rule head are evaluated after the body, with its
+# variables.
+cases:
+  - note: array
+    input: {"xs": [1, 2]}
+    modules:
+      - |
+        package test
+        p[[x | some x in input.xs]] := "v"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[1, 2], "v"]]
+
+  - note: set
+    input: {"xs": [2, 1, 2]}
+    modules:
+      - |
+        package test
+        p[{x | some x in input.xs}] := "v"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[{set!: [1, 2]}, "v"]]
+
+  - note: object
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        p[{k: v | some k, v in input.o}] := "v"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[{"a": 1}, "v"]]
+
+  - note: empty_collection
+    input: {"xs": []}
+    modules:
+      - |
+        package test
+        p[[x | some x in input.xs]] := "v"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[], "v"]]
+
+  - note: variable_of_the_body
+    input: {"a": [1], "b": [2]}
+    modules:
+      - |
+        package test
+        p[[x | some x in xs]] := "a" if xs := input.a
+        p[[x | some x in xs]] := "b" if xs := input.b
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[1], "a"], [[2], "b"]]
+
+  - note: loop_in_the_body
+    input: {"a": [1], "b": [2, 3]}
+    modules:
+      - |
+        package test
+        p[[x | some x in input[k]]] := k if some k in ["a", "b"]
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[1], "a"], [[2, 3], "b"]]
+
+  - note: statements_out_of_order
+    input: {"xs": [1, 2]}
+    modules:
+      - |
+        package test
+        p[[y | y = x * n; x = input.xs[_]]] := n if n := 10
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[10, 20], 10]]
+
+  - note: function_call
+    input: {"xs": [1, 2]}
+    modules:
+      - |
+        package test
+        f(x) := x * 2
+        p[[f(x) | some x in input.xs]] := "v"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[2, 4], "v"]]
+
+  - note: body_fails
+    input: {"xs": [1], "ok": false}
+    modules:
+      - |
+        package test
+        p[[x | some x in input.xs]] := "v" if input.ok
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: []
+
+  - note: two_modules
+    input: {"a": [1], "b": [2]}
+    modules:
+      - |
+        package test
+        p[[x | some x in input.a]] := "a"
+      - |
+        package test
+        p[[x | some x in input.b]] := "b"
+        r := [[k, v] | some k, v in p]
+    query: data.test.r
+    want_result: [[[1], "a"], [[2], "b"]]
+
+  - note: v0_rule
+    input: {"xs": [1, 2]}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p[[x | x := xs[_]]] = "v" { xs := input.xs }
+        r = [[k, v] | v := p[k]]
+    query: data.test.r
+    want_result: [[[1, 2], "v"]]
