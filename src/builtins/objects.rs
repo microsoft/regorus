@@ -387,27 +387,33 @@ fn subset(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> R
 }
 
 fn union(obj1: &Value, obj2: &Value) -> Result<Value> {
-    union_impl(obj1, obj2, crate::utils::depth::MAX_DEPTH)
+    let mut u = obj1.clone();
+    union_in_place(&mut u, obj2, crate::utils::depth::MAX_DEPTH)?;
+    Ok(u)
 }
 
-fn union_impl(obj1: &Value, obj2: &Value, remaining: usize) -> Result<Value> {
-    match (obj1, obj2) {
+fn union_in_place(dst: &mut Value, src: &Value, remaining: usize) -> Result<()> {
+    match (dst, src) {
         (Value::Object(m1), Value::Object(m2)) => {
             let remaining = crate::utils::depth::descend(remaining)?;
-            let mut u = obj1.clone();
-            let um = u.as_object_mut()?;
-
+            if m2.is_empty() {
+                return Ok(());
+            }
+            let um = Rc::make_mut(m1);
             for (key2, value2) in m2.iter() {
-                let vm = match m1.get(key2) {
-                    Some(value1) => union_impl(value1, value2, remaining)?,
-                    _ => value2.clone(),
-                };
-                um.insert(key2.clone(), vm);
+                if let Some(value1) = um.get_mut(key2) {
+                    union_in_place(value1, value2, remaining)?;
+                } else {
+                    um.insert(key2.clone(), value2.clone());
+                }
                 enforce_limit()?;
             }
-            Ok(u)
+            Ok(())
         }
-        _ => Ok(obj2.clone()),
+        (dst, src) => {
+            *dst = src.clone();
+            Ok(())
+        }
     }
 }
 
@@ -443,7 +449,7 @@ fn object_union_n(
             }
             return Ok(Value::Undefined);
         }
-        u = union(&u, a)?;
+        union_in_place(&mut u, a, crate::utils::depth::MAX_DEPTH)?;
     }
 
     Ok(u)
