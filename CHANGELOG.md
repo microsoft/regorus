@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
 - *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
 - *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
+- *(rego)* Let variables declared with `some` (including variables bound by `some .. in` patterns, but not those in set patterns, which are compared rather than bound) shadow a rule or import of the same name, as in OPA. Previously, in both the interpreter and the RVM, `{k | some k; data.a.b[k]}` used the rule `k` and could return an empty or wrong set, and `some k in xs` failed to compile.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07
 
