@@ -9,6 +9,7 @@ use crate::compiler::destructuring_planner::plans::{
 use crate::lexer::Span;
 use crate::rvm::instructions::{BuiltinCallParams, GuardMode, Instruction};
 use crate::value::Value;
+use alloc::vec::Vec;
 use anyhow::{bail, Result};
 
 #[derive(Clone, Copy, Debug)]
@@ -213,9 +214,22 @@ impl<'a> Compiler<'a> {
         span: &Span,
         context: PlanContext,
     ) -> Result<Option<Register>> {
+        self.apply_nested_plan(plan, value_register, span, context, &mut Vec::new())
+    }
+
+    /// `spare` holds registers of finished checks in the same pattern. Reusing
+    /// them keeps rules with many patterns within the register limit.
+    fn apply_nested_plan(
+        &mut self,
+        plan: &DestructuringPlan,
+        value_register: Register,
+        span: &Span,
+        context: PlanContext,
+        spare: &mut Vec<Register>,
+    ) -> Result<Option<Register>> {
         match plan {
             DestructuringPlan::Var(name_span) => {
-                self.bind_variable(name_span, value_register, span, context)?;
+                self.bind_variable(name_span, value_register, span, context, spare)?;
             }
             DestructuringPlan::Ignore => {}
             DestructuringPlan::EqualityExpr(expected_expr) => {
@@ -266,10 +280,11 @@ impl<'a> Compiler<'a> {
             DestructuringPlan::Array { element_plans } => {
                 self.assert_array_length(value_register, element_plans.len(), span)?;
                 // Sets and objects also have a length and may contain the indices.
-                let mut spare = Some(self.assert_type(value_register, "is_array", span)?);
+                let check_reg = self.assert_type(value_register, "is_array", span, spare)?;
+                spare.push(check_reg);
                 for (index, element_plan) in element_plans.iter().enumerate() {
                     let literal_idx = self.add_literal(Value::from(index));
-                    let element_reg = self.reuse_or_alloc_register(&mut spare)?;
+                    let element_reg = self.reuse_or_alloc_register(spare)?;
                     self.emit_instruction(
                         Instruction::IndexLiteral {
                             dest: element_reg,
@@ -286,17 +301,43 @@ impl<'a> Compiler<'a> {
                         span,
                     );
                     let _ =
-                        self.apply_destructuring_plan(element_plan, element_reg, span, context)?;
+                        self.apply_nested_plan(element_plan, element_reg, span, context, spare)?;
                 }
             }
             DestructuringPlan::Object {
                 field_plans,
                 dynamic_fields,
             } => {
-                let mut spare = Some(self.assert_type(value_register, "is_object", span)?);
+                let count_reg = self.assert_type(value_register, "is_object", span, spare)?;
+                // The pattern must name every key of the object.
+                self.emit_instruction(
+                    Instruction::Count {
+                        dest: count_reg,
+                        collection: value_register,
+                    },
+                    span,
+                );
+                let key_count = field_plans.len().saturating_add(dynamic_fields.len());
+                let count_literal = self.add_literal(Value::from(key_count));
+                let expected_reg = self.reuse_or_alloc_register(spare)?;
+                self.emit_instruction(
+                    Instruction::Load {
+                        dest: expected_reg,
+                        literal_idx: count_literal,
+                    },
+                    span,
+                );
+                self.emit_instruction(
+                    Instruction::AssertEq {
+                        left: count_reg,
+                        right: expected_reg,
+                    },
+                    span,
+                );
+                spare.extend([count_reg, expected_reg]);
                 for (key, field_plan) in field_plans {
                     let literal_idx = self.add_literal(key.clone());
-                    let field_reg = self.reuse_or_alloc_register(&mut spare)?;
+                    let field_reg = self.reuse_or_alloc_register(spare)?;
                     self.emit_instruction(
                         Instruction::IndexLiteral {
                             dest: field_reg,
@@ -312,13 +353,13 @@ impl<'a> Compiler<'a> {
                         },
                         span,
                     );
-                    let _ = self.apply_destructuring_plan(field_plan, field_reg, span, context)?;
+                    let _ = self.apply_nested_plan(field_plan, field_reg, span, context, spare)?;
                 }
 
                 for (key_expr, field_plan) in dynamic_fields {
                     let key_reg =
                         self.compile_rego_expr_with_span(key_expr, key_expr.span(), false)?;
-                    let field_reg = self.reuse_or_alloc_register(&mut spare)?;
+                    let field_reg = self.reuse_or_alloc_register(spare)?;
                     self.emit_instruction(
                         Instruction::Index {
                             dest: field_reg,
@@ -334,7 +375,7 @@ impl<'a> Compiler<'a> {
                         },
                         span,
                     );
-                    let _ = self.apply_destructuring_plan(field_plan, field_reg, span, context)?;
+                    let _ = self.apply_nested_plan(field_plan, field_reg, span, context, spare)?;
                 }
             }
         }
@@ -347,6 +388,7 @@ impl<'a> Compiler<'a> {
         value_register: Register,
         span: &Span,
         context: PlanContext,
+        spare: &mut Vec<Register>,
     ) -> Result<()> {
         let var_name = name_span.text();
         if var_name == "_" {
@@ -357,7 +399,7 @@ impl<'a> Compiler<'a> {
             bail!("Variable '{var_name}' already defined in current scope");
         }
 
-        let dest = self.alloc_register()?;
+        let dest = self.reuse_or_alloc_register(spare)?;
         self.emit_instruction(
             Instruction::Move {
                 dest,
@@ -393,8 +435,8 @@ impl<'a> Compiler<'a> {
         Ok(dest)
     }
 
-    fn reuse_or_alloc_register(&mut self, spare: &mut Option<Register>) -> Result<Register> {
-        match spare.take() {
+    fn reuse_or_alloc_register(&mut self, spare: &mut Vec<Register>) -> Result<Register> {
+        match spare.pop() {
             Some(register) => Ok(register),
             None => Ok(self.alloc_register()?),
         }
@@ -407,9 +449,10 @@ impl<'a> Compiler<'a> {
         value_register: Register,
         type_check: &str,
         span: &Span,
+        spare: &mut Vec<Register>,
     ) -> Result<Register> {
         let builtin_index = self.get_builtin_index(type_check)?;
-        let dest = self.alloc_register()?;
+        let dest = self.reuse_or_alloc_register(spare)?;
         let params_index = self.program.add_builtin_call_params(BuiltinCallParams {
             dest,
             builtin_index,

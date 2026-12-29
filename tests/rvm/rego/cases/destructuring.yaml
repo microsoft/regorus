@@ -86,7 +86,7 @@ cases:
       - |
         package test
         get_name({"name": name}) := name
-        main := get_name({"name": "Bob", "age": 25})
+        main := get_name({"name": "Bob"})
     query: data.test.main
     want_result: "Bob"
 
@@ -546,6 +546,38 @@ cases:
           [x24] := input.a; [x25] := input.a; [x26] := input.a; [x27] := input.a; [x28] := input.a; [x29] := input.a
           [x30] := input.a; [x31] := input.a; [x32] := input.a; [x33] := input.a; [x34] := input.a; [x35] := input.a
           [x36] := input.a; [x37] := input.a; [x38] := input.a; [x39] := input.a; [x40] := input.a; [x41] := input.a
+        }
+    query: data.test.p
+    want_result: 1
+
+  - note: many_nested_object_patterns_in_one_rule
+    data: {}
+    input: {"o": {"m": {"k": 1}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := x0 if {
+          {"m": {"k": x0}} := input.o; {"m": {"k": x1}} := input.o; {"m": {"k": x2}} := input.o
+          {"m": {"k": x3}} := input.o; {"m": {"k": x4}} := input.o; {"m": {"k": x5}} := input.o
+          {"m": {"k": x6}} := input.o; {"m": {"k": x7}} := input.o; {"m": {"k": x8}} := input.o
+          {"m": {"k": x9}} := input.o; {"m": {"k": x10}} := input.o; {"m": {"k": x11}} := input.o
+          {"m": {"k": x12}} := input.o; {"m": {"k": x13}} := input.o; {"m": {"k": x14}} := input.o
+          {"m": {"k": x15}} := input.o; {"m": {"k": x16}} := input.o; {"m": {"k": x17}} := input.o
+          {"m": {"k": x18}} := input.o; {"m": {"k": x19}} := input.o; {"m": {"k": x20}} := input.o
+          {"m": {"k": x21}} := input.o; {"m": {"k": x22}} := input.o; {"m": {"k": x23}} := input.o
+          {"m": {"k": x24}} := input.o; {"m": {"k": x25}} := input.o; {"m": {"k": x26}} := input.o
+          {"m": {"k": x27}} := input.o; {"m": {"k": x28}} := input.o; {"m": {"k": x29}} := input.o
+          {"m": {"k": x30}} := input.o; {"m": {"k": x31}} := input.o; {"m": {"k": x32}} := input.o
+          {"m": {"k": x33}} := input.o; {"m": {"k": x34}} := input.o; {"m": {"k": x35}} := input.o
+          {"m": {"k": x36}} := input.o; {"m": {"k": x37}} := input.o; {"m": {"k": x38}} := input.o
+          {"m": {"k": x39}} := input.o; {"m": {"k": x40}} := input.o; {"m": {"k": x41}} := input.o
+          {"m": {"k": x42}} := input.o; {"m": {"k": x43}} := input.o; {"m": {"k": x44}} := input.o
+          {"m": {"k": x45}} := input.o; {"m": {"k": x46}} := input.o; {"m": {"k": x47}} := input.o
+          {"m": {"k": x48}} := input.o; {"m": {"k": x49}} := input.o; {"m": {"k": x50}} := input.o
+          {"m": {"k": x51}} := input.o; {"m": {"k": x52}} := input.o; {"m": {"k": x53}} := input.o
+          {"m": {"k": x54}} := input.o; {"m": {"k": x55}} := input.o; {"m": {"k": x56}} := input.o
+          {"m": {"k": x57}} := input.o; {"m": {"k": x58}} := input.o; {"m": {"k": x59}} := input.o
         }
     query: data.test.p
     want_result: 1

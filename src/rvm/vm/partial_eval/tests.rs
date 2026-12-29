@@ -163,27 +163,42 @@ fn assigning_a_supplied_parent_of_an_unknown_is_exact() -> anyhow::Result<()> {
 }
 
 #[test]
-fn object_patterns_on_a_supplied_parent_of_an_unknown_are_exact() -> anyhow::Result<()> {
+fn object_patterns_on_a_supplied_parent_of_an_unknown_are_unsupported() -> anyhow::Result<()> {
+    // The number of keys, and so the match, depends on the unknown role.
     let rego = "package test\nallow if { {\"name\": n} := input.user; n == \"a\" }";
-    for (input, want) in [
-        (r#"{"user": {"name": "a"}}"#, Value::from(true)),
-        (r#"{"user": {"name": "b"}}"#, Value::Undefined),
-    ] {
-        let result = pe(rego, input, &["user.role"])?;
-        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
-        assert_eq!(result.result, want, "{input}");
-    }
-    // The pattern's field, or whether `input.user` exists, is unknown.
     let role = "package test\nallow if { {\"role\": r} := input.user; r == \"a\" }";
     let unify = "package test\nallow if { {\"name\": n} = input.user; n == \"a\" }";
+    let user = r#"{"user": {"name": "a"}}"#;
     for (rego, input) in [
-        (role, r#"{"user": {"name": "a"}}"#),
+        (rego, user),
+        (role, user),
+        (unify, user),
         (rego, "{}"),
         (unify, "{}"),
     ] {
         let result = pe(rego, input, &["user.role"])?;
         assert_eq!(result.status, ResidualStatus::Unsupported, "{input}");
     }
+    // Patterns on fully known objects are still exact.
+    for (input, want) in [
+        (r#"{"user": {"name": "a"}}"#, Value::from(true)),
+        (r#"{"user": {"name": "a", "role": "x"}}"#, Value::Undefined),
+    ] {
+        let result = pe(rego, input, &["action"])?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
+        assert_eq!(result.result, want, "{input}");
+    }
+    Ok(())
+}
+
+#[test]
+fn is_object_on_a_supplied_parent_of_an_unknown_is_exact() -> anyhow::Result<()> {
+    let rego = "package test\nallow if is_object(input.user)";
+    let result = pe(rego, r#"{"user": {"name": "a"}}"#, &["user.role"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(true));
+    let result = pe(rego, "{}", &["user.role"])?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
     Ok(())
 }
 
