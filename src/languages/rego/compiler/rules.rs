@@ -48,6 +48,53 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether every body of a complete rule or function yields the same
+    /// constant, so that evaluation can stop at the first solution.
+    fn has_constant_output(
+        rule_type: &RuleType,
+        definitions: &[crate::ast::NodeRef<Rule>],
+    ) -> bool {
+        if *rule_type != RuleType::Complete {
+            return false;
+        }
+        let mut output: Option<Value> = None;
+        for definition in definitions {
+            let Rule::Spec { head, bodies, .. } = definition.as_ref() else {
+                continue;
+            };
+            let assign = match head {
+                // A variable in the head's path gives several outputs.
+                RuleHead::Compr { refr, .. } if Self::has_unsupported_bracket_prefix(refr) => {
+                    return false;
+                }
+                RuleHead::Compr { assign, .. } | RuleHead::Func { assign, .. } => assign,
+                RuleHead::Set { .. } => return false,
+            };
+            let head_value = assign.as_ref().map(|assign| assign.value.clone());
+            let values: Vec<Option<ExprRef>> = if bodies.is_empty() {
+                Vec::from([head_value])
+            } else {
+                bodies
+                    .iter()
+                    .map(|body| match &body.assign {
+                        Some(assign) => Some(assign.value.clone()),
+                        None if body.is_else => None,
+                        None => head_value.clone(),
+                    })
+                    .collect()
+            };
+            for value in &values {
+                let Some(value) = Self::static_value_of_expr(value) else {
+                    return false;
+                };
+                if output.get_or_insert_with(|| value.clone()) != &value {
+                    return false;
+                }
+            }
+        }
+        output.is_some()
+    }
+
     /// `rules` and `default_rules` also list every prefix of a rule path, such as
     /// `data.t.a` for `a.b := 1`. A prefix is not a rule, except that the parser
     /// records the v0 set rule `a.b { ... }` at `a.b` although it defines the set `a`.
@@ -443,6 +490,7 @@ impl<'a> Compiler<'a> {
                 .into());
             };
             let rule_type = self.rule_types[rule_index as usize].clone();
+            self.stop_at_first_solution = Self::has_constant_output(&rule_type, rule_definitions);
 
             let result_register = 0;
 
@@ -467,9 +515,10 @@ impl<'a> Compiler<'a> {
                 self.rule_definition_else_bodies.push(Vec::new());
             }
 
-            while self.rule_definition_static_values.len() <= rule_index as usize {
-                self.rule_definition_static_values.push(Vec::new());
+            while self.rule_constant_output.len() <= rule_index as usize {
+                self.rule_constant_output.push(false);
             }
+            self.rule_constant_output[rule_index as usize] = self.stop_at_first_solution;
 
             let mut num_registers_used = 0;
             let mut rule_param_count: Option<usize> = None;
@@ -724,52 +773,6 @@ impl<'a> Compiler<'a> {
                     }
 
                     self.pop_scope();
-
-                    // Compute this definition's static value for early-exit analysis.
-                    // A definition has a known static value if every body (including
-                    // else-branches) would produce the same literal.
-                    let def_static_value = if bodies.is_empty() {
-                        let head_value = self
-                            .context_stack
-                            .last()
-                            .and_then(|ctx| ctx.value_expr.clone());
-                        Self::static_value_of_expr(&head_value)
-                    } else {
-                        let head_value = self
-                            .context_stack
-                            .last()
-                            .and_then(|ctx| ctx.value_expr.clone());
-                        let mut consistent: Option<Value> = None;
-                        let mut all_same = true;
-                        for b in bodies {
-                            let mut bve: Option<ExprRef> =
-                                b.assign.as_ref().map(|a| a.value.clone());
-                            if bve.is_none() && !(b.is_else && else_is_true) {
-                                bve = head_value.clone();
-                            }
-                            match Self::static_value_of_expr(&bve) {
-                                Some(v) => match &consistent {
-                                    None => consistent = Some(v),
-                                    Some(prev) => {
-                                        if *prev != v {
-                                            all_same = false;
-                                            break;
-                                        }
-                                    }
-                                },
-                                None => {
-                                    all_same = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if all_same {
-                            consistent
-                        } else {
-                            None
-                        }
-                    };
-                    self.rule_definition_static_values[rule_index as usize].push(def_static_value);
 
                     self.rule_definitions[rule_index as usize].push(body_entry_points);
                     self.rule_definition_else_bodies[rule_index as usize].push(body_is_else);

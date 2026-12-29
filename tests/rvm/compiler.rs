@@ -467,7 +467,7 @@ fn early_exit_not_set_for_computed_values() {
 }
 
 #[test]
-fn early_exit_not_set_for_single_definition() {
+fn early_exit_set_for_single_definition() {
     let program = compile_rule(
         r#"
         package test
@@ -476,8 +476,8 @@ fn early_exit_not_set_for_single_definition() {
     );
     let ri = find_rule_info(&program, ".p");
     assert!(
-        !ri.early_exit_on_first_success,
-        "single definition should not set early_exit (only ≥2 defs)"
+        ri.early_exit_on_first_success,
+        "a constant single definition should stop at its first successful body"
     );
 }
 

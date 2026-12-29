@@ -459,10 +459,16 @@ impl RegoVM {
                     _ => None,
                 };
                 if let Some(params) = params.filter(|params| params.result_reg == register) {
-                    if params.mode != LoopMode::Every
-                        && *self.explain_register(params.collection) == Value::Undefined
-                    {
-                        // Already reported when the undefined collection was encountered.
+                    let reported = match params.mode {
+                        LoopMode::Every => true,
+                        // An undefined collection was reported when it was encountered.
+                        LoopMode::ForEach => {
+                            *self.explain_register(params.collection) != Value::Undefined
+                        }
+                        // The loop holds the rest of a rule body, not a condition.
+                        LoopMode::Any => false,
+                    };
+                    if !reported {
                         return None;
                     }
                     checked.kind = ConditionKind::Iteration;
