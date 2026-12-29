@@ -1437,59 +1437,31 @@ impl Interpreter {
                     }
                     let mut target = format_path_components(&path)?;
 
-                    let mut target_is_function = self.lookup_function_by_name(&target).is_some()
-                        || Self::is_builtin(wm.refr.span(), &target);
+                    // Calls look up the override of a function by its full path.
+                    let target_is_function = match self.full_function_path(&target) {
+                        Some(function_path) => {
+                            target = function_path;
+                            true
+                        }
+                        None => Self::is_builtin(wm.refr.span(), &target),
+                    };
 
                     let root = path.first().map(PathComponent::value).unwrap_or_default();
                     if !target_is_function && root != "data" && root != "input" {
                         // target must be a function.
-                        if self.lookup_function_by_name(&target).is_none()
-                            && !Self::is_builtin(wm.refr.span(), &target)
-                        {
-                            // Prefix target with current module path.
-                            target = format!("{}.{}", self.current_module_path, target);
-                            if self.lookup_function_by_name(&target).is_none() {
-                                bail!(wm.refr.span().error("undefined rule"));
-                            }
-                            target_is_function = true;
-                        }
+                        bail!(wm.refr.span().error("undefined rule"));
                     }
 
                     if target_is_function {
-                        match self.eval_expr(&wm.r#as) {
-                            Err(error) if is_evaluation_limit_error(&error) => return Err(error),
-                            Ok(v) if v != Value::Undefined => {
-                                // Function replaced by value.
-                                function_overrides.push((target, FunctionModifier::Value(v)));
+                        let replacement = match self.replacement_function_path(&wm.r#as)? {
+                            Some(function_path) => FunctionModifier::Function(function_path),
+                            None => {
+                                let value = self.eval_expr(&wm.r#as)?;
+                                skip_exec |= value == Value::Undefined;
+                                FunctionModifier::Value(value)
                             }
-                            _ => {
-                                // Function replaced by another function.
-                                // Lookup by with current module path prefixed.
-                                let mut function_path =
-                                    get_path_string(&wm.r#as, Some(&self.current_module_path))?;
-                                if self.lookup_function_by_name(&function_path).is_none() {
-                                    // Lookup without current module path prefixed.
-                                    function_path = get_path_string(&wm.r#as, None)?;
-                                    if self.lookup_function_by_name(&function_path).is_none() {
-                                        // Resolve an aliased replacement before builtins.
-                                        let resolved = self
-                                            .resolve_fcn_path_through_imports(&function_path)
-                                            .filter(|r| {
-                                                self.compiled_policy.functions.contains_key(r)
-                                            });
-                                        if let Some(resolved) = resolved {
-                                            function_path = resolved;
-                                        } else if !Self::is_builtin(wm.r#as.span(), &function_path)
-                                        {
-                                            // bail!(wm.r#as.span().error("could not evaluate expression"));
-                                            skip_exec = true;
-                                        }
-                                    }
-                                }
-                                function_overrides
-                                    .push((target, FunctionModifier::Function(function_path)));
-                            }
-                        }
+                        };
+                        function_overrides.push((target, replacement));
                     } else {
                         let value = self.eval_expr(&wm.r#as)?;
                         skip_exec |= value == Value::Undefined;
@@ -2721,6 +2693,56 @@ impl Interpreter {
         }
     }
 
+    /// The full path of the function, possibly with only a default, that `path`
+    /// names in the current module, e.g. `data.pkg.f` for `f`.
+    fn full_function_path(&self, path: &str) -> Option<String> {
+        let path = if path.starts_with("data.") {
+            path.to_owned()
+        } else {
+            // `path` is already a canonical Rego path; its first component is an
+            // identifier, so the separator here cannot flatten a string key.
+            format!("{}.{}", self.current_module_path, path)
+        };
+        (self.compiled_policy.functions.contains_key(&path) || self.is_default_function(&path))
+            .then_some(path)
+    }
+
+    /// The path of the function that the replacement of a `with` modifier names.
+    /// Names are resolved as in calls: imports before functions of the package
+    /// before builtins. `None` if the replacement is a value.
+    fn replacement_function_path(&self, expr: &ExprRef) -> Result<Option<String>> {
+        let mut refr = expr.as_ref();
+        let root = loop {
+            refr = match refr {
+                Expr::Var { span, .. } => break span,
+                Expr::RefDot { refr, .. } => refr,
+                Expr::RefBrack { refr, index, .. }
+                    if matches!(index.as_ref(), Expr::String { .. }) =>
+                {
+                    refr
+                }
+                // Not the name of a function, but a value.
+                _ => return Ok(None),
+            };
+        };
+        if self.lookup_local_var(&root.source_str()).is_some() {
+            return Ok(None);
+        }
+        let path = get_path_string(expr, None)?;
+        if let Some(function_path) = self
+            .resolve_fcn_path_through_imports(&path)
+            .or_else(|| self.full_function_path(&path))
+        {
+            return Ok(Some(function_path));
+        }
+        // A rule or import with the name of a builtin is a value.
+        let root_path = append_path_component(&self.current_module_path, root.text())?;
+        let is_value = self.compiled_policy.rules.contains_key(&root_path)
+            || self.compiled_policy.default_rules.contains_key(&root_path)
+            || self.lookup_import(root.text()).is_some();
+        Ok((!is_value && Self::is_builtin(expr.span(), &path)).then_some(path))
+    }
+
     /// Look up the import of the current module with the given alias, e.g.
     /// the `data.a.b` import expression for `b` after `import data.a.b`.
     fn lookup_import(&self, alias: &str) -> Option<&Ref<Expr>> {
@@ -2997,7 +3019,15 @@ impl Interpreter {
         let orig_fcn_path = fcn_path.clone();
 
         let mut with_functions_saved = None;
-        let selected_fcn_path = match self.with_functions.get(&orig_fcn_path) {
+        let override_path = if self.with_functions.is_empty() {
+            None
+        } else {
+            self.full_function_path(&orig_fcn_path)
+        };
+        let selected_fcn_path = match self
+            .with_functions
+            .get(override_path.as_ref().unwrap_or(&orig_fcn_path))
+        {
             Some(FunctionModifier::Function(p)) => {
                 let p = p.clone();
                 with_functions_saved = Some(self.with_functions.clone());
@@ -3016,6 +3046,8 @@ impl Interpreter {
             _ => orig_fcn_path.clone(),
         };
 
+        // Only the definitions and defaults of a replacement apply.
+        let replaced = with_functions_saved.is_some();
         let mut extension = None;
         let empty: Vec<Ref<Rule>> = vec![];
         let (fcns_rules, fcn_module) = match self.lookup_function_by_name(&selected_fcn_path) {
@@ -3025,10 +3057,11 @@ impl Interpreter {
                     .compiled_policy
                     .default_rules
                     .contains_key(&selected_fcn_path)
-                    || self
-                        .compiled_policy
-                        .default_rules
-                        .contains_key(&get_path_string(fcn, Some(&self.current_module_path))?)
+                    || !replaced
+                        && self
+                            .compiled_policy
+                            .default_rules
+                            .contains_key(&get_path_string(fcn, Some(&self.current_module_path))?)
                 {
                     // process default functions later.
                     (&empty, self.module.clone())
@@ -3244,6 +3277,7 @@ impl Interpreter {
                     .cloned()
                 {
                     Some(rules) => Some(rules),
+                    None if replaced => None,
                     None => {
                         let alt_fcn_path = get_path_string(fcn, Some(&self.current_module_path))?;
                         self.compiled_policy
@@ -3255,7 +3289,15 @@ impl Interpreter {
 
                 if let Some(rules) = rules {
                     for (rule, _) in rules.iter() {
-                        if let Rule::Default { value, .. } = rule.as_ref() {
+                        if let Rule::Default { value, args, .. } = rule.as_ref() {
+                            if replaced && args.len() != params.len() {
+                                errors.push(span.error(&format!(
+                                    "mismatch in number of arguments. supplied {}, expected {}",
+                                    params.len(),
+                                    args.len()
+                                )));
+                                continue;
+                            }
                             match self.eval_expr(value) {
                                 Ok(v) => results.push(v),
                                 Err(e) if is_evaluation_limit_error(&e) => {
