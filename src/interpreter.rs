@@ -296,6 +296,8 @@ struct Context {
     output_expr: Option<ExprRef>,
     value: Value,
     result: Option<QueryResult>,
+    // The first scope of the user query whose results are gathered.
+    query_scope_start: usize,
     results: QueryResults,
     is_compr: bool,
     rule_ref: Option<ExprRef>,
@@ -313,6 +315,7 @@ impl Default for Context {
             output_expr: None,
             value: Value::Undefined,
             result: None,
+            query_scope_start: 0,
             results: QueryResults::default(),
             is_compr: false,
             rule_ref: None,
@@ -1242,16 +1245,12 @@ impl Interpreter {
                     _ => self.eval_expr(expr)?,
                 };
 
-                if let Some(ctx) = self.contexts.last_mut() {
-                    if let Some(result) = &mut ctx.result {
-                        result
-                            .expressions
-                            .push(Self::make_expression_result(span, &Value::Bool(true)));
-                    }
-                }
-
                 // https://github.com/open-policy-agent/opa/issues/1622#issuecomment-520547385
-                matches!(value, Value::Bool(false) | Value::Undefined)
+                let holds = matches!(value, Value::Bool(false) | Value::Undefined);
+                if holds {
+                    self.push_true_expression_result(span);
+                }
+                holds
             }
             Literal::SomeVars { span, vars, .. } => {
                 for var in vars {
@@ -1278,16 +1277,21 @@ impl Interpreter {
                 domain,
                 query,
             } => {
-                if let Some(ctx) = self.contexts.last_mut() {
-                    if let Some(result) = &mut ctx.result {
-                        result
-                            .expressions
-                            .push(Self::make_expression_result(span, &Value::Bool(true)));
-                    }
+                let holds = self.eval_every(span, key, value, domain, query)?;
+                if holds {
+                    self.push_true_expression_result(span);
                 }
-                self.eval_every(span, key, value, domain, query)?
+                holds
             }
         })
+    }
+
+    fn push_true_expression_result(&mut self, span: &Span) {
+        if let Some(result) = self.contexts.last_mut().and_then(|ctx| ctx.result.as_mut()) {
+            result
+                .expressions
+                .push(Self::make_expression_result(span, &Value::Bool(true)));
+        }
     }
 
     fn copy_explicit_data_with_override_markers(
@@ -1721,10 +1725,10 @@ impl Interpreter {
             self.current_scope_mut()?.clone_from(scope);
         } else {
             Self::clear_scope(self.current_scope_mut()?);
-            self.get_current_context_mut()?
-                .result
-                .clone_from(&frame.query_result);
         }
+        self.get_current_context_mut()?
+            .result
+            .clone_from(&frame.query_result);
         Ok(())
     }
 
@@ -2096,14 +2100,7 @@ impl Interpreter {
             };
 
             if let Some(mut current_result) = result_opt {
-                if let Some(scope) = self.scopes.last() {
-                    for (name, value) in scope.iter() {
-                        current_result
-                            .bindings
-                            .as_object_mut()?
-                            .insert(Value::String(name.to_string().into()), value.clone());
-                    }
-                }
+                self.add_query_bindings(&mut current_result)?;
                 if current_result.expressions.len() == 1 // Single expression query
                     || current_result // Multi expression query where no value is false
                        .expressions
@@ -2263,6 +2260,7 @@ impl Interpreter {
                     .expressions
                     .push(Self::make_expression_result(&stmt.span, &Value::Bool(true)));
             }
+            let query_result = self.get_current_context()?.result.clone();
             let saved_scope = Some(self.current_scope()?.clone());
             let module_idx = self.current_module_index;
             let Some(BindingPlan::SomeIn {
@@ -2298,7 +2296,7 @@ impl Interpreter {
                 target: None,
                 previous_loop_value: None,
                 saved_scope,
-                query_result: None,
+                query_result,
                 saved_state: None,
                 started: false,
                 success: false,
@@ -2316,24 +2314,31 @@ impl Interpreter {
         }
     }
 
-    fn gather_failed_statement_result(&mut self) -> Result<()> {
+    fn gather_failed_statement_result(&mut self, num_stmts: usize) -> Result<()> {
+        // Only a query with one statement reports its false value. A query with
+        // several statements, one of which fails, has no result.
+        if num_stmts != 1 {
+            return Ok(());
+        }
         if let Some(mut result) = self.get_current_context()?.result.clone() {
-            if let Some(scope) = self.scopes.last() {
-                for (name, value) in scope {
-                    result
-                        .bindings
-                        .as_object_mut()?
-                        .insert(Value::String(name.to_string().into()), value.clone());
-                }
-            }
-            if result.expressions.len() == 1
-                || !result.expressions.is_empty()
-                    && result
-                        .expressions
-                        .iter()
-                        .all(|v| v.value != Value::Undefined && v.value != Value::Bool(false))
-            {
+            self.add_query_bindings(&mut result)?;
+            if result.expressions.len() == 1 {
                 self.get_current_context_mut()?.results.result.push(result);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the variables of every scope of the user query, also those of
+    /// enclosing loops.
+    fn add_query_bindings(&self, result: &mut QueryResult) -> Result<()> {
+        let start = self.get_current_context()?.query_scope_start;
+        for (name, value) in self.scopes.iter().skip(start).flatten() {
+            if *value != Value::Undefined {
+                result
+                    .bindings
+                    .as_object_mut()?
+                    .insert(Value::String(name.to_string().into()), value.clone());
             }
         }
         Ok(())
@@ -2432,7 +2437,7 @@ impl Interpreter {
                     } else {
                         success = false;
                         if current.loops.is_none() {
-                            self.gather_failed_statement_result()?;
+                            self.gather_failed_statement_result(stmts.len())?;
                         }
                     }
                     continue;
@@ -4492,9 +4497,6 @@ impl Interpreter {
 
     pub fn eval_rule(&mut self, module: &Ref<Module>, rule: &Ref<Rule>) -> Result<()> {
         self.check_execution_time()?;
-        // Set current module index
-        self.current_module_index = self.find_module_index(module);
-
         // Skip reprocessing rule
         if self.processed.contains(rule) {
             return Ok(());
@@ -4566,6 +4568,7 @@ impl Interpreter {
             value: Value::new_set(),
             // Request that results be gathered.
             result: Some(QueryResult::default()),
+            query_scope_start: self.scopes.len(),
             ..Context::default()
         });
 
