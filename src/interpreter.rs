@@ -3363,6 +3363,7 @@ impl Interpreter {
 
     fn ensure_module_evaluated(&mut self, path: &[String]) -> Result<()> {
         self.check_execution_time()?;
+        let mut evaluated_packages: BTreeSet<Vec<String>> = BTreeSet::new();
         for module in self.compiled_policy.modules.clone().iter().cloned() {
             if Some(&module) == self.module.as_ref() {
                 // Prevent cyclic evaluation.
@@ -3433,8 +3434,21 @@ impl Interpreter {
                 })();
                 self.set_current_module(prev_module)?;
                 default_result?;
-                self.mark_processed(&module_value_components)?;
+                evaluated_packages.insert(
+                    module_value_components
+                        .iter()
+                        .map(|component| (*component).to_string())
+                        .collect::<Vec<_>>(),
+                );
+                self.memory_check()?;
             }
+        }
+
+        // Mark packages processed only after all of their modules have been
+        // evaluated; otherwise rules of later modules would read partial data.
+        for package in &evaluated_packages {
+            self.check_execution_time()?;
+            self.mark_processed(&package.iter().map(String::as_str).collect::<Vec<_>>())?;
         }
 
         Ok(())

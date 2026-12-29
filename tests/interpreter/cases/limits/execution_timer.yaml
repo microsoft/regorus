@@ -88,3 +88,24 @@ cases:
     time_source:
       default_increment_ms: 5
     want_result: 5
+
+  # Each of the packages checks the timer when it is marked as evaluated.
+  - note: timer applies while packages without rules are read
+    data: {}
+    modules: [
+      "package a.m0", "package a.m1", "package a.m2", "package a.m3", "package a.m4",
+      "package a.m5", "package a.m6", "package a.m7", "package a.m8", "package a.m9",
+      "package a.m10", "package a.m11", "package a.m12", "package a.m13", "package a.m14",
+      "package a.m15", "package a.m16", "package a.m17", "package a.m18", "package a.m19",
+      "package a.m20", "package a.m21", "package a.m22", "package a.m23", "package a.m24",
+      "package a.m25", "package a.m26", "package a.m27", "package a.m28", "package a.m29",
+      "package a.m30", "package a.m31", "package a.m32", "package a.m33", "package a.m34",
+      "package a.m35", "package a.m36", "package a.m37", "package a.m38", "package a.m39"
+    ]
+    query: data.a
+    execution_timer:
+      limit_ms: 30
+      check_interval: 1
+    time_source:
+      default_increment_ms: 1
+    error: execution exceeded time limit

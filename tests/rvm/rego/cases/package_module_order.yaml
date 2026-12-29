@@ -1,0 +1,255 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The value of a package does not depend on the order in which its modules were added.
+cases:
+  - note: order_version_then_r_then_q
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        r if not q
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: order_version_then_q_then_r
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package test
+        r if not q
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: order_r_then_version_then_q
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        r if not q
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: order_r_then_q_then_version
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        r if not q
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package test
+        version := 1
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: order_q_then_version_then_r
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        r if not q
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: order_q_then_r_then_version
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package test
+        r if not q
+      - |
+        package test
+        version := 1
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "q": true}
+
+  - note: other_input
+    data: {}
+    input: {"n": 5}
+    modules:
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        r if not q
+      - |
+        package test
+        q if input.n > 10
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "r": true}
+
+  - note: read_through_the_parent_package
+    data: {}
+    input: {"n": 20}
+    modules:
+      - |
+        package pkg.test
+        version := 1
+      - |
+        package pkg.test
+        r if not q
+      - |
+        package pkg.test
+        q if input.n > 10
+      - |
+        package main
+        result := data.pkg
+    query: data.main.result
+    want_result: {"test": {"version": 1, "q": true}}
+
+  - note: rule_reads_a_default_of_its_module
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        default level := 1
+        warn if level > 0
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "level": 1, "warn": true}
+
+  - note: rule_reads_a_default_of_a_later_module
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        version := 1
+      - |
+        package test
+        warn if level > 0
+      - |
+        package test
+        default level := 1
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"version": 1, "level": 1, "warn": true}
+
+  - note: chain_through_all_modules
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        a := 1
+      - |
+        package test
+        b := c + 1
+      - |
+        package test
+        c := d + 1
+      - |
+        package test
+        d := a + 1
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"a": 1, "b": 4, "c": 3, "d": 2}
+
+  - note: function_in_a_later_module
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        a := 1
+      - |
+        package test
+        b := inc(a)
+      - |
+        package test
+        inc(x) := x + 1
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"a": 1, "b": 2}
+
+  - note: partial_set_filled_by_two_modules
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        a := 1
+      - |
+        package test
+        n := count(items)
+      - |
+        package test
+        items contains "x"
+      - |
+        package test
+        items contains "y"
+      - |
+        package main
+        result := data.test
+    query: data.main.result
+    want_result: {"a": 1, "n": 2, "items": {"set!": ["x", "y"]}}
