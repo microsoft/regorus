@@ -83,7 +83,7 @@ mod tests {
         example_rego: Option<String>,
         #[serde(default)]
         data: Option<crate::Value>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_optional_value")]
         input: Option<crate::Value>,
         #[serde(default)]
         context: Option<crate::Value>,

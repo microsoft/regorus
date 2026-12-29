@@ -39,6 +39,59 @@ fn dependencies(count: usize, functions: bool) -> String {
     policy
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "requires native-stack subprocess isolation")]
+fn configurable_native_evaluation_depth() {
+    on_execution_stack("configurable_native_evaluation_depth", || {
+        let rule = "data.probe.r0";
+        let mut original = Engine::new();
+        original
+            .add_policy(
+                "depth.rego".into(),
+                format!("package probe\nsafe := 7\n{}", dependencies(24, false)),
+            )
+            .unwrap();
+        assert_eq!(
+            original.eval_rule(rule.into()).unwrap_err().to_string(),
+            "native evaluation nesting exceeds limit 64"
+        );
+
+        let mut configured = original.clone();
+        configured.set_max_native_evaluation_depth(128);
+        assert_eq!(configured.eval_rule(rule.into()).unwrap(), Value::from(42));
+        assert_eq!(
+            original.eval_rule(rule.into()).unwrap_err().to_string(),
+            "native evaluation nesting exceeds limit 64"
+        );
+
+        let mut cloned = configured.clone();
+        let entrypoint = regorus::Rc::from(rule);
+        let compiled = configured.compile_with_entrypoint(&entrypoint).unwrap();
+        configured.set_max_native_evaluation_depth(8);
+        assert_eq!(
+            configured.eval_rule(rule.into()).unwrap_err().to_string(),
+            "native evaluation nesting exceeds limit 8"
+        );
+        assert_eq!(
+            configured.eval_rule("data.probe.safe".into()).unwrap(),
+            Value::from(7)
+        );
+        assert_eq!(cloned.eval_rule(rule.into()).unwrap(), Value::from(42));
+        let lowered = configured.compile_with_entrypoint(&entrypoint).unwrap();
+        assert_eq!(
+            lowered
+                .eval_with_input(Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "native evaluation nesting exceeds limit 8"
+        );
+        assert_eq!(
+            compiled.eval_with_input(Value::Null).unwrap(),
+            Value::from(42)
+        );
+    });
+}
+
 fn check_interpreter(policy: &str, input: Value, rule: &str, expected: Value) -> Engine {
     let mut engine = Engine::new();
     engine
