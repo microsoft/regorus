@@ -24,11 +24,6 @@ impl<'a> Compiler<'a> {
         path == "print" || builtins::BUILTINS.contains_key(path)
     }
 
-    /// Check if a function path is a user-defined function rule
-    pub(super) fn is_user_defined_function(&self, rule_path: &str) -> bool {
-        self.policy.inner.rules.contains_key(rule_path)
-    }
-
     /// Get builtin index for a builtin function
     pub(super) fn get_builtin_index(&mut self, builtin_name: &str) -> Result<u16> {
         if !self.is_builtin(builtin_name) {

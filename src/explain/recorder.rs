@@ -249,11 +249,11 @@ pub struct CheckEvent<'a> {
 #[non_exhaustive]
 pub struct BodyEndEvent<'a> {
     /// [`Success`](Outcome::Success) when the body ran to its end,
-    /// [`Failure`](Outcome::Failure) when it stopped early.
+    /// [`Failure`](Outcome::Failure) when it stopped early or, for a complete
+    /// rule or a function, produced no value.
     pub outcome: Outcome,
     /// For a complete rule or a function whose body succeeded, the value the
-    /// body produced. It can be undefined, for example when the body's
-    /// iteration matched nothing.
+    /// body produced.
     pub result: Option<&'a Value>,
 }
 

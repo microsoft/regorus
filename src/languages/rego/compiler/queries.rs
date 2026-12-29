@@ -260,7 +260,7 @@ impl<'a> Compiler<'a> {
             ast::Literal::Expr { expr, .. } => {
                 let assert_condition = !matches!(expr.as_ref(), ast::Expr::AssignExpr { .. });
                 let _condition_reg =
-                    self.compile_rego_expr_with_span(expr, &stmt.span, assert_condition)?;
+                    self.compile_statement_expr(expr, &stmt.span, assert_condition)?;
             }
             ast::Literal::SomeIn { .. } => {
                 return Err(CompilerError::SomeInNotHoisted.at(&stmt.span));
@@ -281,7 +281,7 @@ impl<'a> Compiler<'a> {
             }
             ast::Literal::NotExpr { expr, .. } => {
                 let expr_reg = self.with_soft_assert_mode(true, |compiler| {
-                    compiler.compile_rego_expr_with_span(expr, expr.span(), false)
+                    compiler.compile_statement_expr(expr, expr.span(), false)
                 })?;
 
                 let negated_reg = self.alloc_register()?;

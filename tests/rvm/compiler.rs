@@ -1204,3 +1204,19 @@ fn explicit_host_await_guard_reuses_registers_in_wide_rule() -> anyhow::Result<(
     ));
     Ok(())
 }
+
+#[test]
+fn null_input_differs_from_no_input() -> anyhow::Result<()> {
+    let program = compile_rule("package test\np := [x | x := input]\n");
+    for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+        let mut vm = RegoVM::new();
+        vm.set_execution_mode(mode);
+        vm.load_program(program.clone());
+        assert_eq!(vm.execute()?, Value::new_array());
+        vm.set_input(Value::Null);
+        assert_eq!(vm.execute()?, Value::from(vec![Value::Null]));
+        vm.set_input(Value::Undefined);
+        assert_eq!(vm.execute()?, Value::new_array());
+    }
+    Ok(())
+}
