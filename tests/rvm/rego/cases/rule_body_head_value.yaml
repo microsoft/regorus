@@ -2,7 +2,6 @@
 # without a value is `true`.
 cases:
   - note: false_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -13,7 +12,6 @@ cases:
     want_result: false
 
   - note: value_from_input
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -24,7 +22,6 @@ cases:
     want_result: false
 
   - note: string_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -35,7 +32,6 @@ cases:
     want_result: "a"
 
   - note: null_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -47,7 +43,6 @@ cases:
     want_result: [null]
 
   - note: third_body
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -98,7 +93,6 @@ cases:
     want_result: true
 
   - note: equals_head
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -109,7 +103,6 @@ cases:
     want_result: false
 
   - note: value_from_own_body
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -120,7 +113,6 @@ cases:
     want_result: 2
 
   - note: undefined_in_first_body
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -131,7 +123,6 @@ cases:
     want_result: 2
 
   - note: undefined_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -142,7 +133,6 @@ cases:
     want_result: "#undefined"
 
   - note: undefined_value_with_default
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -154,7 +144,6 @@ cases:
     want_result: "d"
 
   - note: default_and_false_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -166,7 +155,6 @@ cases:
     want_result: false
 
   - note: negated
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -178,7 +166,6 @@ cases:
     want_result: true
 
   - note: used_as_condition
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -191,7 +178,6 @@ cases:
     want_result: "deny"
 
   - note: second_definition
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -203,7 +189,6 @@ cases:
     want_result: 2
 
   - note: same_value_in_two_definitions
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -215,7 +200,6 @@ cases:
     want_result: "a"
 
   - note: dotted_rule
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -226,7 +210,6 @@ cases:
     want_result: 4
 
   - note: value_from_rule
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -238,7 +221,6 @@ cases:
     want_result: 7
 
   - note: object_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -249,7 +231,6 @@ cases:
     want_result: {"a": false}
 
   - note: call_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -260,7 +241,6 @@ cases:
     want_result: 2
 
   - note: comprehension_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -271,7 +251,6 @@ cases:
     want_result: [1, 2]
 
   - note: comprehension_over_body_variable
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -282,7 +261,6 @@ cases:
     want_result: [1, 2]
 
   - note: loop_in_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -293,7 +271,6 @@ cases:
     want_result: 9
 
   - note: loop_in_value_of_every_body
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -304,7 +281,6 @@ cases:
     want_result: 9
 
   - note: function_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -316,7 +292,6 @@ cases:
     want_result: [1, 3, 4]
 
   - note: function_false_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -328,7 +303,6 @@ cases:
     want_result: [false]
 
   - note: function_pattern
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -351,7 +325,6 @@ cases:
     want_result: true
 
   - note: function_loop_in_value
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
     modules:
@@ -423,7 +396,6 @@ cases:
     want_result: {"a": 1, "b": 1}
 
   - note: v0_false_value
-    allow_interpreter_incorrect_behavior: true
     rego_v0: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
@@ -435,7 +407,6 @@ cases:
     want_result: false
 
   - note: v0_value
-    allow_interpreter_incorrect_behavior: true
     rego_v0: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
@@ -458,7 +429,6 @@ cases:
     want_result: true
 
   - note: v0_function
-    allow_interpreter_incorrect_behavior: true
     rego_v0: true
     data: {}
     input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
@@ -472,7 +442,6 @@ cases:
 
   # Bodies share registers, so their number is not limited by them.
   - note: many_bodies
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"n": 40}
     modules:
@@ -563,7 +532,6 @@ cases:
     want_result: {"a": 40, "b": 40, "c": 40, "d": 40, "e": 40}
 
   - note: many_function_bodies
-    allow_interpreter_incorrect_behavior: true
     data: {}
     input: {"n": 40}
     modules:
@@ -694,3 +662,22 @@ cases:
         p[k] := 1 if { false; k := "x" } else := 2 if { k := "y" }
     query: data.test.p
     want_result: {"y": 2}
+
+  - note: comprehension_with_statements_out_of_order
+    input: {"xs": [1, 2], "ok": true}
+    modules:
+      - |
+        package test
+        p := [y | y = x * 10; x = input.xs[_]] if { input.missing } { input.ok }
+    query: data.test.p
+    want_result: [10, 20]
+
+  - note: comprehension_uses_a_variable_of_the_body
+    input: {"xs": [1, 2]}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p = [y | y = x * k; x = input.xs[_]] { k := 1; k > 1 } { k := 3 }
+    query: data.test.p
+    want_result: [3, 6]
