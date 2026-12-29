@@ -518,6 +518,11 @@ fn yaml_test_impl(file: &str) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(not(all(feature = "base64", feature = "net", feature = "yaml")))]
+    if std::path::Path::new(file).file_name() == Some(std::ffi::OsStr::new("is_valid.yaml")) {
+        return Ok(());
+    }
+
     let yaml_str = fs::read_to_string(file)?;
     let test: YamlTest = yaml_serde::from_str(&yaml_str)?;
 
