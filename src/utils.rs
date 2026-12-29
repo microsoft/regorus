@@ -72,19 +72,6 @@ fn append_raw_path_component_to(path: &mut String, component: &str) {
     path.push_str(component);
 }
 
-pub(crate) fn append_path_value_component(path: &str, component: &Value) -> Result<String> {
-    match component {
-        Value::String(value) => append_path_component(path, value.as_ref()),
-        value => {
-            if path.is_empty() {
-                Ok(value.to_string())
-            } else {
-                Ok(format!("{path}.{value}"))
-            }
-        }
-    }
-}
-
 pub(crate) fn format_path_components(components: &[PathComponent]) -> Result<String> {
     let mut path = String::new();
     for component in components {

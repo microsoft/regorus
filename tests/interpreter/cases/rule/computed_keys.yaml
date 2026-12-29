@@ -1,0 +1,520 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A rule with a computed key, such as `s[u].marked`, can define a part of the
+# document that a rule with constant keys, such as `s.first.size`, defines too.
+# These cases run only in the interpreter: the RVM takes the name of the variable
+# for the key, or rejects the two kinds of heads in one document.
+cases:
+  - note: key that is set
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        default r := false
+        r if not s.first.marked
+    query: data.test.r
+    want_result: false
+
+  - note: key that is not set
+    data: {}
+    input: {"marked": ["second"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        default r := false
+        r if not s.first.marked
+    query: data.test.r
+    want_result: true
+
+  - note: reference through data
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        default r := false
+        r if not data.test.s.first.marked
+    query: data.test.r
+    want_result: false
+
+  - note: reference from another package
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+      - |
+        package other
+        import rego.v1
+        import data.test.s
+        default r := false
+        r if not s.first.marked
+    query: data.other.r
+    want_result: false
+
+  - note: rules in two files
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.first.size := 1
+        default r := false
+        r if not s.first.marked
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+    query: data.test.r
+    want_result: false
+
+  - note: rule of an outer package
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[x].v := 1 if x := "c"
+      - |
+        package test.p
+        import rego.v1
+        c.w := 2
+        q := {"v": c.v, "w": c.w}
+    query: data.test.p.q
+    want_result: {"v": 1, "w": 2}
+
+  - note: whole object
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        p := s.first
+    query: data.test.p
+    want_result: {"marked": true, "size": 1}
+
+  - note: one key after the other
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x].a := 1 if x := "first"
+        s[x].b := 2 if x := "first"
+        s.first.size := 3
+        p := {"size": s.first.size, "a": s.first.a, "b": s.first.b, "all": s.first}
+    query: data.test.p
+    want_result: {"size": 3, "a": 1, "b": 2, "all": {"a": 1, "b": 2, "size": 3}}
+
+  - note: key below the value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x].v := {"k": 1} if x := "first"
+        s.first.size := 3
+        p := s.first.v.k
+    query: data.test.p
+    want_result: 1
+
+  - note: computed key after a constant one
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.first[k].v := 1 if k := "x"
+        s[u].x.w := 2 if u := "first"
+        s.first.x.size := 3
+        p := s.first.x
+    query: data.test.p
+    want_result: {"size": 3, "v": 1, "w": 2}
+
+  - note: two computed keys
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u][k].v := 1 if { u := "first"; k := "x" }
+        s.first.x.size := 3
+        p := s.first.x.v
+    query: data.test.p
+    want_result: 1
+
+  - note: with
+    data: {}
+    input: {"marked": []}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        default r := false
+        r if not s.first.marked with input.marked as ["first"]
+        other if not s.first.marked
+    query: data.test.r
+    want_result: false
+
+  - note: with and then without
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if some u in input.marked
+        s.first.size := 1
+        p if { s.first.marked; not s.first.marked with input.marked as []; s.first.marked }
+    query: data.test.p
+    want_result: true
+
+  - note: default gives way
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first.marked := false
+        s[u].marked := true if some u in input.marked
+        p := s.first.marked
+    query: data.test.p
+    want_result: true
+
+  - note: default gives way for the query itself
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first.marked := false
+        s[u].marked := true if some u in input.marked
+    query: data.test.s.first.marked
+    want_result: true
+
+  - note: default gives way after a read of another key
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first.marked := false
+        s[u].marked := true if some u in input.marked
+        p := {"other": [1 | s.first.other], "marked": s.first.marked}
+    query: data.test.p
+    want_result: {"other": [], "marked": true}
+
+  - note: default gives way with a data reference
+    data: {}
+    input: {"marked": ["first"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first.marked := false
+        s[u].marked := true if some u in input.marked
+        p := data.test.s[u].marked if u := "first"
+    query: data.test.p
+    want_result: true
+
+  # OPA loses the default when a rule with a computed key defines another key.
+  - note: default of a key that no rule defines
+    data: {}
+    input: {"marked": ["second"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first.marked := false
+        s[u].marked := true if some u in input.marked
+        p := s.first.marked
+    query: data.test.p
+    want_result: false
+
+  - note: default object gives way
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.first := {"foo": 1}
+        s[u].marked := true if u := "first"
+        default p := "undefined"
+        p := s.first.foo
+    query: data.test.p
+    want_result: "undefined"
+
+  - note: sets
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u] contains 1 if u := "first"
+        s.first contains 2
+        p := {"n": count(s.first), "has": 1 in s.first}
+    query: data.test.p
+    want_result: {"n": 2, "has": true}
+
+  - note: equal values
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].size := 1 if u := "first"
+        s.first.size := 1
+        p := s.first.size
+    query: data.test.p
+    want_result: 1
+
+  - note: conflict
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].size := 2 if u := "first"
+        s.first.size := 1
+        p := s.first.size
+    query: data.test.p
+    error: rule conflicts with rule
+
+  - note: conflict with a whole object
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u] := {"size": 2} if u := "first"
+        s.first.size := 1
+        p := s.first.size
+    query: data.test.p
+    error: complete rules should not produce multiple outputs
+
+  - note: constant keys only
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p.a := p.b
+        p.b := 1
+    query: data.test.p
+    want_result: {"a": 1, "b": 1}
+
+  - note: rule reads a key that it cannot define
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].marked := true if { u := "second"; s.first.size == 1; not s.first.other }
+        s.first.size := 1
+        p := {"second": s.second.marked, "size": s.first.size}
+    query: data.test.p
+    want_result: {"second": true, "size": 1}
+
+  - note: only computed keys and a rule that reads another key
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[u].a := true if { u := "k"; s.k.b }
+        s[u].b := true if u := "k"
+        p := s.k
+    query: data.test.p
+    want_result: {"a": true, "b": true}
+
+  - note: constant number as a key
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[1] := q
+        p.a := 2
+        q := p.a
+    query: data.test.q
+    want_result: 2
+
+  # The rule with the computed key can define `p.a` too, so OPA rejects this.
+  - note: recursion
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[x] := p.a if x := "b"
+        p.a := 1
+    query: data.test.p
+    error: recursion detected when evaluating rule
+
+  - note: recursion through another rule
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x] := p if x := "b"
+        s.a := 1
+        p := s.a
+    query: data.test.p
+    error: recursion detected when evaluating rule
+
+  # The rule cannot define the key that it reads, so this is not recursion.
+  - note: rule reads another key at a computed index
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a.w := 1
+        s[x].v := true if { x := "b"; k := "w"; s.a[k] == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule reads another key at a raw string
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a.w := 1
+        s[x].v := true if { x := "b"; s.a[`w`] == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule reads an array item
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a := [1, 2]
+        s[x].v := true if { x := "b"; s.a[0] == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule reads below a computed index
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a.w := 1
+        s[x].v := true if { x := "b"; k := "a"; s[k].w == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule reads below a computed index of data
+    input: {"k": "a"}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a.w := 1
+        s[x].v := true if { x := "b"; data.test.s[input.k].w == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule reads below two computed indices
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a.w := 1
+        s[x].v := true if { x := "b"; k := "a"; l := "w"; s[k][l] == 1 }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: rule with constant keys first reads another key
+    modules:
+      - |
+        package test
+        import rego.v1
+        s.a[k].v := 1 if { k := "x"; not s.b.other }
+        s.a.x.w := 1
+        p := s.a.x.v
+    query: data.test.p
+    want_result: 1
+
+  - note: default at a boolean key is not needed
+    modules:
+      - |
+        package test
+        import rego.v1
+        default s.a[true] := false
+        s[x].v := true if { x := "b"; not s.a.other }
+    query: data.test.s.b.v
+    want_result: true
+
+  - note: raw string and dotted keys are the same
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x].v := 1 if x := "a"
+        s.a.w := 2
+        p := {"dot": s.a.v, "raw": s[`a`][`v`], "data": data.test.s.a[`v`]}
+    query: data.test.p
+    want_result: {"dot": 1, "raw": 1, "data": 1}
+
+  # OPA rejects a modifier for a part of a rule. The given value replaces only its own part.
+  - note: with modifier below the key
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x].v := true if some x in ["a", "b"]
+        s.a.w := 1
+        p := {"with": y, "without": s} if y := s with data.test.s.a.v as false
+    query: data.test.p
+    want_result: {"with": {"a": {"v": false, "w": 1}, "b": {"v": true}}, "without": {"a": {"v": true, "w": 1}, "b": {"v": true}}}
+
+  - note: with modifier at the key
+    modules:
+      - |
+        package test
+        import rego.v1
+        s[x].v := true if some x in ["a", "b"]
+        s.a.w := 1
+        p := {"with": y, "without": s} if y := s with data.test.s.a as {}
+    query: data.test.p
+    want_result: {"with": {"a": {}, "b": {"v": true}}, "without": {"a": {"v": true, "w": 1}, "b": {"v": true}}}

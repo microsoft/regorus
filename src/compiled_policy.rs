@@ -210,6 +210,9 @@ pub(crate) struct TargetInfo {
     pub(crate) effect_path: Rc<str>,
 }
 
+/// The keys of a rule head from the first computed one on (`None` for a computed key).
+pub(crate) type RuleHeadKeys = (Vec<Option<Value>>, Ref<Rule>);
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompiledPolicyData {
     pub(crate) modules: Rc<Vec<Ref<Module>>>,
@@ -218,6 +221,9 @@ pub(crate) struct CompiledPolicyData {
     pub(crate) rules: Map<String, Vec<Ref<Rule>>>,
     pub(crate) default_rules: Map<String, Vec<DefaultRuleInfo>>,
     pub(crate) rule_path_components: Map<String, Vec<String>>,
+    // The heads of all rules, by their keys up to the first computed one, such as
+    // `data.a.s` for `s[x].v`.
+    pub(crate) rule_heads: BTreeMap<Vec<Value>, Vec<RuleHeadKeys>>,
     // Keyed by the index of the declaring module and the alias path: an import binds only in its own file.
     pub(crate) imports: BTreeMap<(u32, String), Ref<Expr>>,
     pub(crate) functions: FunctionTable,
