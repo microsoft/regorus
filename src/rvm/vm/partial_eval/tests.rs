@@ -717,17 +717,37 @@ fn host_await_identifiers_consume_unknowns() -> anyhow::Result<()> {
         let mut settings = PartialEvalSettings::default();
         settings.unknowns = keys(&["other"]);
         machine.set_partial_eval_settings(settings);
-        let result = machine.partial_eval("data.test.allow")?;
-        assert_eq!(result.status, ResidualStatus::Exact);
-        assert_eq!(
-            result.result,
-            if respond {
-                Value::Bool(true)
-            } else {
-                Value::Undefined
-            }
-        );
+        let result = machine.partial_eval("data.test.allow");
+        if respond {
+            let result = result?;
+            assert_eq!(result.status, ResidualStatus::Exact);
+            assert_eq!(result.result, Value::Bool(true));
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ExplainError::Vm(VmError::HostAwaitResponseMissing { .. }))
+                ),
+                "{result:?}"
+            );
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn missing_host_response_after_an_unknown_read_is_unsupported() -> anyhow::Result<()> {
+    let mut machine = vm(
+        "package test\nallow if not input.u\nallow if { not input.u; __builtin_host_await(1, \"id\") }",
+    )?;
+    machine.set_input(Value::new_object());
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = keys(&["u"]);
+    machine.set_partial_eval_settings(settings);
+    assert_eq!(
+        machine.partial_eval("data.test.allow")?.status,
+        ResidualStatus::Unsupported
+    );
     Ok(())
 }
 

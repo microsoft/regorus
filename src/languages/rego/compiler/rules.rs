@@ -208,7 +208,10 @@ impl<'a> Compiler<'a> {
         Ok(index)
     }
 
-    fn find_module_index_for_rule(&self, rule_ref: &crate::ast::NodeRef<Rule>) -> Result<u32> {
+    pub(super) fn find_module_index_for_rule(
+        &self,
+        rule_ref: &crate::ast::NodeRef<Rule>,
+    ) -> Result<u32> {
         let rule = rule_ref.as_ref();
 
         for (module_idx, module) in self.policy.get_modules().iter().enumerate() {
@@ -220,6 +223,17 @@ impl<'a> Compiler<'a> {
         }
 
         Ok(0)
+    }
+
+    pub(super) fn module_package(&self, module_index: u32) -> Result<String> {
+        let module = self
+            .policy
+            .get_modules()
+            .get(module_index as usize)
+            .ok_or_else(|| CompilerError::General {
+                message: format!("module {module_index} not found"),
+            })?;
+        Ok(get_path_string(&module.package.refr, Some("data")).map_err(CompilerError::from)?)
     }
 
     fn find_module_package_and_index_for_rule(
@@ -482,7 +496,9 @@ impl<'a> Compiler<'a> {
 
                     let result_register = self.alloc_register()?;
 
+                    // Another package can define the same rule path.
                     self.current_module_index = self.find_module_index_for_rule(rule_ref)?;
+                    self.current_package = self.module_package(self.current_module_index)?;
 
                     let (key_expr, value_expr) = match head {
                         RuleHead::Compr { refr, assign, .. } => {

@@ -24,7 +24,9 @@ impl RegoVM {
         self.builtin_limit_exceeded
             || matches!(
                 err,
-                VmError::TimeLimitExceeded { .. }
+                // Not a limit: "no answer" must not look like "undefined".
+                VmError::HostAwaitResponseMissing { .. }
+                    | VmError::TimeLimitExceeded { .. }
                     | VmError::RuleCallDepthExceeded { .. }
                     | VmError::MemoryLimitExceeded { .. }
                     | VmError::MemoryBudgetExceeded { .. }
