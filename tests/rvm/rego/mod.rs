@@ -108,20 +108,6 @@ struct CaseId {
 /// Cases whose result still depends on the execution mode: (file, note).
 /// Remove an entry once the two modes agree.
 const KNOWN_MODE_DIFFERENCES: &[(&str, &str)] = &[
-    // Suspendable mode skips the remaining bodies of a partial rule.
-    (
-        "comprehensions.yaml",
-        "partial_object_independent_body_inherits_head_comprehension_output",
-    ),
-    (
-        "partial_object_rules.yaml",
-        "partial_object_parity_does_not_reverse_negated_decision",
-    ),
-    // Suspendable mode does not evaluate every rule when reading a package.
-    (
-        "virtual_data_document_lookup.yaml",
-        "nested_subobject_with_cache_hits",
-    ),
     // Suspendable mode fails the query on an error inside a comprehension.
     (
         "rule_body_isolation.yaml",

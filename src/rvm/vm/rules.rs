@@ -190,24 +190,7 @@ impl RegoVM {
                             }
                         }
 
-                        // Independent bodies of partial rules accumulate their
-                        // contributions. `else` bodies (and all complete/function
-                        // rules) preserve first-success semantics.
-                        let next_is_else = rule_info
-                            .else_bodies
-                            .get(def_idx)
-                            .and_then(|bodies| {
-                                body_entry_point_idx
-                                    .checked_add(1)
-                                    .and_then(|next_idx| bodies.get(next_idx))
-                            })
-                            .copied()
-                            .unwrap_or(false);
-                        if !matches!(
-                            rule_info.rule_type,
-                            RuleType::PartialSet | RuleType::PartialObject
-                        ) || next_is_else
-                        {
+                        if rule_info.body_success_ends_definition(def_idx, body_entry_point_idx) {
                             break;
                         }
                     }
@@ -863,13 +846,15 @@ impl RegoVM {
             }
         }
 
-        if let Some(definition_bodies) = rule_info
-            .definitions
-            .get(frame_data.current_definition_index)
-        {
-            frame_data.current_body_index = definition_bodies.len();
-        } else {
-            self.increment_counter(&mut frame_data.current_body_index, "rule body index")?;
+        let definition = frame_data.current_definition_index;
+        match rule_info.definitions.get(definition) {
+            Some(bodies)
+                if rule_info
+                    .body_success_ends_definition(definition, frame_data.current_body_index) =>
+            {
+                frame_data.current_body_index = bodies.len();
+            }
+            _ => self.increment_counter(&mut frame_data.current_body_index, "rule body index")?,
         }
         self.rule_frame_schedule_segment(frame_data, rule_info)
     }
