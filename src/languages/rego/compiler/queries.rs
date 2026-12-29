@@ -261,7 +261,7 @@ impl<'a> Compiler<'a> {
             ast::Literal::Expr { expr, .. } => {
                 let assert_condition = !matches!(expr.as_ref(), ast::Expr::AssignExpr { .. });
                 let _condition_reg =
-                    self.compile_rego_expr_with_span(expr, &stmt.span, assert_condition)?;
+                    self.compile_statement_expr(expr, &stmt.span, assert_condition)?;
             }
             ast::Literal::SomeIn { .. } => {
                 return Err(CompilerError::SomeInNotHoisted.at(&stmt.span));
@@ -302,7 +302,7 @@ impl<'a> Compiler<'a> {
                         compiler.loop_expr_register_map.insert(call.clone(), reg);
                         lifted.push(call);
                     }
-                    let result = compiler.compile_rego_expr_with_span(expr, expr.span(), false);
+                    let result = compiler.compile_statement_expr(expr, expr.span(), false);
                     for call in &lifted {
                         compiler.loop_expr_register_map.remove(call);
                     }

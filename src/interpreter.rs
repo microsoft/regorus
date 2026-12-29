@@ -155,11 +155,13 @@ struct StatementLoop<'a> {
 // with either.
 const EXPLICIT_DATA_WITH_OVERRIDE_MARKER: Value = Value::Bool(true);
 
-const MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
+const DEFAULT_MAX_NATIVE_EVALUATION_DEPTH: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
-#[error("native evaluation nesting exceeds limit {MAX_NATIVE_EVALUATION_DEPTH}")]
-struct NativeEvaluationDepthExceeded;
+#[error("native evaluation nesting exceeds limit {limit}")]
+struct NativeEvaluationDepthExceeded {
+    limit: usize,
+}
 
 pub fn is_evaluation_limit_error(error: &anyhow::Error) -> bool {
     error
@@ -229,6 +231,7 @@ pub struct Interpreter {
     rule_values: RuleValues,
     active_rules: Vec<Ref<Rule>>,
     native_evaluation_depth: usize,
+    max_native_evaluation_depth: usize,
     builtins_cache: BTreeMap<(&'static str, Vec<Value>), Value>,
     no_rules_lookup: bool,
     execution_timer: ExecutionTimer,
@@ -261,6 +264,8 @@ impl Clone for Interpreter {
             coverage: self.coverage.clone(),
             #[cfg(feature = "coverage")]
             enable_coverage: self.enable_coverage,
+
+            max_native_evaluation_depth: self.max_native_evaluation_depth,
 
             // The following fields always get cleared during an evaluation.
             // Hence, they need not be copied.
@@ -352,6 +357,7 @@ impl Interpreter {
             rule_values: BTreeMap::default(),
             active_rules: Vec::default(),
             native_evaluation_depth: 0,
+            max_native_evaluation_depth: DEFAULT_MAX_NATIVE_EVALUATION_DEPTH,
             builtins_cache: BTreeMap::default(),
             no_rules_lookup: false,
             traces: None,
@@ -403,6 +409,7 @@ impl Interpreter {
             rule_values: BTreeMap::default(),
             active_rules: Vec::default(),
             native_evaluation_depth: 0,
+            max_native_evaluation_depth: DEFAULT_MAX_NATIVE_EVALUATION_DEPTH,
             builtins_cache: BTreeMap::default(),
             no_rules_lookup: false,
             traces: None,
@@ -433,8 +440,11 @@ impl Interpreter {
     }
 
     fn with_native_depth<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.native_evaluation_depth >= MAX_NATIVE_EVALUATION_DEPTH {
-            return Err(NativeEvaluationDepthExceeded.into());
+        if self.native_evaluation_depth >= self.max_native_evaluation_depth {
+            return Err(NativeEvaluationDepthExceeded {
+                limit: self.max_native_evaluation_depth,
+            }
+            .into());
         }
         self.native_evaluation_depth = self.native_evaluation_depth.saturating_add(1);
         let result = evaluate(self);
@@ -530,6 +540,14 @@ impl Interpreter {
 
     pub fn set_strict_builtin_errors(&mut self, b: bool) {
         self.compiled_policy_mut().strict_builtin_errors = b;
+    }
+
+    pub const fn set_max_native_evaluation_depth(&mut self, max: usize) {
+        self.max_native_evaluation_depth = max;
+    }
+
+    pub const fn max_native_evaluation_depth(&self) -> usize {
+        self.max_native_evaluation_depth
     }
 
     pub fn set_execution_timer_config(&mut self, config: Option<ExecutionTimerConfig>) {
@@ -5271,10 +5289,12 @@ impl Interpreter {
     pub fn compile(&mut self, rule: Option<Rc<str>>) -> Result<Rc<CompiledPolicyData>> {
         let data = Some(self.init_data.clone());
         let extensions = self.extensions.clone();
+        let max_native_evaluation_depth = self.max_native_evaluation_depth;
         {
             let compiled_policy = self.compiled_policy_mut();
             compiled_policy.data = data;
             compiled_policy.extensions = extensions;
+            compiled_policy.max_native_evaluation_depth = Some(max_native_evaluation_depth);
         }
         if let Some(rule) = rule {
             let canonical_path = self.canonical_rule_path(rule.as_ref())?;
@@ -5346,7 +5366,7 @@ mod continuation_tests {
         let error = interpreter
             .finish_statement_loops(
                 alloc::vec![missing_scope_frame(false), missing_scope_frame(true)],
-                Err(NativeEvaluationDepthExceeded.into()),
+                Err(NativeEvaluationDepthExceeded { limit: 64 }.into()),
             )
             .err()
             .ok_or_else(|| anyhow!("expected original fatal error"))?;
@@ -5380,7 +5400,7 @@ mod continuation_tests {
         ensure!(format!("{error:#}").contains("ordinary"));
 
         let fatal_evaluation_error = merge_statement_cleanup::<bool>(
-            Err(NativeEvaluationDepthExceeded.into()),
+            Err(NativeEvaluationDepthExceeded { limit: 64 }.into()),
             Err(limit.into()),
         )
         .err()

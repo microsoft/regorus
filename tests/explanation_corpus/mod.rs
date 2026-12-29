@@ -233,8 +233,9 @@ fn run_rvm(case: &Case, example: &Example, mode: ExecutionMode) -> Result<Value>
     vm.load_program(program);
     vm.set_strict_builtin_errors(case.strict_builtin_errors);
     vm.set_data(engine.get_data())?;
-    // The VM's default input is null; an absent input must be Undefined.
-    vm.set_input(example.input.clone().unwrap_or(Value::Undefined));
+    if let Some(input) = &example.input {
+        vm.set_input(input.clone());
+    }
     vm.set_execution_mode(mode);
     // Recording must not change any result.
     #[cfg(feature = "explanations")]

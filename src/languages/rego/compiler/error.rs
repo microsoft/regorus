@@ -51,6 +51,20 @@ pub enum CompilerError {
     #[error("Unknown function: '{name}'")]
     UnknownFunction { name: String },
 
+    #[error("function '{name}' has arity {expected}, got {actual} argument(s)")]
+    ArityMismatch {
+        name: String,
+        expected: usize,
+        actual: usize,
+    },
+
+    #[error("call to '{name}' has {actual} arguments; the RVM supports at most {max}")]
+    TooManyArguments {
+        name: String,
+        actual: usize,
+        max: usize,
+    },
+
     #[error(
         "Register overflow: cannot allocate {additional} register(s) at register {current} within the 255-register window"
     )]

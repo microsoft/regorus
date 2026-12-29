@@ -12,15 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(rvm)* [**breaking**] In suspendable mode, reading a package, or a rule by a computed name, runs the rules, functions, loops and comprehensions it needs, matching OPA. They were left undefined. A host await inside such a read now fails the query.
 - *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
 - *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
+- *(rvm)* `x := <undefined>` and `_ := <undefined>` fail the body, matching OPA and the interpreter. Recompile saved programs to pick this up.
+- *(rvm)* Array patterns match only arrays and object patterns only objects, in `:=`, `=`, function parameters and `some .. in`. `[x] := {0}` matched before. Recompile saved programs to pick this up.
 - *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
 - *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
 - *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
 - *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
-- *(rego)* Fail the rule body when a call nested in a negated expression is undefined, as OPA does: without strict builtin errors, `not count(input.v) == 1` with `{"v": 5}` is now undefined instead of `true`. Applies to the interpreter and the RVM. A failing negated call itself (`not count(input.v)`) still satisfies `not`, and the key of `k, v in c` stays lazy. Ref operands are not lifted yet, so `not input.v < 1` with `{}` is still `true`.
-- *(rego)* In interpreter queries, each `some .. in` iteration starts from the query result before the loop: `some x in [1, 2]; x == 2` now returns `x = 2`, and later results no longer repeat the expressions of earlier iterations. Function parameter patterns and default function values are evaluated in their own module, and a query that evaluates all of `data` stays in the query's module, fixing internal errors with multiple modules.
-- *(interpreter)* `print` evaluates its arguments once: a function called in them (`print(f(x))`) no longer runs twice.
+- *(rego)* Let variables declared with `some` (including variables bound by `some .. in` patterns, but not those in set patterns, which are compared rather than bound) shadow a rule or import of the same name, as in OPA. Previously, in both the interpreter and the RVM, `{k | some k; data.a.b[k]}` used the rule `k` and could return an empty or wrong set, and `some k in xs` failed to compile.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07
 

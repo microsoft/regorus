@@ -773,6 +773,20 @@ impl LoopHoister {
                             .add_unbound_variable(var);
                     }
                 }
+                // Pattern variables also shadow rules and imports of the same name.
+                if let Some(globals) = &context.module_globals {
+                    let mut names = Vec::new();
+                    for pattern in key.iter().chain(core::iter::once(value)) {
+                        collect_binding_pattern_vars(pattern, &mut names);
+                    }
+                    for name in names {
+                        if globals.contains(name) && !context.bound_vars.contains(name) {
+                            shadowing
+                                .get_or_insert_with(|| context.clone())
+                                .add_unbound_variable(name);
+                        }
+                    }
+                }
                 let binding_plan = super::destructuring_planner::create_some_in_binding_plan(
                     key,
                     value,
@@ -1079,5 +1093,27 @@ impl LoopHoister {
 impl Default for LoopHoister {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Collects the variables that a `some .. in` pattern binds: bare variables,
+/// array items and object values, but not `_`, `input`, `data` or variables in
+/// sets, which are compared rather than bound.
+fn collect_binding_pattern_vars<'a>(expr: &'a ExprRef, names: &mut Vec<&'a str>) {
+    match expr.as_ref() {
+        Expr::Var { span, .. } if !matches!(span.text(), "_" | "input" | "data") => {
+            names.push(span.text());
+        }
+        Expr::Array { items, .. } => {
+            for item in items {
+                collect_binding_pattern_vars(item, names);
+            }
+        }
+        Expr::Object { fields, .. } => {
+            for (_, _, value) in fields {
+                collect_binding_pattern_vars(value, names);
+            }
+        }
+        _ => {}
     }
 }
