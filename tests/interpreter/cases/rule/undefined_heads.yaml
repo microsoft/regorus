@@ -1,0 +1,55 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Undefined rule heads that the RVM does not support or gets wrong: heads with a
+# computed key before other keys, conflicts and heads without a body.
+cases:
+  - note: undefined value below a computed key
+    input: {"xs": [{"k": "a"}, {"k": "b", "v": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[x.k].c := x.v if some x in input.xs
+    query: data.test.p
+    want_result: {"b": {"c": 1}}
+
+  - note: undefined computed key
+    input: {"xs": [{}, {"k": "b", "v": 1}, {}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[x.k].c := x.v if some x in input.xs
+    query: data.test.p
+    want_result: {"b": {"c": 1}}
+
+  - note: undefined element of a set below a computed key
+    input: {"o": {"a": {}, "b": {"v": 1}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p[k] contains x.v if some k, x in input.o
+    query: data.test.p
+    want_result: {"b": {set!: [1]}}
+
+  - note: conflict around an undefined value
+    input: {"xs": [{"v": 2}, {}, {"v": 1}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := x.v if some x in input.xs
+    query: data.test.p
+    error: "rules must not produce multiple outputs"
+
+  - note: undefined collections
+    input: {"xs": [{"a": [1]}, {}, {"a": 3}, {"a": [2]}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains input.xs[_].a[_]
+    query: data.test.p
+    want_result: {set!: [1, 2]}
