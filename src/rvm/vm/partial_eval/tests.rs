@@ -1269,3 +1269,21 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn else_after_an_unknown_value_is_unsupported() -> anyhow::Result<()> {
+    // The body has no value only because `input.u` is undefined here.
+    for rule in [
+        "allow := input.u if { true } else := 5",
+        "default allow := 5\nallow := input.u if { true }",
+        "allow := input.u[_] if { true } else := 5",
+    ] {
+        let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{rule}");
+    }
+    let rule = "allow := input.k if { true } else := 5";
+    let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(5));
+    Ok(())
+}

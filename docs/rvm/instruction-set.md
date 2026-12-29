@@ -165,7 +165,7 @@ ordering guarantees (arrays), uniqueness (sets) or key/value pairing (objects).
 | `CallRule`            | `dest, rule_index`        | Requests rule evaluation with caching.           |
 | `RuleInit`            | `result_reg, rule_index`  | Prepares rule accumulator and cache state.       |
 | `Return`              | `value_reg`               | Returns value from current function body.        |
-| `RuleReturn`          | —                         | Finalises rule evaluation frame.                 |
+| `RuleReturn`          | —                         | Ends a rule body. For a complete rule or function, a body without a value fails. |
 | `DestructuringSuccess`| —                         | Signals successful destructuring, breaks rule block. |
 
 Parameter tables:
