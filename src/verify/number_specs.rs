@@ -35,11 +35,6 @@ pub assume_specification[ Ordering::reverse ](ordering: Ordering) -> (result: Or
         },
 ;
 
-pub assume_specification[ <Number as Clone>::clone ](n: &Number) -> (res: Number)
-    ensures
-        res@ == n@,
-;
-
 pub enum NumberView {
     Integer(int),
     Float(f64),

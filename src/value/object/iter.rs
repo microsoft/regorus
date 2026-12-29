@@ -9,6 +9,11 @@ use core::iter::FusedIterator;
 
 use super::{Object, Repr};
 use crate::value::Value;
+use vstd::prelude::verus_verify;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{int, old, verus_spec, Seq, SpecOrd};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 /// Owned iterator over `(Value, Value)` entries.
 #[derive(Debug)]
@@ -65,27 +70,70 @@ impl FusedIterator for IntoIter {}
 
 /// Borrowed iterator over `(&Value, &Value)` entries.
 #[derive(Debug, Clone)]
+#[verus_verify]
+#[verus_verify(external_derive)]
 pub struct Iter<'a> {
     pub(super) inner: IterInner<'a>,
 }
 
 #[derive(Debug, Clone)]
+#[verus_verify]
+#[verus_verify(external_derive)]
 pub(super) enum IterInner<'a> {
     Empty,
     Frozen(core::slice::Iter<'a, (Value, Value)>),
     BTree(btree_map::Iter<'a, Value, Value>),
 }
 
+#[verus_verify]
 impl<'a> Iterator for Iter<'a> {
     type Item = (&'a Value, &'a Value);
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        ensures
+            match result {
+                Some(value) => (*old(self)).remaining().len() > 0
+                    && value == (*old(self)).remaining()[0]
+                    && (*final(self)).remaining() == (*old(self)).remaining().drop_first(),
+                None => (*old(self)).remaining().len() == 0
+                    && (*final(self)).remaining() == (*old(self)).remaining(),
+            },
+    ))]
     fn next(&mut self) -> Option<Self::Item> {
+        vstd::prelude::proof! {
+            assert forall|iter: Iter<'_>| #[trigger] iter.obeys_prophetic_iter_laws() by {}
+            assert forall|iter: Iter<'_>| #[trigger] iter.remaining() == match iter.inner {
+                IterInner::Empty => Seq::empty(),
+                IterInner::Frozen(it) => it.remaining().map_values(super::entry_refs()),
+                IterInner::BTree(it) => it.remaining(),
+            } by {}
+            assert forall|iter: Iter<'_>| #[trigger] iter.produces()
+                == Seq::new(iter.remaining().len(), |i: int| true) by {}
+            assert forall|iter: Iter<'_>| #[trigger] iter.decrease() == match &iter.inner {
+                IterInner::Empty => Some(0),
+                IterInner::Frozen(it) => it.decrease(),
+                IterInner::BTree(it) => it.decrease(),
+            } by {}
+        }
         match &mut self.inner {
             IterInner::Empty => None,
-            IterInner::Frozen(it) => it.next().map(|(k, v)| (k, v)),
+            IterInner::Frozen(it) => it.next().map(
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    result: (&'a Value, &'a Value) => ensures result == (k, v)
+                ))]
+                |(k, v): &'a (Value, Value)| (k, v),
+            ),
             IterInner::BTree(it) => it.next(),
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
+        vstd::prelude::proof! {
+            assert(self.obeys_prophetic_iter_laws());
+            assert(self.remaining() == match self.inner {
+                IterInner::Empty => Seq::empty(),
+                IterInner::Frozen(it) => it.remaining().map_values(super::entry_refs()),
+                IterInner::BTree(it) => it.remaining(),
+            });
+        }
         match &self.inner {
             IterInner::Empty => (0, Some(0)),
             IterInner::Frozen(it) => it.size_hint(),

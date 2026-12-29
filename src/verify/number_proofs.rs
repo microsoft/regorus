@@ -31,13 +31,10 @@ use vstd::float::*;
 
 /// Spec trait implementations
 
-// For various `T`, we implement `From<T>` for `Number`. This means
-// that Verus demands a proof that it implements `FromSpecImpl<T>`.
-// The easiest (and most obviously correct) way to do this is to just
-// define `obeys_from_spec()` as always returning `false`. We also
-// need to define a `from_spec`, but it's meaningless since
-// `obeys_from_spec()` always returns false. So we may as well leave
-// it uninterpreted.
+// Enable concrete FromSpec reasoning when the executable representation is
+// directly constructible in specifications. BigInt-backed conversions keep
+// their exact semantic method contracts, but FromSpec cannot honestly select
+// the allocation-backed concrete value required by its equality postcondition.
 
 impl FromSpecImpl<BigInt> for Number {
     open spec fn obeys_from_spec() -> bool
@@ -51,19 +48,23 @@ impl FromSpecImpl<BigInt> for Number {
 impl FromSpecImpl<u64> for Number {
     open spec fn obeys_from_spec() -> bool
     {
-        false
+        true
     }
 
-    uninterp spec fn from_spec(v: u64) -> Number;
+    open spec fn from_spec(v: u64) -> Number {
+        Number::UInt(v)
+    }
 }
 
 impl FromSpecImpl<usize> for Number {
     open spec fn obeys_from_spec() -> bool
     {
-        false
+        true
     }
 
-    uninterp spec fn from_spec(v: usize) -> Number;
+    open spec fn from_spec(v: usize) -> Number {
+        Number::UInt(v as u64)
+    }
 }
 
 impl FromSpecImpl<u128> for Number {
@@ -78,10 +79,12 @@ impl FromSpecImpl<u128> for Number {
 impl FromSpecImpl<i64> for Number {
     open spec fn obeys_from_spec() -> bool
     {
-        false
+        true
     }
 
-    uninterp spec fn from_spec(v: i64) -> Number;
+    open spec fn from_spec(v: i64) -> Number {
+        Number::Int(v)
+    }
 }
 
 impl FromSpecImpl<i128> for Number {
@@ -96,10 +99,12 @@ impl FromSpecImpl<i128> for Number {
 impl FromSpecImpl<f64> for Number {
     open spec fn obeys_from_spec() -> bool
     {
-        false
+        true
     }
 
-    uninterp spec fn from_spec(v: f64) -> Number;
+    open spec fn from_spec(v: f64) -> Number {
+        Number::Float(v)
+    }
 }
 
 // We implement `PartialEq` for `Number`. This means that Verus

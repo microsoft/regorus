@@ -186,6 +186,48 @@ fn nested_value(depth: usize, mut value: Value, kind: usize) -> Value {
 }
 
 #[test]
+fn array_mutable_slice_operations_preserve_values() {
+    let first = crate::Rc::<str>::from("same");
+    let second = crate::Rc::<str>::from("same");
+    let mut array = super::Array::from(vec![
+        Value::String(first.clone()),
+        Value::from("before"),
+        Value::String(second.clone()),
+    ]);
+    array.sort();
+    assert!(matches!(
+        array.as_slice(),
+        [Value::String(before), Value::String(a), Value::String(b)]
+            if before.as_ref() == "before"
+                && crate::Rc::ptr_eq(a, &first) && crate::Rc::ptr_eq(b, &second)
+    ));
+    array.reverse();
+    assert!(matches!(
+        array.as_slice(),
+        [Value::String(b), Value::String(a), Value::String(before)]
+            if before.as_ref() == "before"
+                && crate::Rc::ptr_eq(a, &first) && crate::Rc::ptr_eq(b, &second)
+    ));
+    {
+        let mut iter = array.iter_mut();
+        *iter.next().unwrap() = Value::Undefined;
+        *iter.next_back().unwrap() = Value::Null;
+    }
+    assert!(matches!(
+        array.as_slice(),
+        [Value::Undefined, Value::String(middle), Value::Null]
+            if crate::Rc::ptr_eq(middle, &first)
+    ));
+
+    let mut empty = super::Array::new();
+    empty.sort();
+    empty.reverse();
+    let mut iter = empty.iter_mut();
+    assert!(iter.next().is_none());
+    assert!(iter.next_back().is_none());
+}
+
+#[test]
 fn value_output_and_ordering_compatibility() {
     let value = Value::from(BTreeMap::from([
         (Value::from("escaped\n\""), Value::Undefined),
@@ -1574,6 +1616,92 @@ fn object_hybrid_insert_existing_on_frozen_stays_frozen() {
     assert_eq!(obj.insert(val(1), val(9)), Some(val(2)));
     assert_eq!(obj.storage_variant_for_memory_diagnostics(), "Frozen");
     assert_eq!(obj.get(&val(1)), Some(&val(9)));
+}
+
+#[test]
+fn set_equal_numeric_keys_preserve_stored_representation() {
+    use crate::number::Number;
+
+    let pairs = [
+        (Number::Int(1), Number::Float(1.0)),
+        (Number::Float(1.0), Number::UInt(1)),
+        (Number::Float(-0.0), Number::Float(0.0)),
+        (
+            Number::Float(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Number::Float(f64::from_bits(0xfff8_0000_0000_0002)),
+        ),
+    ];
+    for (stored, query) in pairs {
+        let expected = stored.clone();
+        let query = Value::from(query);
+        let mut set = Set::new();
+        assert!(set.insert(Value::from(stored)));
+        assert!(set.contains(&query));
+        assert!(!set.insert(query.clone()));
+        assert_eq!(set.len(), 1);
+        let actual = set
+            .get(&query)
+            .expect("equal numeric key")
+            .as_number()
+            .unwrap();
+        match (&expected, actual) {
+            (Number::Int(a), Number::Int(b)) => assert_eq!(a, b),
+            (Number::Float(a), Number::Float(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+            _ => panic!("lookup changed the stored number representation"),
+        }
+        assert!(set.remove(&query));
+        assert!(set.is_empty());
+        assert!(set.get(&query).is_none());
+    }
+}
+
+#[test]
+fn object_equal_structured_keys_preserve_stored_representation() {
+    use crate::Rc;
+
+    let stored = Value::from(1);
+    let query = Value::from(1.0);
+    let pairs = [
+        (
+            Value::from(vec![stored.clone()]),
+            Value::from(vec![query.clone()]),
+        ),
+        (
+            Set::from_iter([stored.clone()]).into_value(),
+            Set::from_iter([query.clone()]).into_value(),
+        ),
+        (
+            Object::from_iter([(stored, Value::from(2))]).into_value(),
+            Object::from_iter([(query, Value::from(2.0))]).into_value(),
+        ),
+    ];
+    for (stored, query) in pairs {
+        for frozen in [false, true] {
+            let mut object = Object::from_iter([(stored.clone(), Value::from("first"))]);
+            if frozen {
+                object = object.freeze();
+            }
+            assert!(object.contains_key(&query));
+            assert_eq!(object.get(&query), Some(&Value::from("first")));
+            assert_eq!(
+                object.insert(query.clone(), Value::from("second")),
+                Some(Value::from("first")),
+            );
+            assert_eq!(object.len(), 1);
+            let actual = object.keys().next().expect("stored key");
+            let same_allocation = match (&stored, actual) {
+                (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+                (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),
+                (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            };
+            assert!(same_allocation, "replacement must retain the original key");
+            *object.get_mut(&query).expect("equal structured key") = Value::Undefined;
+            assert_eq!(object.remove(&query), Some(Value::Undefined));
+            assert!(object.is_empty());
+            assert!(object.get(&query).is_none());
+        }
+    }
 }
 
 #[test]

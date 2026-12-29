@@ -106,11 +106,17 @@ pub axiom fn axiom_bigint_obeys_sub_assign_spec()
 pub axiom fn axiom_bigint_obeys_mul_spec()
     ensures
         <BigInt as vstd::std_specs::ops::MulSpec>::obeys_mul_spec(),
+        <&BigInt as vstd::std_specs::ops::MulSpec<&BigInt>>::obeys_mul_spec(),
         forall|lhs: BigInt, rhs: BigInt| #[trigger]
             <BigInt as vstd::std_specs::ops::MulSpec>::mul_req(lhs, rhs),
         forall|lhs: BigInt, rhs: BigInt| #[trigger]
             <BigInt as vstd::std_specs::ops::MulSpec>::mul_spec(lhs, rhs)@
                 == lhs@ * rhs@,
+        forall|lhs: &BigInt, rhs: &BigInt| #[trigger]
+            <&BigInt as vstd::std_specs::ops::MulSpec<&BigInt>>::mul_req(lhs, rhs),
+        forall|lhs: &BigInt, rhs: &BigInt| #[trigger]
+            <&BigInt as vstd::std_specs::ops::MulSpec<&BigInt>>::mul_spec(lhs, rhs)@
+                == (*lhs)@ * (*rhs)@,
 ;
 
 // This axiom says that, for any pair of `BigInt`s `a` and `b`,
@@ -143,6 +149,10 @@ pub axiom fn axiom_bigint_obeys_div_rem_spec()
     ensures
         <BigInt as vstd::std_specs::ops::DivSpec>::obeys_div_spec(),
         <BigInt as vstd::std_specs::ops::RemSpec>::obeys_rem_spec(),
+        <BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::obeys_div_spec(),
+        <BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::obeys_rem_spec(),
+        <&BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::obeys_div_spec(),
+        <&BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::obeys_rem_spec(),
         forall|lhs: BigInt, rhs: BigInt| rhs@ != 0 ==> #[trigger]
             <BigInt as vstd::std_specs::ops::DivSpec>::div_req(lhs, rhs),
         forall|lhs: BigInt, rhs: BigInt| rhs@ != 0 ==> #[trigger]
@@ -153,6 +163,26 @@ pub axiom fn axiom_bigint_obeys_div_rem_spec()
         forall|lhs: BigInt, rhs: BigInt| rhs@ != 0 ==> #[trigger]
             <BigInt as vstd::std_specs::ops::RemSpec>::rem_spec(lhs, rhs)@
                 == rust_rem(lhs@, rhs@),
+        forall|lhs: BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::div_req(lhs, rhs),
+        forall|lhs: BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::rem_req(lhs, rhs),
+        forall|lhs: BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::div_spec(lhs, rhs)@
+                == rust_div(lhs@, (*rhs)@),
+        forall|lhs: BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::rem_spec(lhs, rhs)@
+                == rust_rem(lhs@, (*rhs)@),
+        forall|lhs: &BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <&BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::div_req(lhs, rhs),
+        forall|lhs: &BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <&BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::rem_req(lhs, rhs),
+        forall|lhs: &BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <&BigInt as vstd::std_specs::ops::DivSpec<&BigInt>>::div_spec(lhs, rhs)@
+                == rust_div((*lhs)@, (*rhs)@),
+        forall|lhs: &BigInt, rhs: &BigInt| (*rhs)@ != 0 ==> #[trigger]
+            <&BigInt as vstd::std_specs::ops::RemSpec<&BigInt>>::rem_spec(lhs, rhs)@
+                == rust_rem((*lhs)@, (*rhs)@),
 ;
 
 /// Bitwise AND
@@ -625,6 +655,7 @@ pub trait ExToPrimitive {
     ;
 }
 
+#[verifier::assume_external_impl]
 impl ToPrimitiveSpecImpl for BigInt {
     open spec fn obeys_to_primitive_spec() -> bool
     {

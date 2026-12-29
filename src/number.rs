@@ -442,6 +442,7 @@ impl Number {
     fn cmp_float_uint(f: f64, n: u64) -> Ordering {
         proof! {
             lemma_cmp_float_uint(f, n);
+            axiom_f64_comparisons_match_ieee();
         }
         if f.is_nan() {
             return Ordering::Greater;
@@ -479,6 +480,7 @@ impl Number {
     fn cmp_float_sint(f: f64, n: i64) -> Ordering {
         proof! {
             lemma_cmp_float_sint(f, n);
+            axiom_f64_comparisons_match_ieee();
         }
         if f.is_nan() {
             return Ordering::Greater;
@@ -606,6 +608,7 @@ impl Number {
     fn cmp_float_int(f: f64, n: &BigInt) -> Ordering {
         proof! {
             lemma_cmp_float_int(f, n);
+            axiom_f64_comparisons_match_ieee();
         }
         if f.is_nan() {
             return Ordering::Greater;
@@ -652,6 +655,7 @@ impl Number {
     fn cmp_non_nan_float(a: f64, b: f64) -> Ordering {
         proof! {
             lemma_cmp_non_nan_float(a, b);
+            axiom_f64_comparisons_match_ieee();
         }
         if a < b {
             Ordering::Less

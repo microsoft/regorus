@@ -9,6 +9,10 @@ use alloc::vec::Vec;
 
 use super::{Object, Repr};
 use crate::value::Value;
+use vstd::prelude::{verus_spec, verus_verify};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::View;
 
 impl Object {
     /// Convert to the immutable boxed-slice representation.
@@ -19,6 +23,11 @@ impl Object {
 
     /// Wrap into a `Value::Object`.
     #[inline]
+    #[verus_verify]
+    #[verus_spec(result =>
+        ensures
+            result@ == crate::verify::value_specs::ValueView::Object(self@),
+    )]
     pub fn into_value(self) -> Value {
         Value::Object(crate::Rc::new(self.freeze()))
     }
