@@ -15,7 +15,7 @@ use crate::scheduler::*;
 use crate::utils::*;
 use crate::*;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 
 #[cfg(feature = "azure_policy")]
@@ -222,6 +222,14 @@ pub(crate) struct CompiledPolicyData {
     pub(crate) imports: BTreeMap<(u32, String), Ref<Expr>>,
     pub(crate) functions: FunctionTable,
     pub(crate) rule_paths: MapSet<String>,
+    /// Keys of the ground prefixes of rules whose head has a dynamic key, such
+    /// as `["data", "pkg", "p"]` for `p[k] := 1`.
+    pub(crate) dynamic_rule_owners: BTreeSet<Vec<Value>>,
+    /// Paths beneath such a rule registered only by defaults that it shadows.
+    pub(crate) shadowed_defaults: Map<String, ShadowedDefault>,
+    /// Paths at or above such a rule, other than rule paths, registered only
+    /// by defaults that it shadows; they are read as `data` references.
+    pub(crate) shadowed_default_prefixes: BTreeSet<String>,
     #[cfg(feature = "azure_policy")]
     pub(crate) target_info: Option<TargetInfo>,
     #[cfg(feature = "azure_policy")]
@@ -242,4 +250,62 @@ pub(crate) struct CompiledPolicyData {
 
     // Pre-computed loop hoisting information
     pub(crate) loop_hoisting_table: HoistedLoopsLookup,
+}
+
+/// A path such as `data.pkg.p.r` registered only by defaults (`default p.r := 0`) that a
+/// dynamically keyed rule (`p[k] := 1`) shadows. Like OPA, it is read as if those defaults did not
+/// exist: from its base, the deepest rule path above it with rules that can produce it, i.e. the
+/// owner (`data.pkg.p`) or one beneath it.
+#[derive(Debug, Clone)]
+pub(crate) struct ShadowedDefault {
+    /// The base's path.
+    #[cfg_attr(not(feature = "rvm"), allow(dead_code))]
+    pub(crate) base: String,
+    /// Keys that select the path within the base's value.
+    #[cfg_attr(not(feature = "rvm"), allow(dead_code))]
+    pub(crate) keys: Vec<Value>,
+    /// The base's rules whose heads can produce the path; if empty, the base is the owner.
+    pub(crate) rules: Vec<Ref<Rule>>,
+    /// Whether a rule above it can produce the path with `true` but not `"true"` as a key (or
+    /// with `"true"` but not `true`; likewise `false` and `null`), whose base and rules are
+    /// then those for its default's keys alone.
+    #[cfg_attr(not(feature = "rvm"), allow(dead_code))]
+    pub(crate) key_types_matter: bool,
+}
+
+#[cfg(feature = "rvm")]
+impl ShadowedDefault {
+    /// Whether a read of the path with `keys` beneath its base, which is beneath `above`, is
+    /// read from its base and rules.
+    pub(crate) fn reads(&self, above: &[Value], keys: &[Value]) -> bool {
+        let names_key_type = |key: &Value| match key {
+            Value::Bool(_) | Value::Null => true,
+            Value::String(key) => matches!(key.as_ref(), "true" | "false" | "null"),
+            _ => false,
+        };
+        // `p[true]` above the base names `p["true"]`'s path, but not its value.
+        above.iter().all(|key| matches!(key, Value::String(_)))
+            && (!self.key_types_matter
+                || (self.keys.ends_with(keys) && !above.iter().any(names_key_type)))
+    }
+}
+
+impl CompiledPolicyData {
+    /// Returns the length of the ground prefix of a dynamically keyed rule in `components`, if any.
+    pub(crate) fn dynamic_rule_owner_len(&self, components: &[PathComponent]) -> Option<usize> {
+        let mut prefix = vec![];
+        for component in components {
+            prefix.push(component.to_value());
+            if self.dynamic_rule_owners.contains(&prefix) {
+                return Some(prefix.len());
+            }
+        }
+        None
+    }
+
+    /// Returns the rules defining `path` or, for a shadowed default, those that can produce it.
+    pub(crate) fn rules_for(&self, path: &str) -> Option<&Vec<Ref<Rule>>> {
+        let shadowed = || self.shadowed_defaults.get(path).map(|s| &s.rules);
+        self.rules.get(path).or_else(shadowed)
+    }
 }

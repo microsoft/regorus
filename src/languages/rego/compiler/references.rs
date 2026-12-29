@@ -164,6 +164,10 @@ impl<'a> Compiler<'a> {
             .get_static_prefix()
             .expect("data references must have variable roots");
 
+        if let Some(value) = self.compile_shadowed_default_read("data", &chain.components, span)? {
+            return Ok(value);
+        }
+
         // Try to find the longest matching rule prefix
         // Start from the full path and work backwards
         for i in (1..static_prefix.len()).rev() {
@@ -171,6 +175,15 @@ impl<'a> Compiler<'a> {
             let rule_candidate =
                 format_string_path(&static_prefix[0..=i]).map_err(CompilerError::from)?;
 
+            // A shadowed default's rule produces its base's value (see above).
+            if self
+                .policy
+                .inner
+                .shadowed_defaults
+                .contains_key(&rule_candidate)
+            {
+                continue;
+            }
             if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
                 // Found a rule match! Call the rule
                 let rule_result_reg = self.alloc_register()?;
@@ -347,6 +360,22 @@ impl<'a> Compiler<'a> {
         let current_pkg_prefix =
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
 
+        // A name registered only through shadowed defaults (see
+        // `shadowed_default_prefixes`) is read as `data.<package>.<name>`.
+        let (policy, prefix) = (&self.policy.inner, &current_pkg_prefix);
+        if policy.shadowed_default_prefixes.contains(prefix) {
+            let path = policy.rule_path_components.get(prefix);
+            let fields = path.into_iter().flatten().skip(1).cloned();
+            let fields = fields.map(AccessComponent::Field);
+            let components = fields.chain(chain.components.iter().cloned()).collect();
+            let data = ReferenceRoot::Variable("data".to_string());
+            let data_chain = ReferenceChain {
+                root: data,
+                components,
+            };
+            return self.compile_data_chain(&data_chain, span);
+        }
+
         // Build static path for rule matching
         let mut static_fields = Vec::new();
         for component in &chain.components {
@@ -354,6 +383,12 @@ impl<'a> Compiler<'a> {
                 AccessComponent::Field(field) => static_fields.push(field.as_str()),
                 AccessComponent::Expression(_) => break, // Stop at first dynamic component
             }
+        }
+
+        let read =
+            self.compile_shadowed_default_read(&current_pkg_prefix, &chain.components, span)?;
+        if let Some(value) = read {
+            return Ok(value);
         }
 
         // Try to find the longest matching rule prefix
@@ -364,6 +399,15 @@ impl<'a> Compiler<'a> {
                     append_path_component(&rule_candidate, field).map_err(CompilerError::from)?;
             }
 
+            // A shadowed default's rule produces its base's value (see above).
+            if self
+                .policy
+                .inner
+                .shadowed_defaults
+                .contains_key(&rule_candidate)
+            {
+                continue;
+            }
             if let Ok(rule_index) = self.get_or_assign_rule_index(&rule_candidate) {
                 let rule_result_reg = self.alloc_register()?;
                 self.emit_instruction(
@@ -440,6 +484,94 @@ impl<'a> Compiler<'a> {
             name: root.to_string(),
         }
         .at(span))
+    }
+
+    /// Reads the longest path that `components` select beneath `path` that is a shadowed default
+    /// (see `ShadowedDefault`), i.e. calls the rules that can produce it, selects the path in
+    /// their value, and then the rest of `components`. Keys are read as written: `p[true].s`
+    /// reads the key `true` and `p["true"].s` the key `"true"`, although both name one path.
+    /// The base and rules are found for the default's key types, so if they differ for the
+    /// read's (see `ShadowedDefault::reads`), the path is skipped.
+    /// Returns `None` if there is no such path whose rules can be compiled as one rule, so that
+    /// the reference is compiled as if it had no default.
+    fn compile_shadowed_default_read(
+        &mut self,
+        path: &str,
+        components: &[AccessComponent],
+        span: &Span,
+    ) -> Result<Option<Register>> {
+        let policy = self.policy;
+        if policy.inner.shadowed_defaults.is_empty() {
+            return Ok(None);
+        }
+        let mut paths = vec![path.to_string()];
+        let mut keys = vec![];
+        for component in components {
+            let mut next = paths.last().cloned().unwrap_or_default();
+            let key = match component {
+                AccessComponent::Field(field) => {
+                    next = append_path_component(&next, field).map_err(CompilerError::from)?;
+                    Value::from(field.as_str())
+                }
+                AccessComponent::Expression(index) => match index.as_ref() {
+                    Expr::Number {
+                        span: key_span,
+                        value,
+                        ..
+                    }
+                    | Expr::Bool {
+                        span: key_span,
+                        value,
+                        ..
+                    }
+                    | Expr::Null {
+                        span: key_span,
+                        value,
+                        ..
+                    } => {
+                        next.push('.');
+                        next.push_str(key_span.text());
+                        value.clone()
+                    }
+                    _ => break,
+                },
+            };
+            paths.push(next);
+            keys.push(key);
+        }
+        for (consumed, candidate) in paths.iter().enumerate().rev() {
+            let Some(shadowed) = policy.inner.shadowed_defaults.get(candidate) else {
+                continue;
+            };
+            // The read's keys from the base on, e.g. `[true, "s"]` of `p[true].s` beneath `p`.
+            let (above, read) =
+                keys[..consumed].split_at(consumed.saturating_sub(shadowed.keys.len()));
+            if !shadowed.reads(above, read) {
+                continue;
+            }
+            // Share the base's rule, and its cached value, if it has no other rules.
+            let base = &shadowed.base;
+            let same_rules = policy.inner.rules.get(base) == Some(&shadowed.rules);
+            let base_index = same_rules.then(|| self.get_or_assign_rule_index(base).ok());
+            let path_index = || self.get_or_assign_rule_index(candidate).ok();
+            let Some(rule_index) = base_index.flatten().or_else(path_index) else {
+                continue;
+            };
+            // Keys above `components` (the package and the root) are strings, like the record's.
+            let unread = shadowed.keys.len().saturating_sub(read.len());
+            let read_keys: Vec<Value> = shadowed.keys[..unread]
+                .iter()
+                .chain(read)
+                .cloned()
+                .collect();
+            let dest = self.alloc_register()?;
+            self.emit_instruction(Instruction::CallRule { dest, rule_index }, span);
+            let value = self.emit_index_literals(dest, &read_keys, Some(span));
+            return self
+                .compile_chain_access(value, &components[consumed..], span)
+                .map(Some);
+        }
+        Ok(None)
     }
 
     /// Compile chain access using appropriate instructions based on chain length and complexity
