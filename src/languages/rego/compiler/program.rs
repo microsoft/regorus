@@ -7,7 +7,9 @@
     clippy::pattern_type_mismatch
 )]
 
+use super::expressions::try_eval_const;
 use super::{Compiler, CompilerError, Result};
+use crate::ast::Rule;
 use crate::interpreter::Interpreter;
 use crate::lexer::Source;
 use crate::rvm::program::{Program, RuleType, SpanInfo};
@@ -159,8 +161,16 @@ impl<'a> Compiler<'a> {
             })
             .collect();
 
+        Interpreter::new_from_compiled_policy(self.policy.inner.clone())
+            .check_default_rules()
+            .map_err(CompilerError::from)?;
+
         for (rule_path, rule_index) in rule_paths_to_evaluate {
-            if let Some(default_literal_index) = self.evaluate_default_rule(&rule_path)? {
+            let default_literal_index = match self.rule_function_param_count[rule_index] {
+                None | Some(0) => self.evaluate_default_rule(&rule_path)?,
+                Some(_) => self.function_default(&rule_path),
+            };
+            if let Some(default_literal_index) = default_literal_index {
                 if let Some(rule_info) = rule_infos_map.get_mut(&rule_index) {
                     rule_info.set_default_literal_index(default_literal_index);
                 }
@@ -211,6 +221,17 @@ impl<'a> Compiler<'a> {
             .map_err(|e| CompilerError::from(anyhow!(e)))?;
 
         Ok(self.program)
+    }
+
+    /// The constant value of `default f(_) := value`. A comprehension is not
+    /// constant: it can read `input` and `data`.
+    fn function_default(&mut self, rule_path: &str) -> Option<u16> {
+        let rules = self.policy.inner.default_rules.get(rule_path)?;
+        let value = rules.iter().find_map(|(rule, _)| match rule.as_ref() {
+            Rule::Default { args, value, .. } if !args.is_empty() => try_eval_const(value),
+            _ => None,
+        })?;
+        Some(self.add_literal(value))
     }
 
     fn evaluate_default_rule(&mut self, rule_path: &str) -> Result<Option<u16>> {

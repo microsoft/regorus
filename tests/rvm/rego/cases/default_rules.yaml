@@ -235,19 +235,18 @@ cases:
     want_result:
       has_default: "default"
 
-  - note: default_rule_with_function_call
-    skip: true
+  - note: default_rule_with_rule_value
     data: {}
     modules:
       - |
         package test
-        helper_func := "helper_result"
-        default result := helper_func
+        helper := "helper_result"
+        default result := helper
         result := "success" if {
           false  # This will fail
         }
     query: data.test.result
-    want_result: "helper_result"
+    want_error: "invalid `var` in default value"
 
   - note: default_rule_consistency_check
     data: {}
@@ -292,3 +291,191 @@ cases:
         allow if input.x == 5
     query: data.test.allow
     want_result: true
+
+  - note: default_value_with_ref
+    data: {}
+    modules:
+      - |
+        package test
+        default r := [1, {"a": input.x}]
+    query: data.test.r
+    want_error: "invalid `ref` in default value"
+
+  - note: default_value_with_call
+    data: {}
+    modules:
+      - |
+        package test
+        default r := count([1])
+    query: data.test.r
+    want_error: "invalid `call` in default value"
+
+  # OPA checks every default. The interpreter checks only the ones it evaluates.
+  - note: default_value_with_ref_in_unused_package
+    allow_interpreter_success: true
+    data: {}
+    modules:
+      - |
+        package test
+        r := 1
+      - |
+        package unused
+        default s := input.x
+    query: data.test.r
+    want_error: "invalid `ref` in default value"
+
+  - note: function_default_value_with_ref
+    allow_interpreter_success: true
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := input.x
+        f(1) := 2
+        r := f(1)
+    query: data.test.r
+    want_error: "invalid `ref` in default value"
+
+  - note: function_default
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := 9
+        f(1) := 2
+        r := [f(1), f(5)]
+    query: data.test.r
+    want_result: [2, 9]
+
+  - note: function_default_false
+    data: {}
+    modules:
+      - |
+        package test
+        default same(_, _) := false
+        same(a, b) if a == b
+        denied if not same(1, 2)
+        r := [same(1, 1), same(1, 2), denied]
+    query: data.test.r
+    want_result: [true, false, true]
+
+  - note: function_default_from_another_package
+    data: {}
+    modules:
+      - |
+        package test
+        import data.lib
+        r := [lib.f(5), data.lib.g.h(5)]
+      - |
+        package lib
+        default f(_) := {"a": [1, -2.5, null]}
+        f(1) := 2
+        default g.h(_) := "d"
+        g.h(1) := 2
+    query: data.test.r
+    want_result: [{"a": [1, -2.5, null]}, "d"]
+
+  - note: function_default_after_else_pattern_and_undefined_value
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := "d"
+        f(x) := "one" if { x == 1 } else := "two" if { x == 2 }
+        default g(_) := "d"
+        g([x, 1]) := x
+        default h(_) := "d"
+        h(x) := x.v
+        r := [f(1), f(2), f(3), g([5, 1]), g([5, 2]), g("s"), h({"v": 1}), h({})]
+    query: data.test.r
+    want_result: ["one", "two", "d", 5, "d", "d", 1, "d"]
+
+  - note: function_default_in_loop_and_every
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := false
+        f(x) if x > 1
+        a if every x in [2, 3] { f(x) }
+        b if every x in [1, 3] { f(x) }
+        r := {
+          "loop": [x | some x in [1, 2, 3]; f(x)],
+          "a": [x | x := a],
+          "b": [x | x := b],
+        }
+    query: data.test.r
+    want_result: {"loop": [2, 3], "a": [true], "b": []}
+
+  # An undefined argument makes the call undefined; the default is not used.
+  - note: function_default_with_undefined_argument
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        default f(_) := 9
+        f(1) := 2
+        r := [x | x := f(input.x)]
+    query: data.test.r
+    want_result: []
+
+  - note: function_default_is_not_part_of_package
+    data: {}
+    modules:
+      - |
+        package test
+        r := data.lib
+      - |
+        package lib
+        default f(_) := 9
+        f(1) := 2
+        default g(_) := 3
+        x := 1
+    query: data.test.r
+    want_result: {"x": 1}
+
+  - note: zero_argument_function_default
+    data: {}
+    modules:
+      - |
+        package test
+        import data.lib
+        default f() := 5
+        f() := 1 if input.x
+        default g := 6
+        g() := 1 if input.x
+        r := [f, g, lib.h]
+      - |
+        package lib
+        default h() := 7
+        h() := 1 if input.x
+    query: data.test.r
+    want_result: [5, 6, 7]
+
+  # OPA rejects a reference to a function. It must not have the default as its value.
+  - note: function_default_is_not_the_value_of_a_reference
+    data: {}
+    modules:
+      - |
+        package test
+        import data.lib
+        default f(_) := 9
+        f(1) := 2
+        s := array.concat([x | x := f], [x | x := lib.g])
+      - |
+        package lib
+        default g(_) := 9
+        g(1) := 2
+    query: data.test.s
+    want_result: []
+
+  - note: function_default_is_not_the_value_of_an_entry_point
+    data: {}
+    modules:
+      - |
+        package test
+        default f(_) := 9
+        f(1) := 2
+    query: data.test.f
+    want_result: "#undefined"
