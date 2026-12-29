@@ -401,12 +401,14 @@ impl LoopHoister {
 
                 // Bind function parameters if this is a function rule
                 if let RuleHead::Func { args, .. } = head {
+                    let mut param_vars = BTreeSet::new();
                     for param in args {
                         // Create binding plan for function parameter
                         match super::destructuring_planner::create_parameter_binding_plan(
                             param,
                             &context,
                             ScopingMode::AllowShadowing,
+                            &mut param_vars,
                         ) {
                             Ok(binding_plan) => {
                                 let expr_idx = param.as_ref().eidx();
@@ -908,6 +910,7 @@ impl LoopHoister {
                         last_param,
                         context,
                         ScopingMode::RespectParent,
+                        &mut BTreeSet::new(),
                     ) {
                         Ok(binding_plan) => {
                             let expr_idx = last_param.as_ref().eidx();

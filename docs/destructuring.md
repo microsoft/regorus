@@ -200,6 +200,8 @@ BindingPlan::Parameter
 
 Both bindings use `ScopingMode::AllowShadowing`, allowing `id` or `payload` to shadow outer names when the function executes.
 
+A variable that occurs again, in the same parameter or in a later one, is planned as `EqualityExpr`: `same(x, x) := true` matches only equal arguments. The fields of an object pattern are planned in the order in which they are matched, literal keys first in the order of their values, so the first occurrence always binds.
+
 ### 4. `some ... in` loop
 
 ```rego

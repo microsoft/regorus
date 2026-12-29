@@ -85,3 +85,32 @@ cases:
         match("^a", "b")
     query: data.test
     error: invalid whitespace between . and identifier
+
+  # The RVM does not support default functions and `with`.
+  - note: repeated-parameter-default
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_, _) := false
+        f(x, x) := true
+        same := f(1, 1)
+        different := f(1, 2)
+    query: data.test
+    want_result:
+      same: true
+      different: false
+
+  - note: repeated-parameter-with
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x, x) := x
+        p := v if v := f(input.a, input.b) with input as {"a": 1, "b": 1}
+        q := v if v := f(input.a, input.b) with input as {"a": 1, "b": 2}
+    query: data.test
+    want_result:
+      p: 1

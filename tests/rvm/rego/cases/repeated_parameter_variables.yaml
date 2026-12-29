@@ -1,0 +1,300 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A variable that occurs more than once in the parameters of a function matches
+# only equal values.
+cases:
+  - note: different_arguments
+    data: {}
+    input: {"a": 1, "b": 2}
+    modules:
+      - |
+        package test
+        default p := false
+        same(x, x) := true
+        p if same(input.a, input.b)
+    query: data.test.p
+    want_result: false
+
+  - note: equal_arguments
+    data: {}
+    input: {"a": 1, "b": 1}
+    modules:
+      - |
+        package test
+        default p := false
+        same(x, x) := true
+        p if same(input.a, input.b)
+    query: data.test.p
+    want_result: true
+
+  - note: not_same
+    data: {}
+    input: {"a": 1, "b": 2}
+    modules:
+      - |
+        package test
+        same(x, x)
+        p if not same(input.a, input.b)
+    query: data.test.p
+    want_result: true
+
+  - note: three_and_two
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, y, x, y, x) := [x, y]
+        p := [r | some a in [[1, 2, 1, 2, 1], [1, 2, 1, 2, 3], [1, 2, 1, 3, 1]]; r := f(a[0], a[1], a[2], a[3], a[4])]
+    query: data.test.p
+    want_result: [[1, 2]]
+
+  - note: values_of_other_types
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, x)
+        p := [a | some a in [[1, 1.0], ["1", 1], [null, false], [[1], [1]], [{"a": 1}, {"a": 2}]]; f(a[0], a[1])]
+    query: data.test.p
+    want_result: [[1, 1.0], [[1], [1]]]
+
+  - note: inside_an_array
+    data: {}
+    modules:
+      - |
+        package test
+        f([x, x]) := x
+        p := [r | some a in [[1, 1], [1, 2]]; r := f(a)]
+    query: data.test.p
+    want_result: [1]
+
+  - note: variable_then_array
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, [x]) := x
+        p := [r | some a in [[1, [1]], [1, [2]], [[3], [[3]]]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: [1, [3]]
+
+  - note: array_then_variable
+    data: {}
+    modules:
+      - |
+        package test
+        f([x], x) := x
+        p := [r | some a in [[[1], 1], [[1], 2]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: [1]
+
+  - note: object_then_variable
+    data: {}
+    modules:
+      - |
+        package test
+        f({"a": x}, x) := x
+        p := [r | some i in [1, 2]; r := f({"a": 1}, i)]
+    query: data.test.p
+    want_result: [1]
+
+  - note: value_of_an_entry
+    data: {}
+    input: {"key": "a", "entries": [{"key": "a", "value": "one"}, {"key": "b", "value": "two"}]}
+    modules:
+      - |
+        package test
+        value(key, {"key": key, "value": r}) := r
+        p := [r | some entry in input.entries; r := value(input.key, entry)]
+    query: data.test.p
+    want_result: ["one"]
+
+  - note: nested_patterns
+    data: {}
+    modules:
+      - |
+        package test
+        f([x, {"k": [x, y]}], y) := [x, y]
+        p := [r | some a in [[1, 1, 2, 2], [1, 3, 2, 2], [1, 1, 2, 3]]; r := f([a[0], {"k": [a[1], a[2]]}], a[3])]
+    query: data.test.p
+    want_result: [[1, 2]]
+
+  # The fields are matched in the order of their keys.
+  - note: object_fields_not_in_key_order
+    data: {}
+    modules:
+      - |
+        package test
+        f({"b": x, "a": x}) := x
+        p := [r | some o in [{"a": 1, "b": 1}, {"a": 1, "b": 2}]; r := f(o)]
+    query: data.test.p
+    want_result: [1]
+
+  - note: object_fields_and_a_rule_of_the_same_name
+    data: {}
+    modules:
+      - |
+        package test
+        x := 1
+        f({"b": x, "a": x}) := x
+        p := [r | some o in [{"a": 1, "b": 5}, {"a": 7, "b": 7}]; r := f(o)]
+    query: data.test.p
+    want_result: [7]
+
+  - note: variable_key_before_a_literal_key
+    data: {}
+    modules:
+      - |
+        package test
+        f(k, {k: x, "b": x}) := x
+        p := [r | some i in [1, 2]; r := f("a", {"a": 1, "b": i})]
+    query: data.test.p
+    want_result: [1]
+
+  - note: repeated_key
+    data: {}
+    modules:
+      - |
+        package test
+        f({"a": x, "a": x}) := x
+        p := f({"a": 1})
+    query: data.test.p
+    want_result: 1
+
+  - note: unify_object_fields_not_in_key_order
+    data: {}
+    input: {"os": [{"a": 1, "b": 1}, {"a": 1, "b": 2}]}
+    modules:
+      - |
+        package test
+        p := [x | {"b": x, "a": x} = input.os[_]]
+    query: data.test.p
+    want_result: [1]
+
+  - note: some_in_object_fields_not_in_key_order
+    data: {}
+    input: {"os": [{"a": 1, "b": 1}, {"a": 1, "b": 2}]}
+    modules:
+      - |
+        package test
+        p := [x | some {"b": x, "a": x} in input.os]
+    query: data.test.p
+    want_result: [1]
+
+  - note: wildcards_stay_free
+    data: {}
+    modules:
+      - |
+        package test
+        f(_, _, [_, _]) := 1
+        p := f(1, 2, [3, 4])
+    query: data.test.p
+    want_result: 1
+
+  - note: shadows_a_rule
+    data: {}
+    modules:
+      - |
+        package test
+        x := 9
+        f(x, x) := x
+        p := [r | some a in [[1, 1], [1, 9], [9, 1]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: [1]
+
+  - note: shadows_an_import
+    data: {}
+    input: {"x": 9}
+    modules:
+      - |
+        package test
+        import input.x
+        f(x, x) := x
+        p := [r | some a in [[1, 1], [1, 9], [9, 1]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: [1]
+
+  - note: several_definitions
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, x) := "same"
+        f(x, y) := "different" if x != y
+        p := [f(1, 1), f(1, 2)]
+    query: data.test.p
+    want_result: ["same", "different"]
+
+  - note: else_only_for_equal_values
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, x) := "positive" if { x > 0 } else := "negative"
+        p := [r | some a in [[1, 1], [-1, -1], [1, -1]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: ["positive", "negative"]
+
+  - note: repeated_calls
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, x) := g(x)
+        g(y) := y + 1
+        p := [r | some a in [[1, 1], [1, 2], [1, 1], [2, 2]]; r := f(a[0], a[1])]
+    query: data.test.p
+    want_result: [2, 2, 3]
+
+  - note: undefined_argument
+    data: {}
+    input: {"a": 1}
+    modules:
+      - |
+        package test
+        f(x, x)
+        p := [r | r := f(input.a, input.b)]
+    query: data.test.p
+    want_result: []
+
+  - note: result_argument
+    data: {}
+    modules:
+      - |
+        package test
+        f(x, x) := x
+        p := y if f(3, 3, y)
+    query: data.test.p
+    want_result: 3
+
+  # The last field with a key replaces the earlier ones, as in OPA.
+  - note: repeated_key_with_a_constant
+    modules:
+      - |
+        package test
+        f({"a": x, "a": 2, "b": x}) := x
+        p := [r | some b in [2, 3]; r := f({"a": 2, "b": b})]
+    query: data.test.p
+    want_result: [2, 3]
+
+  # OPA rejects parameters with the names `input` and `data`.
+  - note: parameters_named_input
+    input: 1
+    modules:
+      - |
+        package test
+        f(input, input) := true
+        p := f(1, 1)
+    query: data.test.p
+    want_error: "failed to create parameter destructuring plan"
+
+  - note: parameters_named_data
+    input: 1
+    modules:
+      - |
+        package test
+        f([data, data]) := true
+        p := f([1, 1])
+    query: data.test.p
+    want_error: "failed to create parameter destructuring plan"
