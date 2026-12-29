@@ -16,7 +16,7 @@
 use super::destructuring_planner::{
     map_binding_error, BindingPlan, ScopingMode, VariableBindingContext,
 };
-use crate::ast::{Expr, ExprRef, Literal, LiteralStmt, Module, Query, Ref, Rule, RuleHead};
+use crate::ast::{BoolOp, Expr, ExprRef, Literal, LiteralStmt, Module, Query, Ref, Rule, RuleHead};
 use crate::compiler::context::{ContextType, ScopeContext};
 use crate::lookup::Lookup;
 use crate::lookup::LookupResult;
@@ -607,8 +607,28 @@ impl LoopHoister {
                             .eidx()
                     })
                     .collect();
-                Self::collect_with_terms(expr, context, &loop_values, &mut terms);
                 let negated = matches!(&stmt.literal, Literal::NotExpr { .. });
+                match expr.as_ref() {
+                    // Undefined references do not stop a negated equality, as in OPA.
+                    Expr::BoolExpr {
+                        op: BoolOp::Eq,
+                        lhs,
+                        rhs,
+                        ..
+                    } if negated => {
+                        for operand in [lhs, rhs] {
+                            Self::collect_with_terms(operand, context, &loop_values, &mut terms);
+                            let is_ref = matches!(
+                                operand.as_ref(),
+                                Expr::Var { .. } | Expr::RefDot { .. } | Expr::RefBrack { .. }
+                            );
+                            if is_ref && terms.last().is_some_and(|t| t.eidx() == operand.eidx()) {
+                                let _ = terms.pop();
+                            }
+                        }
+                    }
+                    _ => Self::collect_with_terms(expr, context, &loop_values, &mut terms),
+                }
                 // The negated operation stays inside NOT; its embedded terms
                 // are evaluated before negation, as in OPA's lowering.
                 if negated && terms.last().is_some_and(|term| term.eidx() == expr.eidx()) {

@@ -1,0 +1,153 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A `with` modifier applies to its own statement only.
+cases:
+  - note: statement after some in
+    input: {"k": 1}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := {"x": x, "k": input.k} if { some x in input.xs with input.xs as [5]; input.k > 0 }
+    query: data.test.p
+    want_result: {"x": 5, "k": 1}
+
+  - note: undefined after some in
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default p := "undefined"
+        p := input.k if { some x in [1, 2] with input.k as 9; input.k == 9 }
+    query: data.test.p
+    want_result: "undefined"
+
+  - note: another some in
+    input: {"xs": [7]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains [x, y] if { some x in input.xs with input.xs as [1, 2]; some y in input.xs }
+    query: data.test.p
+    want_result: {set!: [[1, 7], [2, 7]]}
+
+  - note: both statements with modifiers
+    input: {"k": 0}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains [x, y, input.k] if { some x in input.xs with input.xs as [1]; some y in input.k with input.k as [2, 3] }
+    query: data.test.p
+    want_result: {set!: [[1, 2, 0], [1, 3, 0]]}
+
+  - note: rule read before and after
+    input: {"k": 1}
+    modules:
+      - |
+        package test
+        import rego.v1
+        q := input.k
+        p := {"x": x, "q": q} if { some x in q with input.k as [9]; true }
+    query: data.test.p
+    want_result: {"x": 9, "q": 1}
+
+  - note: function replaced in the collection
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(_) := [1]
+        g(_) := [2]
+        p := {"x": x, "f": f(0)} if { some x in f(0) with f as g }
+    query: data.test.p
+    want_result: {"x": 2, "f": [1]}
+
+  - note: negation after some in
+    input: {"k": 1}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { some x in [1] with input.k as 9; not input.k == 9 }
+    query: data.test.p
+    want_result: true
+
+  - note: every after some in
+    input: {"xs": [7]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { some x in input.xs with input.xs as [1]; every y in input.xs { y > x } }
+    query: data.test.p
+    want_result: true
+
+  - note: comprehension
+    input: {"k": 1}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := {"ks": [input.k | some x in input.xs with input.xs as [5, 6]]}
+    query: data.test.p
+    want_result: {"ks": [1, 1]}
+
+  - note: pattern of the statement
+    input: {"k": 1, "items": [{"k": 1, "x": "a"}, {"k": 9, "x": "b"}]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p contains x if some {"k": input.k, "x": x} in input.items with input.k as 9
+    query: data.test.p
+    want_result: {set!: ["b"]}
+
+  - note: negated equality with an undefined reference
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not input.missing == 1 with input.k as 1
+    query: data.test.p
+    want_result: true
+
+  - note: negated equality with an undefined rule
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := 1 if input.r
+        p if not 1 == r with input.k as 1
+    query: data.test.p
+    want_result: true
+
+  # A call is evaluated before the negation, also in OPA.
+  - note: negated equality with an undefined call
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x if x > 5
+        default p := "undefined"
+        p if not f(1) == 2 with input.k as 1
+    query: data.test.p
+    want_result: "undefined"
+
+  - note: negated function of an undefined reference
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default p := "undefined"
+        p if not is_number(input.missing) with input.k as 1
+    query: data.test.p
+    want_result: "undefined"
