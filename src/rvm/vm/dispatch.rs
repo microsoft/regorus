@@ -498,12 +498,14 @@ impl RegoVM {
                 let argument = self.get_register(arg)?.clone();
                 let identifier = self.get_register(id).cloned().unwrap_or(Value::Undefined);
                 match self.execution_mode {
-                    ExecutionMode::RunToCompletion => {
+                    // With suspendable frames below, this is a package read,
+                    // where the request cannot reach the host.
+                    ExecutionMode::RunToCompletion if self.execution_stack.is_empty() => {
                         let response = self.next_host_await_response(&identifier, dest)?;
                         self.set_register(dest, response)?;
                         Ok(InstructionOutcome::Continue)
                     }
-                    ExecutionMode::Suspendable => Ok(InstructionOutcome::Suspend {
+                    _ => Ok(InstructionOutcome::Suspend {
                         reason: SuspendReason::HostAwait {
                             dest,
                             argument,

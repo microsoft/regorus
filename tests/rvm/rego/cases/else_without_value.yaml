@@ -1,0 +1,527 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A body that ends without a value has failed: its else branch, or the default,
+# is tried next.
+
+cases:
+  # A loop that never succeeds.
+  - note: loop_without_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "z" == input.xs[_] } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: loop_with_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "d" == input.xs[_] } else := "b"
+    query: data.test.p
+    want_result: "a"
+
+  - note: some_in_without_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { some x in input.xs; x == "z" } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: empty_collection
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { some x in input.none; x } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: missing_collection
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { some x in input.no; x } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: nested_loops_without_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { some x in input.xs; some y in input.xs; x == y; x == "z" } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: second_loop_without_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { some x in input.xs; x == "c"; some y in input.xs; y == "z" } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: every_without_match
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { every x in input.xs { x == "c" } } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: loop_in_else
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { input.no } else := "b" if { "z" == input.xs[_] } else := "c"
+    query: data.test.p
+    want_result: "c"
+
+  - note: two_loops_in_chain
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "z" == input.xs[_] } else := "b" if { "y" == input.xs[_] } else := "c"
+    query: data.test.p
+    want_result: "c"
+
+  - note: second_loop_in_chain_matches
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "z" == input.xs[_] } else := "b" if { "d" == input.xs[_] } else := "c"
+    query: data.test.p
+    want_result: "b"
+
+  - note: no_branch_matches
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "z" == input.xs[_] } else := "b" if { "y" == input.xs[_] }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: else_without_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := "a" if { "z" == input.xs[_] } else if { input.o }
+    query: data.test.p
+    want_result: true
+
+  - note: else_before_default
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := "a" if { "z" == input.xs[_] } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: default_after_chain
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := "a" if { "z" == input.xs[_] } else := "b" if { input.no }
+    query: data.test.p
+    want_result: "d"
+
+  - note: default_without_else
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := "a" if { "z" == input.xs[_] }
+    query: data.test.p
+    want_result: "d"
+
+  - note: deny_in_else
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "allow"
+        p := "ok" if { "z" == input.xs[_] } else := "deny" if { input.o }
+    query: data.test.p
+    want_result: "deny"
+
+  - note: second_definition_with_else
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := 1 if { "z" == input.xs[_] }
+        p := 1 if { "c" == input.xs[_] } else := 2
+    query: data.test.p
+    want_result: 1
+
+  - note: each_definition_has_its_own_else
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := 1 if { "z" == input.xs[_] } else := 3
+        p := 1 if { "y" == input.xs[_] } else := 3
+    query: data.test.p
+    want_result: 3
+
+  - note: negated
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        r if { "z" == input.xs[_] } else := false if { input.o }
+        p if not r
+    query: data.test.p
+    want_result: true
+
+  # A value that is undefined.
+  - note: undefined_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := input.no if { input.o } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_value_without_body
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := input.no
+        p := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_value_in_loop
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := x.v if { some x in input.xs } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_value_from_loop
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := input.none[_] if { true } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_part_of_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := [1, input.no] if { true } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_builtin_result
+    allow_interpreter_incorrect_behavior: true
+    strict_builtin_errors: false
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := to_number("x") if { true } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: undefined_else_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := 1 if { input.no } else := input.no2 if { true } else := "c"
+    query: data.test.p
+    want_result: "c"
+
+  - note: undefined_value_with_default
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := input.no if { true }
+    query: data.test.p
+    want_result: "d"
+
+  - note: undefined_value_else_and_default
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        default p := "d"
+        p := input.no if { true } else := input.no2
+    query: data.test.p
+    want_result: "d"
+
+  - note: undefined_value_from_rule
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        r := 1 if input.no
+        p := r if { true } else := "b"
+    query: data.test.p
+    want_result: "b"
+
+  - note: one_iteration_has_a_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := x.v if { some x in [1, {"v": 3}, 2] } else := "b"
+    query: data.test.p
+    want_result: 3
+
+  # Values that are not undefined do not reach the else branch.
+  - note: false_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := false if { input.o } else := "b"
+    query: data.test.p
+    want_result: false
+
+  - note: null_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        q := null if { input.o } else := "b"
+        p := [q]
+    query: data.test.p
+    want_result: [null]
+
+  - note: false_from_input_loop
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := x if { some x in [false] } else := "b"
+    query: data.test.p
+    want_result: false
+
+  - note: empty_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        p := input.none if { true } else := "b"
+    query: data.test.p
+    want_result: []
+
+  # Functions.
+  - note: function_loop
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f(x) := "a" if { x == input.xs[_] } else := "b"
+        p := [f("c"), f("z")]
+    query: data.test.p
+    want_result: ["a","b"]
+
+  - note: function_undefined_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f(x) := x.v if { true } else := 0
+        p := [f({"v": 1}), f({})]
+    query: data.test.p
+    want_result: [1,0]
+
+  - note: function_undefined_value_from_loop
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f(x) := x[_].v if { true } else := 0
+        p := f([])
+    query: data.test.p
+    want_result: 0
+
+  - note: function_undefined_then_second_definition
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f(x) := x.v
+        f(x) := x.w
+        p := f({"w": 7})
+    query: data.test.p
+    want_result: 7
+
+  - note: function_pattern_argument
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f([x, y]) := "a" if { x == input.xs[_] } else := y
+        p := f(["z", 4])
+    query: data.test.p
+    want_result: 4
+
+  - note: function_no_value
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        f(x) := x.v
+        p if not f({})
+    query: data.test.p
+    want_result: true
+
+  - note: dotted_rule
+    data: {}
+    input: {"xs": ["c", "d"], "none": [], "o": {"v": 5}}
+    modules:
+      - |
+        package test
+        r.x := 1 if { "z" == input.xs[_] } else := 2
+        p := r.x
+    query: data.test.p
+    want_result: 2
+
+  # Bodies after one whose loop never succeeds.
+  - note: loop_in_value_and_body
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := input.xs[_].v if { some y in input.ys; y == 5 } { some y in input.ys; y == 2 }
+    query: data.test.p
+    want_result: 9
+
+  - note: later_body_false_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p := false if { input.ys[_] == 5 } { input.n == 7 }
+    query: data.test.p
+    want_result: false
+
+  - note: later_body_with_default
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        default p := 3
+        p := false if { input.ys[_] == 5 } { input.n == 1 }
+    query: data.test.p
+    want_result: 3
+
+  - note: v0_later_body_false_value
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p = false { input.ys[_] == 5 } { input.n == 7 }
+    query: data.test.p
+    want_result: false
+
+  - note: v0_later_body_value
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        p = 5 { input.ys[_] == 5 } { input.n == 7 }
+    query: data.test.p
+    want_result: 5
+
+  - note: v0_function_later_body
+    allow_interpreter_incorrect_behavior: true
+    rego_v0: true
+    data: {}
+    input: {"admin": false, "n": 7, "xs": [{"v": 9}, {"v": 9}], "ys": [1, 2], "zs": [3, 4], "same": [6, 6]}
+    modules:
+      - |
+        package test
+        f(x) = false { input.ys[_] == x } { x == 5 }
+        p = [f(5)]
+    query: data.test.p
+    want_result: [false]

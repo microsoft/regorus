@@ -32,6 +32,7 @@ impl RegoVM {
                     | VmError::InstructionLimitExceeded { .. }
                     | VmError::NumericOverflow { .. }
                     | VmError::ObjectKeyConflict { .. }
+                    | VmError::UnsupportedSuspendInRunToCompletion { .. }
             )
     }
 
@@ -190,24 +191,7 @@ impl RegoVM {
                             }
                         }
 
-                        // Independent bodies of partial rules accumulate their
-                        // contributions. `else` bodies (and all complete/function
-                        // rules) preserve first-success semantics.
-                        let next_is_else = rule_info
-                            .else_bodies
-                            .get(def_idx)
-                            .and_then(|bodies| {
-                                body_entry_point_idx
-                                    .checked_add(1)
-                                    .and_then(|next_idx| bodies.get(next_idx))
-                            })
-                            .copied()
-                            .unwrap_or(false);
-                        if !matches!(
-                            rule_info.rule_type,
-                            RuleType::PartialSet | RuleType::PartialObject
-                        ) || next_is_else
-                        {
+                        if rule_info.body_success_ends_definition(def_idx, body_entry_point_idx) {
                             break;
                         }
                     }
@@ -392,11 +376,15 @@ impl RegoVM {
             current_body_index: 0,
         });
 
+        // A package read in suspendable mode also gets here. Its rules run in
+        // the native loop, which does not run suspendable frames.
+        let caller_mode = mem::replace(&mut self.execution_mode, ExecutionMode::RunToCompletion);
         let execution_result = self.execute_rule_definitions_common(
             &rule_definitions,
             &rule_info,
             function_call_params,
         );
+        self.execution_mode = caller_mode;
 
         let call_context = self.call_rule_stack.pop();
         // A cleanup diagnostic must not replace a fatal execution error.
@@ -686,8 +674,23 @@ impl RegoVM {
         Ok(())
     }
 
-    pub(super) const fn execute_rule_return(&mut self) -> Result<()> {
-        let _ = self;
+    /// Ends a rule body. A body of a complete rule or function that produced no
+    /// value has failed, so that `else` bodies and the default are tried.
+    pub(super) fn execute_rule_return(&mut self) -> Result<()> {
+        let Some(context) = self.call_rule_stack.last() else {
+            return Ok(());
+        };
+        let result_reg = context.result_reg;
+        if matches!(context.rule_type, RuleType::Complete)
+            && *self.get_register(result_reg)? == Value::Undefined
+        {
+            // The value may be missing only because an unknown is undefined.
+            #[cfg(feature = "explanations")]
+            if self.pe.is_some() {
+                self.pe_body_succeeded(result_reg);
+            }
+            return Err(VmError::AssertionFailed { pc: self.pc });
+        }
         Ok(())
     }
 
@@ -844,13 +847,15 @@ impl RegoVM {
             }
         }
 
-        if let Some(definition_bodies) = rule_info
-            .definitions
-            .get(frame_data.current_definition_index)
-        {
-            frame_data.current_body_index = definition_bodies.len();
-        } else {
-            self.increment_counter(&mut frame_data.current_body_index, "rule body index")?;
+        let definition = frame_data.current_definition_index;
+        match rule_info.definitions.get(definition) {
+            Some(bodies)
+                if rule_info
+                    .body_success_ends_definition(definition, frame_data.current_body_index) =>
+            {
+                frame_data.current_body_index = bodies.len();
+            }
+            _ => self.increment_counter(&mut frame_data.current_body_index, "rule body index")?,
         }
         self.rule_frame_schedule_segment(frame_data, rule_info)
     }

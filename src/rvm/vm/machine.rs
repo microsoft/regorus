@@ -277,7 +277,7 @@ impl RegoVM {
             compiled_policy: None,
             rule_cache: Vec::new(),
             data: Value::Null,
-            input: Value::Null,
+            input: Value::Undefined,
             context: Value::Undefined,
             loop_stack: Vec::new(),
             call_rule_stack: Vec::new(),

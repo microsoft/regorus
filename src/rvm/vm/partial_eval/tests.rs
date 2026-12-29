@@ -79,6 +79,7 @@ fn reading_an_unknown_is_unsupported() -> anyhow::Result<()> {
 fn checks_on_unknowns_are_unsupported() -> anyhow::Result<()> {
     for (body, instruction) in [
         ("input.u", "Guard"),
+        ("_v := input.u", "Guard"),
         ("input.u == 1", "Eq"),
         ("1 < input.u", "Lt"),
     ] {
@@ -106,7 +107,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
     let unknowns = &["u", "user.role"];
     let cases = [
         (
-            "allow if { _v := input.u }",
+            "allow if { [1 | input.u] }",
             "a value that depends on unknown input is not checked",
         ),
         // The supplied part of `input.user` is incomplete.
@@ -126,13 +127,62 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
         );
     }
     let twins = [
-        ("allow if { _v := input.k }", Value::from(true)),
+        ("allow if { [1 | input.k] }", Value::from(true)),
         ("allow := input.user.name", Value::from("a")),
     ];
     for (rules, want) in twins {
         let result = pe(&format!("package test\n{rules}"), input, unknowns)?;
         assert_eq!(result.status, ResidualStatus::Exact, "{rules}");
         assert_eq!(result.result, want, "{rules}");
+    }
+    Ok(())
+}
+
+#[test]
+fn assigning_a_supplied_parent_of_an_unknown_is_exact() -> anyhow::Result<()> {
+    let rego = "package test\nallow if { u := input.user; u.name == \"a\" }";
+    for (input, want) in [
+        (r#"{"user": {"name": "a"}}"#, Value::from(true)),
+        (r#"{"user": {"name": "b"}}"#, Value::Undefined),
+        (r#"{"user": {}}"#, Value::Undefined),
+    ] {
+        let result = pe(rego, input, &["user.role"])?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
+        assert_eq!(result.result, want, "{input}");
+    }
+    // Whether a missing `input.user` is defined depends on the unknown role.
+    let result = pe(rego, "{}", &["user.role"])?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
+    let result = pe(
+        "package test\nallow if { u := input.user; u.role == \"a\" }",
+        r#"{"user": {"name": "a"}}"#,
+        &["user.role"],
+    )?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
+    Ok(())
+}
+
+#[test]
+fn object_patterns_on_a_supplied_parent_of_an_unknown_are_exact() -> anyhow::Result<()> {
+    let rego = "package test\nallow if { {\"name\": n} := input.user; n == \"a\" }";
+    for (input, want) in [
+        (r#"{"user": {"name": "a"}}"#, Value::from(true)),
+        (r#"{"user": {"name": "b"}}"#, Value::Undefined),
+    ] {
+        let result = pe(rego, input, &["user.role"])?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
+        assert_eq!(result.result, want, "{input}");
+    }
+    // The pattern's field, or whether `input.user` exists, is unknown.
+    let role = "package test\nallow if { {\"role\": r} := input.user; r == \"a\" }";
+    let unify = "package test\nallow if { {\"name\": n} = input.user; n == \"a\" }";
+    for (rego, input) in [
+        (role, r#"{"user": {"name": "a"}}"#),
+        (rego, "{}"),
+        (unify, "{}"),
+    ] {
+        let result = pe(rego, input, &["user.role"])?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{input}");
     }
     Ok(())
 }
@@ -592,10 +642,10 @@ fn fatal_errors_are_not_unsupported() -> anyhow::Result<()> {
         vm.set_partial_eval_settings(settings);
         anyhow::Ok(vm.partial_eval("data.test.allow"))
     };
-    let looping = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
+    let looping = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
     #[cfg(feature = "regex")]
-    let regex = "package test\nallow if { _u := input.u; regex.match(input.p, \"test\") }";
-    let overflow = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
+    let regex = "package test\nallow if { _u := [1 | input.u]; regex.match(input.p, \"test\") }";
+    let overflow = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
     // Nothing is flagged with an unknown under `context`, so those cases
     // only check that the error isn't lost; the unchecked unknown read under
     // `input` must not turn a later fatal error into Unsupported.
@@ -1140,6 +1190,25 @@ fn indexed_unknown_reads_fail_closed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn whole_input_is_unknown_only_when_not_set() -> anyhow::Result<()> {
+    let mut vm = vm("package test\nallow := 5")?;
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![UnknownPath::new(UnknownRoot::Input, [])];
+    vm.set_partial_eval_settings(settings);
+    let result = vm.partial_eval("data.test.allow")?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(5));
+
+    vm.set_input(Value::Null);
+    let error = vm.partial_eval("data.test.allow").map(|_| ());
+    assert_eq!(
+        error.map_err(|e| e.to_string()),
+        Err("a value is supplied for unknown path `input`".into())
+    );
+    Ok(())
+}
+
+#[test]
 fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     let run = |unknowns: Vec<UnknownPath>, input: &str, context: Option<&str>| {
         let mut vm = vm(TWO_CONDITIONS)?;
@@ -1170,7 +1239,7 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
         supplied(r#"context["u"]"#)
     );
     run(vec![context_u()], "{}", Some(r#"{"v": 1}"#))?.map_err(anyhow::Error::msg)?;
-    // Unlike input, context is undefined until it is set, so null is a value.
+    // Context is undefined until it is set, so null is a value.
     assert_eq!(
         run(vec![whole(UnknownRoot::Context)], "{}", Some("null"))?.map(|_| ()),
         supplied("context")
@@ -1189,8 +1258,8 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     let input_u = UnknownPath::input_keys(["u"]);
     run(vec![input_u.clone(), context_u()], "{}", None)?.map_err(anyhow::Error::msg)?;
     assert_eq!(
-        run(vec![whole(UnknownRoot::Input), input_u], "null", None)?.map(|_| ()),
-        Err(r#"invalid unknown path `input["u"]`: overlaps `input`"#.into())
+        run(vec![input_u, whole(UnknownRoot::Input)], "{}", None)?.map(|_| ()),
+        Err(r#"invalid unknown path `input`: overlaps `input["u"]`"#.into())
     );
     // Keys are quoted as JSON strings.
     let odd = UnknownPath::input_keys(["a\"b", ""]);
@@ -1225,5 +1294,23 @@ fn object_key_conflicts_from_unknowns_are_unsupported() -> anyhow::Result<()> {
         error,
         Some(&ExplainError::Vm(VmError::ObjectKeyConflict { .. }))
     ));
+    Ok(())
+}
+
+#[test]
+fn else_after_an_unknown_value_is_unsupported() -> anyhow::Result<()> {
+    // The body has no value only because `input.u` is undefined here.
+    for rule in [
+        "allow := input.u if { true } else := 5",
+        "default allow := 5\nallow := input.u if { true }",
+        "allow := input.u[_] if { true } else := 5",
+    ] {
+        let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{rule}");
+    }
+    let rule = "allow := input.k if { true } else := 5";
+    let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(5));
     Ok(())
 }

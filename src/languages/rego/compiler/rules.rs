@@ -26,6 +26,17 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// True for the v0 set rule `a.b { ... }`, which adds "b" to the set `a`.
+pub(super) fn is_v0_dotted_set(rule: &crate::ast::NodeRef<Rule>) -> bool {
+    matches!(
+        rule.as_ref(),
+        Rule::Spec {
+            head: RuleHead::Set { key: None, .. },
+            ..
+        }
+    )
+}
+
 impl<'a> Compiler<'a> {
     /// Extract a compile-time constant `Value` from an optional expression.
     /// Returns `Some(Value::Bool(true))` for the implicit-true case (`expr_ref`
@@ -37,7 +48,27 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `rules` and `default_rules` also list every prefix of a rule path, such as
+    /// `data.t.a` for `a.b := 1`. A prefix is not a rule, except that the parser
+    /// records the v0 set rule `a.b { ... }` at `a.b` although it defines the set `a`.
+    fn is_rule(&self, rule_path: &str) -> bool {
+        self.policy.inner.rule_paths.contains(rule_path)
+            || self
+                .policy
+                .inner
+                .rules
+                .get(rule_path)
+                .is_some_and(|definitions| definitions.iter().any(is_v0_dotted_set))
+    }
+
     pub(super) fn compute_rule_type(&self, rule_path: &str) -> Result<RuleType> {
+        if !self.is_rule(rule_path) {
+            return Err(CompilerError::General {
+                message: format!("'{rule_path}' is not a rule"),
+            }
+            .into());
+        }
+
         let Some(definitions) = self.policy.inner.rules.get(rule_path) else {
             // Default-only rules (e.g., `default deny := true`) have no regular definitions
             // in the `rules` map — they only exist in `default_rules`. Treat them as Complete.
@@ -579,6 +610,8 @@ impl<'a> Compiler<'a> {
                     self.push_context(context);
                     let mut body_entry_points = Vec::new();
                     let mut body_is_else = Vec::new();
+                    // In a complete rule or function, an `else` without a value is `true`.
+                    let else_is_true = rule_type == RuleType::Complete;
 
                     if bodies.is_empty() {
                         let value_expr_opt = self.context_stack.last().unwrap().value_expr.clone();
@@ -626,7 +659,11 @@ impl<'a> Compiler<'a> {
                             self.pop_scope();
                         }
                     } else {
+                        // Bodies run one at a time, so they can use the same registers.
+                        let first_body_register = self.register_counter;
+                        let mut max_register_counter = first_body_register;
                         for (body_idx, body) in bodies.iter().enumerate() {
+                            self.register_counter = first_body_register;
                             self.push_scope();
                             self.reset_rule_definition_registers();
 
@@ -642,18 +679,15 @@ impl<'a> Compiler<'a> {
                                 .and_then(|ctx| ctx.value_expr.clone());
                             let mut body_value_expr =
                                 body.assign.as_ref().map(|assign| assign.value.clone());
-                            if body_value_expr.is_none()
-                                && (body_idx == 0
-                                    || matches!(
-                                        rule_type,
-                                        RuleType::PartialSet | RuleType::PartialObject
-                                    ))
-                            {
+                            // Every other body uses the head's value.
+                            if body_value_expr.is_none() && !(body.is_else && else_is_true) {
                                 body_value_expr = previous_value_expr.clone();
                             }
 
                             if let Some(context) = self.context_stack.last_mut() {
                                 context.value_expr = body_value_expr.clone();
+                                // Each body hoists the loops of the head's key and value.
+                                context.key_value_loops_hoisted = false;
                             }
 
                             self.emit_instruction(
@@ -684,7 +718,9 @@ impl<'a> Compiler<'a> {
                             }
 
                             self.pop_scope();
+                            max_register_counter = max_register_counter.max(self.register_counter);
                         }
+                        self.register_counter = max_register_counter;
                     }
 
                     self.pop_scope();
@@ -705,16 +741,10 @@ impl<'a> Compiler<'a> {
                             .and_then(|ctx| ctx.value_expr.clone());
                         let mut consistent: Option<Value> = None;
                         let mut all_same = true;
-                        for (bi, b) in bodies.iter().enumerate() {
+                        for b in bodies {
                             let mut bve: Option<ExprRef> =
                                 b.assign.as_ref().map(|a| a.value.clone());
-                            if bve.is_none()
-                                && (bi == 0
-                                    || matches!(
-                                        rule_type,
-                                        RuleType::PartialSet | RuleType::PartialObject
-                                    ))
-                            {
+                            if bve.is_none() && !(b.is_else && else_is_true) {
                                 bve = head_value.clone();
                             }
                             match Self::static_value_of_expr(&bve) {
