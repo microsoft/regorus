@@ -258,3 +258,327 @@ cases:
         }
     query: data.test.main
     want_result: "#undefined"
+
+  # A pattern only matches values of its own type.
+  - note: array_pattern_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); [x] := v; x == 0 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_does_not_match_a_set_equals
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); [x] = v; x == 0 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_on_the_right_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); v = [x]; x == 0 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_does_not_match_an_object_with_numeric_keys
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0: "x"}}, "k", null); [x] := v; x == "x" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_of_wildcards_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); [_] := v }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: nested_array_pattern_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); [[x], y] := [v, 1]; x == 0; y == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_pattern_in_object_pattern_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {0}}, "k", null); {"a": [x]} := {"a": v}; x == 0 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_parameter_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f([x]) := x
+        p := f(object.get({"k": {0}}, "k", null))
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: array_parameter_falls_through_to_the_next_definition
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f([x]) := x
+        f(v) := "other" if is_set(v)
+        p := f(object.get({"k": {0}}, "k", null))
+    query: data.test.p
+    want_result: "other"
+
+  - note: some_in_array_pattern_skips_other_types
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [x | some [x] in [object.get({"k": {0}}, "k", null), [1], object.get({"k": {0: "x"}}, "k", null), [2]]]
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: every_with_array_pattern_fails_on_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { every v in [object.get({"k": {0}}, "k", null)] { [_] := v } }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: negated_rule_with_array_pattern_on_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        q if { [_] := object.get({"k": {0}}, "k", null) }
+        p if { not q }
+    query: data.test.p
+    want_result: true
+
+  - note: empty_array_pattern_does_not_match_an_empty_object
+    data: {}
+    input: {"v": {}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { [] = input.v }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_pattern_does_not_match_an_array
+    data: {}
+    input: {"v": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {0: x} := input.v; x == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_pattern_does_not_match_an_array_equals
+    data: {}
+    input: {"v": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {0: x} = input.v; x == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_pattern_does_not_match_a_set
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { v := object.get({"k": {"a"}}, "k", null); {"a": x} := v; x == "a" }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_pattern_with_a_variable_key_does_not_match_an_array
+    data: {}
+    input: {"k": 0, "v": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { {input.k: x} := input.v; x == 1 }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: object_parameter_does_not_match_an_array
+    data: {}
+    input: {"v": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f({0: x}) := x
+        p := f(input.v)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: some_in_object_pattern_skips_other_types
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [x | some {"a": x} in [object.get({"k": {"a"}}, "k", null), {"a": 1}, [2]]]
+    query: data.test.p
+    want_result: [1]
+
+  - note: patterns_do_not_match_scalars
+    data: {}
+    input: {"vs": [null, true, 0, 1, "", "a"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [v | some v in input.vs; f(v)]
+        f(v) if { [_] := v }
+        f(v) if { {"a": _} := v }
+    query: data.test.p
+    want_result: []
+
+  - note: patterns_match_their_own_type
+    data: {}
+    input: {"a": [1], "o": {"k": 2}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [x, y] if { [x] := input.a; {"k": y} := input.o }
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: object_pattern_with_numeric_key_matches_an_object
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := x if { {0: x} := object.get({"k": {0: "x"}}, "k", null) }
+    query: data.test.p
+    want_result: "x"
+
+  - note: pattern_types_in_a_loop_index
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        y := {[x] | s := {object.get({"k": {0}}, "k", null), [1], {"a": 1}}; s[[x]]}
+        p := [v | some v in y]
+    query: data.test.p
+    want_result: [[1]]
+
+  - note: pattern_types_in_a_some_key
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [x | some [x], 1 in {object.get({"k": {0}}, "k", null): 1, [1]: 1, {"a": 1}: 1}]
+    query: data.test.p
+    want_result: [1]
+
+  # The type check must not use up registers, which are limited per rule.
+  - note: many_array_patterns_in_one_rule
+    data: {}
+    input: {"a": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := x0 if {
+          [x0] := input.a; [x1] := input.a; [x2] := input.a; [x3] := input.a; [x4] := input.a; [x5] := input.a
+          [x6] := input.a; [x7] := input.a; [x8] := input.a; [x9] := input.a; [x10] := input.a; [x11] := input.a
+          [x12] := input.a; [x13] := input.a; [x14] := input.a; [x15] := input.a; [x16] := input.a; [x17] := input.a
+          [x18] := input.a; [x19] := input.a; [x20] := input.a; [x21] := input.a; [x22] := input.a; [x23] := input.a
+          [x24] := input.a; [x25] := input.a; [x26] := input.a; [x27] := input.a; [x28] := input.a; [x29] := input.a
+          [x30] := input.a; [x31] := input.a; [x32] := input.a; [x33] := input.a; [x34] := input.a; [x35] := input.a
+          [x36] := input.a; [x37] := input.a; [x38] := input.a; [x39] := input.a; [x40] := input.a; [x41] := input.a
+        }
+    query: data.test.p
+    want_result: 1
+
+  - note: many_object_patterns_in_one_rule
+    data: {}
+    input: {"o": {"k": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := x0 if {
+          {"k": x0} := input.o; {"k": x1} := input.o; {"k": x2} := input.o; {"k": x3} := input.o
+          {"k": x4} := input.o; {"k": x5} := input.o; {"k": x6} := input.o; {"k": x7} := input.o
+          {"k": x8} := input.o; {"k": x9} := input.o; {"k": x10} := input.o; {"k": x11} := input.o
+          {"k": x12} := input.o; {"k": x13} := input.o; {"k": x14} := input.o; {"k": x15} := input.o
+          {"k": x16} := input.o; {"k": x17} := input.o; {"k": x18} := input.o; {"k": x19} := input.o
+          {"k": x20} := input.o; {"k": x21} := input.o; {"k": x22} := input.o; {"k": x23} := input.o
+          {"k": x24} := input.o; {"k": x25} := input.o; {"k": x26} := input.o; {"k": x27} := input.o
+          {"k": x28} := input.o; {"k": x29} := input.o; {"k": x30} := input.o; {"k": x31} := input.o
+          {"k": x32} := input.o; {"k": x33} := input.o; {"k": x34} := input.o; {"k": x35} := input.o
+          {"k": x36} := input.o; {"k": x37} := input.o; {"k": x38} := input.o; {"k": x39} := input.o
+          {"k": x40} := input.o; {"k": x41} := input.o; {"k": x42} := input.o; {"k": x43} := input.o
+          {"k": x44} := input.o; {"k": x45} := input.o; {"k": x46} := input.o; {"k": x47} := input.o
+          {"k": x48} := input.o; {"k": x49} := input.o; {"k": x50} := input.o; {"k": x51} := input.o
+          {"k": x52} := input.o; {"k": x53} := input.o; {"k": x54} := input.o; {"k": x55} := input.o
+          {"k": x56} := input.o; {"k": x57} := input.o; {"k": x58} := input.o; {"k": x59} := input.o
+          {"k": x60} := input.o; {"k": x61} := input.o; {"k": x62} := input.o; {"k": x63} := input.o
+          {"k": x64} := input.o; {"k": x65} := input.o; {"k": x66} := input.o; {"k": x67} := input.o
+          {"k": x68} := input.o; {"k": x69} := input.o; {"k": x70} := input.o; {"k": x71} := input.o
+          {"k": x72} := input.o; {"k": x73} := input.o; {"k": x74} := input.o; {"k": x75} := input.o
+          {"k": x76} := input.o; {"k": x77} := input.o; {"k": x78} := input.o; {"k": x79} := input.o
+          {"k": x80} := input.o; {"k": x81} := input.o; {"k": x82} := input.o; {"k": x83} := input.o
+        }
+    query: data.test.p
+    want_result: 1

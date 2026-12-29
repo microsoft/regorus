@@ -167,6 +167,23 @@ impl RuleInfo {
         }
     }
 
+    /// Whether a successful body ends its definition. Independent bodies of
+    /// partial rules all contribute; `else` bodies, complete rules and
+    /// functions stop at the first success.
+    pub(crate) fn body_success_ends_definition(&self, definition: usize, body: usize) -> bool {
+        if !matches!(
+            self.rule_type,
+            RuleType::PartialSet | RuleType::PartialObject
+        ) {
+            return true;
+        }
+        self.else_bodies
+            .get(definition)
+            .and_then(|bodies| bodies.get(body.checked_add(1)?))
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Set the default literal index for this rule
     pub const fn set_default_literal_index(&mut self, default_literal_index: u16) {
         self.default_literal_index = Some(default_literal_index);

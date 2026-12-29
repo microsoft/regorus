@@ -986,19 +986,15 @@ result := translate(input.lang)
         vm.LoadProgram(program);
         vm.SetInputJson("{\"lang\": \"es\"}");
 
-        // No responses pre-loaded — translate has nothing to return.
-        // Document the actual behavior: in run-to-completion mode the
-        // missing-response error fails the rule body silently rather than
-        // surfacing as an exception, so Execute() returns the literal
-        // string `"<undefined>"` for an entry point that produced no value.
-        // Asserting the exact return value locks this contract so any
-        // future change (e.g. propagating an exception) shows up as a
-        // test failure that has to be explicitly re-acknowledged.
-        var actual = vm.Execute();
-        Assert.AreEqual(
-            "\"<undefined>\"",
-            actual,
-            "expected `\"<undefined>\"` when the response queue is exhausted");
+        var error = Assert.ThrowsException<InvalidOperationException>(() => vm.Execute());
+        StringAssert.Contains(error.Message, "no response provided");
+
+        // The VM can be used again once a response is queued.
+        vm.SetHostAwaitResponses(new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["translate"] = new[] { "\"hola\"" },
+        });
+        Assert.AreEqual("\"hola\"", vm.Execute());
     }
 
     private const string MultiAwaitPolicy = """

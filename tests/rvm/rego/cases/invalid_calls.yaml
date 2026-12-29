@@ -1,0 +1,971 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  # Only functions can be called.
+  - note: complete_rule
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        allow := true
+        p if allow(1)
+    query: data.test.p
+    want_error: "Unknown function: 'allow'"
+
+  - note: complete_rule_without_arguments
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        allow := true
+        p if allow()
+    query: data.test.p
+    want_error: "Unknown function: 'allow'"
+
+  - note: false_rule_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        deny := false
+        p if not deny(1)
+    query: data.test.p
+    want_error: "Unknown function: 'deny'"
+
+  - note: partial_set
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains 1
+        p if s(1)
+    query: data.test.p
+    want_error: "Unknown function: 's'"
+
+  - note: partial_object
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        o[k] := 1 if k := "a"
+        p if o("a")
+    query: data.test.p
+    want_error: "Unknown function: 'o'"
+
+  - note: rule_with_default
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default allow := false
+        allow if input.x
+        p if allow(1)
+    query: data.test.p
+    want_error: "Unknown function: 'allow'"
+    allow_interpreter_success: true
+
+  - note: default_only_rule
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default allow := true
+        p if allow(1)
+    query: data.test.p
+    want_error: "Unknown function: 'allow'"
+    allow_interpreter_success: true
+
+  - note: prefix_of_a_rule_path
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        a.b := 1
+        p if a(1)
+    query: data.test.p
+    want_error: "Unknown function: 'a'"
+
+  - note: prefix_of_a_function_path
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        a.f(x) := x
+        p := a(1)
+    query: data.test.p
+    want_error: "Unknown function: 'a'"
+
+  - note: rule_in_another_package
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if data.lib.allow(1)
+      - |
+        package lib
+        import rego.v1
+        allow := true
+    query: data.test.p
+    want_error: "Unknown function: 'data.lib.allow'"
+
+  - note: rule_through_an_import
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        p if lib.allow(1)
+      - |
+        package lib
+        import rego.v1
+        allow := true
+    query: data.test.p
+    want_error: "Unknown function: 'lib.allow'"
+
+  - note: rule_shadows_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        count := 1
+        p := count([1])
+    query: data.test.p
+    want_error: "Unknown function: 'count'"
+    allow_interpreter_success: true
+
+  - note: missing_function
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if nope(1)
+    query: data.test.p
+    want_error: "Unknown function: 'nope'"
+
+  - note: function_shadows_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        count(x) := 5
+        p := count([1])
+    query: data.test.p
+    want_result: 5
+
+  - note: function_and_value_rule_with_a_shared_prefix
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        a.f(x) := x + 1
+        a.v := 2
+        p := a.f(a.v)
+    query: data.test.p
+    want_result: 3
+
+  - note: function_in_another_package
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := data.lib.f(1)
+      - |
+        package lib
+        import rego.v1
+        f(x) := x + 1
+    query: data.test.p
+    want_result: 2
+
+  - note: function_through_an_import
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.lib
+        p := lib.f(1)
+      - |
+        package lib
+        import rego.v1
+        f(x) := x + 1
+    query: data.test.p
+    want_result: 2
+
+  - note: rule_in_another_package_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := count([1])
+      - |
+        package lib
+        import rego.v1
+        count := 7
+    query: data.test.p
+    want_result: 1
+
+  - note: default_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        default cidr_contains := false
+    query: data.test.p
+    want_result: true
+
+  - note: rule_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains := false
+    query: data.test.p
+    want_result: true
+
+  - note: dotted_rule_in_a_parent_package_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p := count([1])
+      - |
+        package a
+        import rego.v1
+        default test.count := 5
+    query: data.a.test.p
+    want_result: 1
+
+  - note: rule_in_another_module_of_the_package_shadows_a_builtin
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := count([1])
+      - |
+        package test
+        import rego.v1
+        count := 7
+    query: data.test.p
+    want_error: "Unknown function: 'count'"
+
+  - note: dotted_rule_shadows_a_builtin_despite_a_subpackage
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test.net
+        import rego.v1
+        default cidr_contains := false
+      - |
+        package test
+        import rego.v1
+        net.cidr_contains := true
+        p if net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+    query: data.test.p
+    want_error: "Unknown function: 'net.cidr_contains'"
+  - note: rule_path_shared_by_two_packages
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p contains "k"
+        count := 1
+      - |
+        package a
+        import rego.v1
+        test.p contains x if { x := count([1]) }
+    query: data.a.test.p
+    want_result:
+      set!: [1, "k"]
+
+  - note: rule_path_shared_by_two_packages_reversed
+    data: {}
+    modules:
+      - |
+        package a
+        import rego.v1
+        test.p contains x if { x := count([1]) }
+      - |
+        package a.test
+        import rego.v1
+        p contains "k"
+        count := 1
+    query: data.a.test.p
+    want_result:
+      set!: [1, "k"]
+
+  - note: function_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: true
+
+  - note: function_of_another_arity_in_a_subpackage_does_not_shadow_a_builtin
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x) := "child"
+    query: data.test.p
+    want_result: true
+
+  - note: function_in_a_subpackage_by_full_path_and_import
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.test.net
+        p := [net.cidr_contains(1, 2), data.test.net.cidr_contains(1, 2)]
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: ["child", "child"]
+
+  # A rule under `net` makes `net` refer to this package.
+  - note: sibling_rule_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.x := 1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_default_in_another_module_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := net.cidr_contains("a")
+      - |
+        package test
+        import rego.v1
+        default net.x := 1
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_function_exposes_a_function_in_a_subpackage
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.g(x) := x
+        p := net.cidr_contains("a", "b")
+      - |
+        package test.net
+        import rego.v1
+        cidr_contains(x, y) := "child"
+    query: data.test.p
+    want_result: "child"
+
+  - note: sibling_rule_shadows_a_builtin
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        net.other := 1
+        p := net.cidr_contains("10.0.0.0/8", "10.1.1.1")
+    query: data.test.p
+    want_error: "Unknown function: 'net.cidr_contains'"
+
+  - note: rule_named_like_a_builtin_namespace_shadows_it
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package test
+        import rego.v1
+        json := 1
+        p := json.marshal([1])
+    query: data.test.p
+    want_error: "Unknown function: 'json.marshal'"
+
+  - note: rule_with_a_similar_name_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        jso := 1
+        json_marshal := 2
+        marshal := 3
+        p := json.marshal([1])
+    query: data.test.p
+    want_result: "[1]"
+  # Each definition resolves names in its own package.
+  - note: shared_rule_path_default_does_not_shadow_a_builtin
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p contains "k"
+      - |
+        package a
+        import rego.v1
+        default test.count := 7
+        test.p contains x if { x := count([1]) }
+    query: data.a.test.p
+    want_result:
+      set!: [1, "k"]
+
+  - note: shared_rule_path_with_a_shadowed_builtin
+    data: {}
+    allow_interpreter_success: true
+    modules:
+      - |
+        package a
+        import rego.v1
+        test.p contains "k"
+      - |
+        package a.test
+        import rego.v1
+        count := 7
+        p contains x if { x := count([1]) }
+    query: data.a.test.p
+    want_error: "Unknown function: 'count'"
+
+  - note: shared_rule_path_reads_its_own_rules
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        p contains v
+        v := "test"
+        f(x) := [x, "test"]
+        p contains f(1)
+      - |
+        package a
+        import rego.v1
+        test.p contains v
+        v := "a"
+        f(x) := [x, "a"]
+        test.p contains f(1)
+    query: data.a.test.p
+    want_result:
+      set!: ["a", "test", [1, "a"], [1, "test"]]
+
+  - note: shared_rule_path_uses_its_own_imports
+    data: {}
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        import data.one as lib
+        p contains lib.v
+        p contains lib.f(1)
+      - |
+        package a
+        import rego.v1
+        import data.two as lib
+        test.p contains lib.v
+        test.p contains lib.f(1)
+      - |
+        package one
+        import rego.v1
+        v := "one"
+        f(x) := [x, "one"]
+      - |
+        package two
+        import rego.v1
+        v := "two"
+        f(x) := [x, "two"]
+    query: data.a.test.p
+    want_result:
+      set!: ["one", "two", [1, "one"], [1, "two"]]
+
+  - note: shared_function_path_reads_its_own_rules
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package a.test
+        import rego.v1
+        f(x) := v if x == 1
+        v := "test"
+        p := [f(1), f(2)]
+      - |
+        package a
+        import rego.v1
+        test.f(x) := v if x == 2
+        v := "a"
+    query: data.a.test.p
+    want_result: ["test", "a"]
+
+  # The number of arguments must match.
+  - note: too_many_in_assignment
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { y := f(1, 2); y == 1 }
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_rule_value
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p := f(1, 2)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_unification
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { z = f(1, 1) }
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_comparison
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if f(1, 2) == 2
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_negated_comparison
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if not f(1, 2) == 2
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_nested_call
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        g(x) := x
+        p if g(f(1, 2))
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_inside_a_call_with_output
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        g(x) := x
+        p := y if g(f(1, 2), y)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_set_rule_head
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p contains f(1, 2)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_array
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p := [f(1, 2)]
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_comprehension_term
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p := [f(1, y) | y := 2]
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_in_some_in
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := [x]
+        p if some z in f(1, 2)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: too_many_before_field_access
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := {"a": x}
+        p := f(1, 2).a
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 2 argument(s)"
+
+  - note: two_too_many_in_statement
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if f(1, 2, 3)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 3 argument(s)"
+
+  - note: two_too_many_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if not f(1, 2, 3)
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 3 argument(s)"
+
+  - note: too_few_in_value
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x, y) := x
+        p := f(1)
+    query: data.test.p
+    want_error: "function 'f' has arity 2, got 1 argument(s)"
+
+  - note: too_few_in_statement
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x, y) := x
+        p if f(1)
+    query: data.test.p
+    want_error: "function 'f' has arity 2, got 1 argument(s)"
+
+  - note: too_few_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x, y) := x
+        p if not f(1)
+    query: data.test.p
+    want_error: "function 'f' has arity 2, got 1 argument(s)"
+
+  - note: too_many_for_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := count([1], 2)
+    query: data.test.p
+    want_error: "function 'count' has arity 1, got 2 argument(s)"
+
+  - note: too_few_for_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := count()
+    query: data.test.p
+    want_error: "function 'count' has arity 1, got 0 argument(s)"
+
+  - note: too_few_for_builtin_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not startswith("a")
+    query: data.test.p
+    want_error: "function 'startswith' has arity 2, got 1 argument(s)"
+
+  - note: dotted_function
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        a.f(x) := x
+        p := a.f(1, 2)
+    query: data.test.p
+    want_error: "function 'a.f' has arity 1, got 2 argument(s)"
+
+  - note: unreached_statement
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if { false; f(1, 2, 3) }
+    query: data.test.p
+    want_error: "function 'f' has arity 1, got 3 argument(s)"
+    allow_interpreter_success: true
+
+  # A call that is a whole statement may take its result as an extra argument.
+  - note: output_variable
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        p := y if f(1, y)
+    query: data.test.p
+    want_result: 2
+
+  - note: output_variable_from_builtin
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := y if count([1, 2], y)
+    query: data.test.p
+    want_result: 2
+
+  - note: output_false
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := false
+        p := y if f(1, y)
+    query: data.test.p
+    want_result: false
+
+  - note: output_constant_equal
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if f(1, 1)
+    query: data.test.p
+    want_result: true
+
+  - note: output_constant_different
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if f(1, 2)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: output_constant_equal_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if not f(1, 1)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: output_constant_different_under_not
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if not f(1, 2)
+    query: data.test.p
+    want_result: true
+
+  - note: output_pattern
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := [x, 2]
+        p := y if f(1, [_, y])
+    query: data.test.p
+    want_result: 2
+
+  - note: output_of_undefined_call
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x if x > 1
+        p := y if f(1, y)
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: output_in_comprehension_body
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p := [y | f(1, y)]
+    query: data.test.p
+    want_result: [1]
+
+  - note: output_in_every_body
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if every a in [1, 2] { f(a, a) }
+    query: data.test.p
+    want_result: true
+
+  - note: output_in_every_body_different
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        p if every a in [1, 2] { f(a, 1) }
+    query: data.test.p
+    want_result: "#undefined"
+
+  # Up to eight arguments are supported.
+  - note: eight_arguments
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(a, b, c, d, e, g, h, i) := i
+        p := f(1, 2, 3, 4, 5, 6, 7, 8)
+    query: data.test.p
+    want_result: 8
+
+  - note: eight_arguments_and_output
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(a, b, c, d, e, g, h, i) := i
+        p := y if f(1, 2, 3, 4, 5, 6, 7, 8, y)
+    query: data.test.p
+    want_result: 8
+
+  # OPA has no such limit; the RVM reports it instead of dropping arguments.
+  - note: nine_arguments
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(a, b, c, d, e, g, h, i, j) := j
+        p := f(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    query: data.test.p
+    want_error: "call to 'f' has 9 arguments; the RVM supports at most 8"
+    allow_interpreter_success: true

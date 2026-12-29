@@ -325,15 +325,19 @@ impl RegoVM {
     #[inline(never)]
     pub(super) fn explain_rule_call(&mut self) {
         let caller_depth = self.call_rule_stack.len();
-        if self
-            .explain
-            .comprehension_floor
-            .is_some_and(|floor| floor < caller_depth)
+        // Suspendable frames do not maintain the floor, so it can be stale.
+        if self.execution_mode == ExecutionMode::RunToCompletion
+            && self
+                .explain
+                .comprehension_floor
+                .is_some_and(|floor| floor < caller_depth)
         {
             return;
         }
-        self.explain.comprehension_floor =
-            (!self.comprehension_stack.is_empty()).then_some(caller_depth);
+        self.explain.comprehension_floor = self
+            .explain_context()
+            .in_comprehension
+            .then_some(caller_depth);
     }
 
     /// Temporarily takes the recorder so that events can borrow the VM.

@@ -101,3 +101,17 @@ cases:
       - id: "nested-comp"
         value: "second"
     want_result: [["first", "second"]]
+
+  # The output argument form is only a statement, not a value.
+  - note: host_await_output_argument_in_a_value
+    data: {}
+    input: {}
+    skip_interpreter: true
+    execution_mode: suspendable
+    modules:
+      - |
+        package demo
+        import rego.v1
+        allow if { z := __builtin_host_await(1, "a", 5); z }
+    query: data.demo.allow
+    want_error: "__builtin_host_await expects 2 arguments, got 3"
