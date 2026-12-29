@@ -1,0 +1,77 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The `is_valid` functions give false for a value that is not a string.
+cases:
+  - note: json_is_valid
+    input: {"values": [5, true, null, [1], {}]}
+    modules:
+      - |
+        package test
+        p := [y | some x in input.values; y := json.is_valid(x)]
+        q := [json.is_valid("{}"), json.is_valid("{")]
+        r := [p, q]
+    query: data.test.r
+    want_result: [[false, false, false, false, false], [true, false]]
+
+  - note: yaml_is_valid
+    input: {"values": [5, true, null, [1], {}]}
+    modules:
+      - |
+        package test
+        p := [y | some x in input.values; y := yaml.is_valid(x)]
+        q := [yaml.is_valid("a: 1"), yaml.is_valid("a: [")]
+        r := [p, q]
+    query: data.test.r
+    want_result: [[false, false, false, false, false], [true, false]]
+
+  - note: base64_is_valid
+    input: {"values": [5, true, null, [1], {}]}
+    modules:
+      - |
+        package test
+        p := [y | some x in input.values; y := base64.is_valid(x)]
+        q := [base64.is_valid("YWJj"), base64.is_valid("?")]
+        r := [p, q]
+    query: data.test.r
+    want_result: [[false, false, false, false, false], [true, false]]
+
+  - note: net_cidr_is_valid
+    input: {"values": [5, true, null, [1], {}]}
+    modules:
+      - |
+        package test
+        p := [y | some x in input.values; y := net.cidr_is_valid(x)]
+        q := [net.cidr_is_valid("10.0.0.0/8"), net.cidr_is_valid("10.0.0.0")]
+        r := [p, q]
+    query: data.test.r
+    want_result: [[false, false, false, false, false], [true, false]]
+
+  - note: strict_mode
+    input: {"v": 5}
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        p := [json.is_valid(input.v), yaml.is_valid(input.v), base64.is_valid(input.v), net.cidr_is_valid(input.v)]
+    query: data.test.p
+    want_result: [false, false, false, false]
+
+  - note: not
+    input: {"v": {"a": 1}}
+    modules:
+      - |
+        package test
+        p if not json.is_valid(input.v)
+    query: data.test.p
+    want_result: true
+
+  - note: undefined_argument
+    input: {}
+    modules:
+      - |
+        package test
+        default p := "none"
+        p := json.is_valid(input.v)
+    query: data.test.p
+    want_result: "none"
