@@ -1,0 +1,184 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# An iteration with an undefined key or value in the rule head contributes nothing.
+# The values of the other iterations are kept.
+cases:
+  - note: set_undefined_last
+    input: {"items": [{"name": "a"}, {}]}
+    modules:
+      - |
+        package test
+        names contains item.name if some item in input.items
+    query: data.test.names
+    want_result: {set!: ["a"]}
+
+  - note: set_undefined_first
+    input: {"items": [{}, {"name": "a"}]}
+    modules:
+      - |
+        package test
+        names contains item.name if some item in input.items
+    query: data.test.names
+    want_result: {set!: ["a"]}
+
+  - note: set_all_undefined
+    input: {"items": [{}, {}]}
+    modules:
+      - |
+        package test
+        names contains item.name if some item in input.items
+    query: data.test.names
+    want_result: {set!: []}
+
+  - note: set_keeps_false_and_null
+    input: {"items": [{"v": false}, {}, {"v": null}]}
+    modules:
+      - |
+        package test
+        p contains item.v if some item in input.items
+    query: data.test.p
+    want_result: {set!: [false, null]}
+
+  - note: set_at_a_path
+    input: {"items": [{}, {"v": 1}, {}]}
+    modules:
+      - |
+        package test
+        a.b contains item.v if some item in input.items
+    query: data.test.a.b
+    want_result: {set!: [1]}
+
+  - note: complete_rule_undefined_last
+    input: {"keys": ["a", "z"]}
+    modules:
+      - |
+        package test
+        p := data.test.labels[k] if some k in input.keys
+        labels := {"a": "x"}
+    query: data.test.p
+    want_result: "x"
+
+  - note: complete_rule_undefined_first
+    input: {"keys": ["z", "a"]}
+    modules:
+      - |
+        package test
+        p := data.test.labels[k] if some k in input.keys
+        labels := {"a": "x"}
+    query: data.test.p
+    want_result: "x"
+
+  - note: complete_rule_default_not_used
+    input: {"items": [{"v": true}, {"name": "x"}]}
+    modules:
+      - |
+        package test
+        default p := false
+        p := input.items[i].v if some i, _ in input.items
+    query: data.test.p
+    want_result: true
+
+  - note: complete_rule_else_after_all_undefined
+    input: {"items": [{}, {}]}
+    modules:
+      - |
+        package test
+        p := item.v if { some item in input.items } else := 2
+    query: data.test.p
+    want_result: 2
+
+  - note: object_undefined_value_last
+    input: {"sizes": {"a": 1}, "keys": ["a", "z"]}
+    modules:
+      - |
+        package test
+        p[k] := input.sizes[k] if some k in input.keys
+    query: data.test.p
+    want_result: {"a": 1}
+
+  - note: object_undefined_value_first
+    input: {"sizes": {"a": 1}, "keys": ["z", "a"]}
+    modules:
+      - |
+        package test
+        p[k] := input.sizes[k] if some k in input.keys
+    query: data.test.p
+    want_result: {"a": 1}
+
+  - note: object_undefined_key
+    input: {"items": [{}, {"k": "a"}, {}]}
+    modules:
+      - |
+        package test
+        p[item.k] := 1 if some item in input.items
+    query: data.test.p
+    want_result: {"a": 1}
+
+  - note: v0_bodies
+    input: {"xs": {"a": {}, "b": {"v": 1}}, "ys": {"c": {"v": 2}, "d": {}}}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p[k] = x.v { x := input.xs[k] } { x := input.ys[k] }
+    query: data.test.p
+    want_result: {"b": 1, "c": 2}
+
+  - note: function_undefined_iterations
+    input: {"xs": [{}, {"v": 1}, {}]}
+    modules:
+      - |
+        package test
+        f(xs) := x.v if some x in xs
+        p := f(input.xs)
+    query: data.test.p
+    want_result: 1
+
+  # A body whose value is undefined fails, so the `else` is tried.
+  - note: function_else_after_undefined_value
+    input: {"x": {}}
+    modules:
+      - |
+        package test
+        f(x) := x.v if { true } else := 2
+        p := f(input.x)
+    query: data.test.p
+    want_result: 2
+
+  - note: function_else_after_all_undefined
+    input: {"xs": [{}, {}]}
+    modules:
+      - |
+        package test
+        f(xs) := x.v if { some x in xs } else := 2
+        p := f(input.xs)
+    query: data.test.p
+    want_result: 2
+
+  - note: else_after_empty_iteration
+    input: {"xs": []}
+    modules:
+      - |
+        package test
+        p := input.xs[_] if { true } else := 2
+    query: data.test.p
+    want_result: 2
+
+  - note: undefined_collection_in_head
+    input: {"xs": {"a": [1]}, "ks": ["z", "a"]}
+    modules:
+      - |
+        package test
+        p contains input.xs[k][_] if some k in input.ks
+    query: data.test.p
+    want_result: {set!: [1]}
+
+  - note: undefined_collection_in_comprehension
+    input: {"xs": [{"v": [1]}, {}]}
+    modules:
+      - |
+        package test
+        p := [x.v[_] | some x in input.xs]
+    query: data.test.p
+    want_result: [1]

@@ -2001,22 +2001,19 @@ impl Interpreter {
                     ctx_mut.output_constness_determined = true;
                 }
 
+                // An undefined head contributes nothing. Keep the values of other iterations.
                 if output == Value::Undefined || !comps_defined {
-                    ctx_mut.rule_value = Value::Undefined;
                     return Ok(false);
                 }
 
                 if is_set {
-                    // Ensure that set rule is created even if the element is undefined.
-                    let set = ctx_mut
+                    ctx_mut
                         .rule_value
                         .as_object_mut()?
-                        .get_or_insert_with(Value::from_array(comps), Value::new_set);
-                    if output != Value::Undefined {
-                        set.as_set_mut()?.insert(output);
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                        .get_or_insert_with(Value::from_array(comps), Value::new_set)
+                        .as_set_mut()?
+                        .insert(output);
+                    return Ok(true);
                 }
 
                 // Non-set rule.
@@ -2078,10 +2075,7 @@ impl Interpreter {
                             a => bail!("internal error: invalid context value {a}"),
                         }
                     } else if !ctx_mut.is_compr {
-                        match &ctx_mut.value {
-                            Value::Set(_) => (),
-                            _ => ctx_mut.value = Value::Undefined,
-                        }
+                        return Ok(false);
                     }
                 }
                 // No output expression.
@@ -2144,12 +2138,8 @@ impl Interpreter {
                     result = self.eval_output_expr_in_loop(loop_tail)? || result;
                 }
             }
-            _ => {
-                let span = Self::loop_span(loop_info);
-                return Err(span
-                    .source
-                    .error(span.line, span.col, "item cannot be indexed"));
-            }
+            // As in a body, there is nothing to iterate over.
+            _ => (),
         }
         self.remove_loop_var_value(loop_target_expr);
         Ok(result)
@@ -2213,12 +2203,8 @@ impl Interpreter {
             }
         }
 
-        let r = self.eval_output_expr_in_loop(&loops[..])?;
-
-        let ctx = self.get_current_context()?;
-        ctx.output_expr
-            .as_ref()
-            .map_or_else(|| Ok(r), |_oe| Ok(ctx.rule_value != Value::Undefined))
+        // The body succeeds only if an iteration produced a value.
+        self.eval_output_expr_in_loop(&loops[..])
     }
 
     fn eval_stmts(&mut self, stmts: &[&LiteralStmt]) -> Result<bool> {
