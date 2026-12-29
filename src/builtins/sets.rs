@@ -5,7 +5,7 @@
 
 use crate::ast::{Expr, Ref};
 use crate::builtins;
-use crate::builtins::utils::{ensure_args_count, ensure_set};
+use crate::builtins::utils::{enforce_limit, ensure_args_count, ensure_set};
 use crate::lexer::Span;
 use crate::value::Value;
 use crate::*;
@@ -73,22 +73,38 @@ fn intersection_of_set_of_sets(
     ensure_args_count(span, name, params, args, 1)?;
     let set = ensure_set(name, &params[0], args[0].clone())?;
 
-    let mut res = crate::value::Set::new();
-    let mut first = true;
-
+    let mut smallest: Option<&crate::value::Set> = None;
     for s in set.iter() {
         let s = match s {
-            Value::Set(s) => s,
+            Value::Set(s) => s.as_ref(),
             _ => bail!(
                 span.error(format!("`{name}` expects set of sets. Got `{}`", args[0]).as_str())
             ),
         };
 
-        if first {
-            res.clone_from(s);
-            first = false;
-        } else {
-            res = res.intersection(s);
+        if smallest.is_none_or(|cur| s.len() < cur.len()) {
+            smallest = Some(s);
+        }
+    }
+
+    let Some(smallest) = smallest else {
+        return Ok(Value::from(crate::value::Set::new()));
+    };
+
+    if smallest.is_empty() {
+        return Ok(Value::from(crate::value::Set::new()));
+    }
+
+    let mut res = smallest.clone();
+    for s in set.iter() {
+        if let Value::Set(s) = s {
+            if core::ptr::eq(s.as_ref(), smallest) {
+                continue;
+            }
+            res.retain(|item| s.contains(item));
+            if res.is_empty() {
+                break;
+            }
         }
     }
 
@@ -115,7 +131,14 @@ fn union_of_set_of_sets(
             ),
         };
 
-        res = res.union(s);
+        if res.is_empty() {
+            res.clone_from(s);
+        } else {
+            for item in s.iter() {
+                res.insert(item.clone());
+                enforce_limit()?;
+            }
+        }
     }
 
     Ok(Value::from(res))

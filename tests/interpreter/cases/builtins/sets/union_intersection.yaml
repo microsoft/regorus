@@ -1,0 +1,35 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: union and intersection of several sets
+    data: {}
+    modules:
+      - |
+        package test
+
+        results = {
+          "union_empty": union(set()),
+          "union": union({{1, 2}, {2, 3}, set(), {3, 4, 5}}),
+          "intersection_empty": intersection(set()),
+          "intersection_single": intersection({{1, 2, 3}}),
+          "intersection": intersection({{1, 2, 3, 4, 5}, {2, 3, 4, 6}, {3, 4}}),
+          "intersection_with_empty": intersection({{1, 2}, set(), {1, 2, 3}}),
+          "intersection_disjoint": intersection({{1, 2}, {3, 4}}),
+        }
+    query: data.test.results
+    want_result:
+      union_empty:
+        set!: []
+      union:
+        set!: [1, 2, 3, 4, 5]
+      intersection_empty:
+        set!: []
+      intersection_single:
+        set!: [1, 2, 3]
+      intersection:
+        set!: [3, 4]
+      intersection_with_empty:
+        set!: []
+      intersection_disjoint:
+        set!: []
