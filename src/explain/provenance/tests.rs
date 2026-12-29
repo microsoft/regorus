@@ -1349,13 +1349,22 @@ fn destructured_values_are_not_references() -> anyhow::Result<()> {
     assert_eq!(
         rows(&provenance),
         vec![
-            // The type check of the pattern.
+            // The type and key count checks of the pattern.
             row(
                 allow,
                 Some(0),
                 "{\"role\": role} := input.user",
                 Truthiness,
                 None,
+                None,
+                None
+            ),
+            row(
+                allow,
+                Some(0),
+                "{\"role\": role} := input.user",
+                Comparison,
+                eq,
                 None,
                 None
             ),
@@ -1410,7 +1419,7 @@ fn destructured_values_are_not_references() -> anyhow::Result<()> {
             ),
         ]
     );
-    let columns: Vec<_> = provenance.sites().iter().skip(3).take(3).map(at).collect();
+    let columns: Vec<_> = provenance.sites().iter().skip(4).take(3).map(at).collect();
     assert_eq!(columns, vec![Some(("p.rego", 7, 8)); 3]);
     Ok(())
 }
@@ -1816,7 +1825,8 @@ fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
         vec![
             ("input.s == set()", Some(("p.rego", 5, 3))),
             ("input.items", Some(("p.rego", 6, 28))),
-            // The checks of the pattern's type and its `"a": 1` field.
+            // The checks of the pattern's type, key count and `"a": 1` field.
+            pattern,
             pattern,
             pattern,
             ("sort (input.ys)", Some(("p.rego", 7, 13))),

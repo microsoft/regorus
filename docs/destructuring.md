@@ -58,7 +58,7 @@ Three layers of plan types describe the complete binding strategy.
 | `EqualityExpr(expr)`                   | Require runtime equality with a dynamic expression. | Used when a candidate variable is already bound.                |
 | `EqualityValue(value)`                 | Require equality with a literal known at compile time. | Enables static structural checks.                               |
 | `Array { element_plans }`              | Destructure arrays element-by-element.             | Recursively nests `DestructuringPlan` values.                   |
-| `Object { field_plans, dynamic_fields }` | Destructure objects. Literal keys use `field_plans`; dynamic keys appear in `dynamic_fields`. | Ensures literal shape compatibility during planning. |
+| `Object { field_plans, dynamic_fields }` | Destructure objects that have exactly the pattern's keys. Literal keys use `field_plans`; dynamic keys appear in `dynamic_fields`. | Ensures literal shape compatibility during planning. |
 
 #### `AssignmentPlan`
 

@@ -1035,6 +1035,11 @@ impl Interpreter {
             } => {
                 // Value must be an object with matching fields
                 if let Value::Object(obj) = value {
+                    // The pattern must name every key of the object
+                    if obj.len() != field_plans.len().saturating_add(dynamic_fields.len()) {
+                        return Ok(Value::Undefined);
+                    }
+
                     // Check that all required fields are present and match
                     for (key, field_plan) in field_plans {
                         if let Some(field_value) = obj.get(key) {

@@ -1,0 +1,390 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# An object pattern matches only objects that have exactly the pattern's keys.
+cases:
+  - note: colon_assign_extra_key
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x} := input.o }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: colon_assign_exact_keys
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := [x, y] if { {"a": x, "b": y} := input.o }
+    query: data.test.p
+    want_result: [1, 2]
+
+  - note: colon_assign_missing_key
+    data: {}
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x, "b": _} := input.o }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: same_number_of_keys_but_different
+    data: {}
+    input: {"o": {"a": 1, "c": 2}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x, "b": _} := input.o }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: empty_object_value
+    data: {}
+    input: {"o": {}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x} := input.o }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: default_applies_when_object_has_extra_key
+    data: {}
+    input: {"user": {"role": "admin", "suspended": true}}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { {"role": r} := input.user; r == "admin" }
+    query: data.test.allow
+    want_result: false
+
+  - note: unify_pattern_on_left
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x} = input.o }
+        q := [x, y] if { {"a": x, "b": y} = input.o }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [[1, 2]]}
+
+  - note: unify_pattern_on_right
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := x if { input.o = {"a": x} }
+        q := [x, y] if { input.o = {"a": x, "b": y} }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [[1, 2]]}
+
+  - note: unify_patterns_on_both_sides
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := [x, y] if { [{"a": x}, 2] = [input.o, y] }
+        q := [x, y, z] if { [{"a": x, "b": z}, 2] = [input.o, y] }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [[1, 2, 2]]}
+
+  - note: unify_with_bound_variable
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := true if { x := 1; {"a": x} = input.o }
+        q := y if { x := 1; {"a": x, "b": y} = input.o }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [2]}
+
+  - note: wildcard_value_does_not_allow_extra_keys
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := true if { {"a": _} = input.o }
+        q := true if { {"a": _, "b": _} = input.o }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [true]}
+
+  - note: nested_object_extra_key
+    data: {}
+    input: {"o": {"m": {"a": 1, "b": 2}}}
+    modules:
+      - |
+        package test
+        p := x if { {"m": {"a": x}} := input.o }
+        q := x if { {"m": {"a": x, "b": _}} := input.o }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [1]}
+
+  - note: object_inside_array_extra_key
+    data: {}
+    input: {"xs": [{"a": 1, "b": 2}, 3]}
+    modules:
+      - |
+        package test
+        p := x if { [{"a": x}, _] := input.xs }
+        q := x if { [{"a": x, "b": _}, _] := input.xs }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [1]}
+
+  - note: nested_empty_object
+    data: {}
+    input: {"full": {"a": {"z": 1}, "b": 2}, "empty": {"a": {}, "b": 3}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": {}, "b": x} := input.full }
+        q := x if { {"a": {}, "b": x} := input.empty }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [3]}
+
+  - note: function_argument_extra_key
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        f({"a": x}) := x
+        p := f(input.o)
+        q := f({"a": 5})
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [5]}
+
+  - note: function_definition_chosen_by_keys
+    data: {}
+    input: {"one": {"a": 1}, "two": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        f({"a": _}) := "one"
+        f({"a": _, "b": _}) := "two"
+        p := [f(input.one), f(input.two)]
+    query: data.test.p
+    want_result: ["one", "two"]
+
+  - note: function_empty_object_argument
+    data: {}
+    input: {"o": {"a": 1}, "e": {}}
+    modules:
+      - |
+        package test
+        f({}) := "empty"
+        p := f(input.o)
+        q := f(input.e)
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": ["empty"]}
+
+  - note: function_else_after_pattern_mismatch
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        f(o) := x if { {"a": x} := o } else := "other"
+        p := [f(input.o), f({"a": 1})]
+    query: data.test.p
+    want_result: ["other", 1]
+
+  - note: some_in_array_keeps_exact_matches
+    data: {}
+    input: {"xs": [{"a": 1}, {"a": 2, "b": 0}, {"b": 3}, 4, {"a": 5}]}
+    modules:
+      - |
+        package test
+        p := [x | some {"a": x} in input.xs]
+    query: data.test.p
+    want_result: [1, 5]
+
+  - note: some_in_only_extra_keys
+    data: {}
+    input: {"xs": [{"role": "admin", "suspended": true}]}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { some {"role": "admin"} in input.xs }
+        q if { some {"role": r} in input.xs; r == "admin" }
+        out := {"allow": [v | v := allow], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"allow": [false], "q": []}
+
+  - note: some_key_value_in_object
+    data: {}
+    input: {"m": {"k1": {"a": 1}, "k2": {"a": 2, "b": 0}}}
+    modules:
+      - |
+        package test
+        p := {k: x | some k, {"a": x} in input.m}
+    query: data.test.p
+    want_result: {"k1": 1}
+
+  - note: loop_value_pattern
+    data: {}
+    input: {"xs": [{"a": 1}, {"a": 2, "b": 0}]}
+    modules:
+      - |
+        package test
+        p := [x | {"a": x} = input.xs[_]]
+    query: data.test.p
+    want_result: [1]
+
+  - note: pattern_as_loop_index
+    data: {}
+    input: {"xs": [{"a": 1}, {"a": 2, "b": 0}]}
+    modules:
+      - |
+        package test
+        s := {x | some x in input.xs}
+        p := [x | s[{"a": x}]]
+        q := [[x, y] | s[{"a": x, "b": y}]]
+        out := {"p": p, "q": q}
+    query: data.test.out
+    want_result: {"p": [1], "q": [[2, 0]]}
+
+  - note: every_body
+    data: {}
+    input: {"good": [{"a": 1}, {"a": 2}], "bad": [{"a": 1}, {"a": 2, "b": 0}]}
+    modules:
+      - |
+        package test
+        p if { every o in input.bad { {"a": x} := o; x > 0 } }
+        q if { every o in input.good { {"a": x} := o; x > 0 } }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [true]}
+
+  - note: not_over_pattern
+    data: {}
+    input: {"o": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        only_a if { {"a": _} = input.o }
+        p if { not only_a }
+        out := {"p": [v | v := p]}
+    query: data.test.out
+    want_result: {"p": [true]}
+
+  - note: variable_key_extra_key
+    data: {}
+    input: {"k": "a", "o": {"a": 1, "b": 2}, "s": {"a": 3}}
+    modules:
+      - |
+        package test
+        p := x if { k := input.k; {k: x} = input.o }
+        q := x if { k := input.k; {k: x} = input.s }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [3]}
+
+  - note: literal_and_variable_keys
+    data: {}
+    input: {"k": "b", "two": {"a": 1, "b": 2}, "three": {"a": 1, "b": 2, "c": 3}}
+    modules:
+      - |
+        package test
+        p := [x, y] if { k := input.k; {"a": x, k: y} = input.three }
+        q := [x, y] if { k := input.k; {"a": x, k: y} = input.two }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [[1, 2]]}
+
+  # OPA compares the number of keys as written, before it looks at their values.
+  - note: variable_key_equal_to_literal_key
+    data: {}
+    input: {"k": "a", "one": {"a": 1}}
+    modules:
+      - |
+        package test
+        p := [x, y] if { k := input.k; {"a": x, k: y} = input.one }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: keys_of_other_types
+    data: {}
+    input: {"pairs": [[1, "n"], [true, "b"], [null, "z"]]}
+    modules:
+      - |
+        package test
+        o := {k: v | some [k, v] in input.pairs}
+        q := [x, y, z] if { {1: x, true: y, null: z} := o }
+    query: data.test.q
+    want_result: ["n", "b", "z"]
+
+  - note: number_key_with_extra_keys
+    data: {}
+    input: {"pairs": [[1, "n"], [true, "b"]]}
+    modules:
+      - |
+        package test
+        o := {k: v | some [k, v] in input.pairs}
+        p := x if { {1: x} := o }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: partial_object_rule_with_extra_key
+    data: {}
+    input: {"keys": ["a", "b"]}
+    modules:
+      - |
+        package test
+        obj[k] := i if { some i, k in input.keys }
+        q := [x, y] if { {"a": x, "b": y} := obj }
+    query: data.test.q
+    want_result: [0, 1]
+
+  - note: partial_object_rule_extra_key_is_undefined
+    data: {}
+    input: {"keys": ["a", "b"]}
+    modules:
+      - |
+        package test
+        obj[k] := i if { some i, k in input.keys }
+        p := x if { {"a": x} := obj }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: base_data_extra_key
+    data: {"cfg": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        p := x if { {"a": x} := data.cfg }
+        q := x if { {"a": x, "b": _} := data.cfg }
+        out := {"p": [v | v := p], "q": [v | v := q]}
+    query: data.test.out
+    want_result: {"p": [], "q": [1]}
+
+  - note: values_that_are_not_objects
+    data: {}
+    input: {"xs": [["a"], "a", 1, null, {"a": 7}]}
+    modules:
+      - |
+        package test
+        p := [x | some v in input.xs; {"a": x} := v]
+    query: data.test.p
+    want_result: [7]
