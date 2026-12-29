@@ -704,20 +704,22 @@ pub(super) fn insert_unique_object_entry(
     value: Value,
     pc: usize,
 ) -> Result<()> {
-    match obj.get(&key) {
-        Some(existing)
-            if *existing != Value::Undefined && value != Value::Undefined && *existing != value =>
-        {
-            Err(VmError::ObjectKeyConflict {
-                key: key.into(),
-                pc,
-            })
-        }
-        _ => {
-            obj.insert(key, value);
-            Ok(())
-        }
+    // Look the key up again only when it was already there.
+    let Some(previous) = obj.insert(key.clone(), value) else {
+        return Ok(());
+    };
+    let is_conflict = previous != Value::Undefined
+        && obj
+            .get(&key)
+            .is_some_and(|added| *added != Value::Undefined && *added != previous);
+    if is_conflict {
+        obj.insert(key.clone(), previous);
+        return Err(VmError::ObjectKeyConflict {
+            key: key.into(),
+            pc,
+        });
     }
+    Ok(())
 }
 
 #[cfg(test)]
