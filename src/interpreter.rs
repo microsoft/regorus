@@ -862,6 +862,13 @@ impl Interpreter {
             return Ok(Value::Undefined);
         }
 
+        // Outside strict mode a wrong operand type is undefined, as for other builtins.
+        if !self.compiled_policy.strict_builtin_errors
+            && !matches!((&lhs_value, &rhs_value), (Value::Set(_), Value::Set(_)))
+        {
+            return Ok(Value::Undefined);
+        }
+
         match op {
             BinOp::Union => builtins::sets::union(lhs, rhs, lhs_value, rhs_value),
             BinOp::Intersection => builtins::sets::intersection(lhs, rhs, lhs_value, rhs_value),
@@ -879,6 +886,15 @@ impl Interpreter {
         let rhs_value = self.eval_expr(rhs)?;
 
         if lhs_value == Value::Undefined || rhs_value == Value::Undefined {
+            return Ok(Value::Undefined);
+        }
+
+        // Outside strict mode a wrong operand type is undefined, as for other builtins.
+        let types_ok = matches!(
+            (op, &lhs_value, &rhs_value),
+            (_, Value::Number(_), Value::Number(_)) | (ArithOp::Sub, Value::Set(_), Value::Set(_))
+        );
+        if !types_ok && !self.compiled_policy.strict_builtin_errors {
             return Ok(Value::Undefined);
         }
 

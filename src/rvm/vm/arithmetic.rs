@@ -117,4 +117,28 @@ impl RegoVM {
             _ => None,
         }
     }
+
+    /// Rego treats arithmetic operand errors like other builtin errors:
+    /// undefined unless strict. Other languages keep them as errors.
+    pub(super) const fn suppresses_arithmetic_error(&self, error: &VmError) -> bool {
+        !self.strict_builtin_errors
+            && self.undefined_on_arithmetic_error
+            && matches!(
+                *error,
+                VmError::InvalidAddition { .. }
+                    | VmError::InvalidSubtraction { .. }
+                    | VmError::InvalidMultiplication { .. }
+                    | VmError::InvalidDivision { .. }
+                    | VmError::InvalidModulo { .. }
+                    | VmError::ModuloOnFloat { .. }
+                    | VmError::ArithmeticError { .. }
+            )
+    }
+
+    pub(super) fn finish_arithmetic(&self, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(ref error) if self.suppresses_arithmetic_error(error) => Ok(Value::Undefined),
+            other => other,
+        }
+    }
 }
