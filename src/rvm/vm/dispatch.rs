@@ -554,7 +554,15 @@ impl RegoVM {
                 let mut obj_value = self.take_register(obj)?;
 
                 if let Ok(obj_mut) = obj_value.as_object_mut() {
-                    obj_mut.insert(key_value, value_value);
+                    if let Err(e) = super::comprehension::insert_unique_object_entry(
+                        obj_mut,
+                        key_value,
+                        value_value,
+                        self.pc,
+                    ) {
+                        self.set_register(obj, obj_value)?;
+                        return Err(e);
+                    }
                     self.set_register(obj, obj_value)?;
                     #[cfg(feature = "explanations")]
                     if let Some((emitted_key, emitted_value)) = emitted {

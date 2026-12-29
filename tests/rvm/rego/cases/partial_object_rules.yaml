@@ -88,10 +88,7 @@ cases:
     want_result:
       alias-foo: 1
 
-  - note: partial_object_duplicate_key_last_wins
-    # TODO(#719): regorus silently overwrites conflicting keys instead of
-    # erroring when the same key is produced with different values.
-    skip: true
+  - note: partial_object_duplicate_key_conflict
     data: {}
     input: {}
     modules:
@@ -106,7 +103,7 @@ cases:
           some k, v in {"a": 2}
         }
     query: data.test.p
-    want_error: "conflict"
+    want_error: "object keys must be unique"
 
   - note: partial_object_duplicate_key_same_value_ok
     data: {}
@@ -460,9 +457,6 @@ cases:
       shared: 1
 
   - note: partial_object_duplicate_paths_same_key_different_values_conflict
-    # TODO(#719): regorus silently overwrites conflicting keys instead of
-    # erroring when the same key is produced with different values.
-    skip: true
     data: {}
     input:
       pairs:
@@ -478,7 +472,7 @@ cases:
           some entry in input.pairs
         }
     query: data.test.p
-    want_error: "conflict"
+    want_error: "object keys must be unique"
 
   - note: partial_object_undefined_key_skips_iteration
     # TODO(#719): RVM incorrectly materializes undefined keys instead of

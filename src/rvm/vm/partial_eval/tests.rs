@@ -1271,6 +1271,33 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
 }
 
 #[test]
+fn object_key_conflicts_from_unknowns_are_unsupported() -> anyhow::Result<()> {
+    // `input.u` is undefined here, so both values are produced. No known value does that.
+    for rule in [
+        r#"allow := {"a": w | some w in [1, 2]; not input.u == w}"#,
+        r#"allow[k] := w if { some k in ["a"]; some w in [1, 2]; not input.u == w }"#,
+    ] {
+        let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{rule}");
+    }
+    // Without a read of the unknown the conflict is an error.
+    let result = pe(
+        &format!(
+            "package test\n{}",
+            r#"allow := {"a": w | some w in [1, 2]; not input.k == w}"#
+        ),
+        "{}",
+        &["u"],
+    );
+    let error = result.as_ref().err().and_then(|e| e.downcast_ref());
+    assert!(matches!(
+        error,
+        Some(&ExplainError::Vm(VmError::ObjectKeyConflict { .. }))
+    ));
+    Ok(())
+}
+
+#[test]
 fn else_after_an_unknown_value_is_unsupported() -> anyhow::Result<()> {
     // The body has no value only because `input.u` is undefined here.
     for rule in [

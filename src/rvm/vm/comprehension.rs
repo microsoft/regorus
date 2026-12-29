@@ -273,7 +273,16 @@ impl RegoVM {
             (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
                 if let Some(key) = key_value {
                     if key != Value::Undefined && value_to_add != Value::Undefined {
-                        crate::Rc::make_mut(obj).insert(key, value_to_add);
+                        if let Err(e) = insert_unique_object_entry(
+                            crate::Rc::make_mut(obj),
+                            key,
+                            value_to_add,
+                            self.pc,
+                        ) {
+                            self.set_register(result_reg, current_result)?;
+                            self.comprehension_stack.push(comprehension_context);
+                            return Err(e);
+                        }
                     }
                 } else {
                     self.set_register(result_reg, current_result)?;
@@ -409,7 +418,15 @@ impl RegoVM {
             (&ComprehensionMode::Object, &mut Value::Object(ref mut obj)) => {
                 if let Some(key) = key_value {
                     if key != Value::Undefined && value_to_add != Value::Undefined {
-                        crate::Rc::make_mut(obj).insert(key, value_to_add);
+                        if let Err(e) = insert_unique_object_entry(
+                            crate::Rc::make_mut(obj),
+                            key,
+                            value_to_add,
+                            self.pc,
+                        ) {
+                            self.set_register(result_reg_idx, current_result)?;
+                            return Err(e);
+                        }
                     }
                 } else {
                     self.set_register(result_reg_idx, current_result)?;
@@ -679,6 +696,30 @@ impl RegoVM {
             }
         }
     }
+}
+
+pub(super) fn insert_unique_object_entry(
+    obj: &mut Object,
+    key: Value,
+    value: Value,
+    pc: usize,
+) -> Result<()> {
+    // Look the key up again only when it was already there.
+    let Some(previous) = obj.insert(key.clone(), value) else {
+        return Ok(());
+    };
+    let is_conflict = previous != Value::Undefined
+        && obj
+            .get(&key)
+            .is_some_and(|added| *added != Value::Undefined && *added != previous);
+    if is_conflict {
+        obj.insert(key.clone(), previous);
+        return Err(VmError::ObjectKeyConflict {
+            key: key.into(),
+            pc,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -360,8 +360,9 @@ the caller's PC when needed, and decides whether to continue or exit.
 - `iteration_state` for nested loops bound to the comprehension.
 
 `ComprehensionYield` writes to the builder, respecting set uniqueness and object
-key/value pairing. `ComprehensionEnd` publishes the result to `result_reg` and
-pops the context.
+key/value pairing. Yielding a different value for an existing object key fails
+with "object keys must be unique". `ComprehensionEnd` publishes the result to
+`result_reg` and pops the context.
 
 ---
 
