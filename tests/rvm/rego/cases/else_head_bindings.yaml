@@ -1,0 +1,226 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The value of a rule head is evaluated with the variables of its own body, not
+# with those of an `else` that has another value.
+cases:
+  - note: key_without_an_entry
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key; u != "k0" } else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: key_with_an_entry
+    data: {}
+    input: {"key": "k2", "names": {"k1": "one", "k2": "two"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key; u != "k0" } else := "none"
+    query: data.test.p
+    want_result: "two"
+
+  - note: rule_that_reads_the_value
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        name := input.names[u] if { u := input.key } else := "none"
+        default p := false
+        p if name == "one"
+    query: data.test.p
+    want_result: false
+
+  - note: some_in
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { some u in [input.key] } else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: several_else
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key }
+        else := input.names[v] if { v := input.other }
+        else := input.names[w] if { w := "k1"; input.debug }
+        else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: middle_else_has_a_value
+    data: {}
+    input: {"key": "k3", "other": "k2", "names": {"k1": "one", "k2": "two"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key }
+        else := input.names[v] if { v := input.other }
+        else := "none"
+    query: data.test.p
+    want_result: "two"
+
+  - note: else_without_value
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key } else if { input.key }
+    query: data.test.p
+    want_result: true
+
+  - note: else_without_value_then_value
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key }
+        else if { input.extra }
+        else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: function
+    data: {}
+    input: {"key": "k3", "known": {}, "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        name(names) := names[u] if { u := input.key; input.known[u] } else := "none"
+        p := name(input.names)
+    query: data.test.p
+    want_result: "none"
+
+  # The interpreter does not try the `else` of a function after an undefined value.
+  - note: function_with_undefined_value
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        name(names) := names[u] if { u := input.key } else := "none"
+        p := name(input.names)
+    query: data.test.p
+    want_result: "none"
+
+  - note: two_keys
+    data: {}
+    input: {"key": "k3", "group": "g", "names": {"k1": {"g": "one"}, "k3": {"h": "two"}}}
+    modules:
+      - |
+        package test
+        p := input.names[u][g] if { u := input.key; g := input.group } else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: call_argument
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := upper(input.names[u]) if { u := input.key } else := "none"
+    query: data.test.p
+    want_result: "none"
+
+  - note: comprehension
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := [r | r := input.names[u]] if { u := input.key } else := "none"
+    query: data.test.p
+    want_result: []
+
+  - note: nested_comprehension
+    data: {}
+    input: {"key": "k2", "names": {"k1": ["one"], "k2": ["two", "three"]}}
+    modules:
+      - |
+        package test
+        p := {"names": [upper(r) | r := [x | x := input.names[u][_]][_]]} if { u := input.key } else := "none"
+    query: data.test.p
+    want_result: {"names": ["TWO", "THREE"]}
+
+  - note: variable_in_both_bodies
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { u := input.key } else := input.names[u] if { u := "k1" }
+    query: data.test.p
+    want_result: "one"
+
+  # In the first body `u` is free, so the value iterates over the names.
+  - note: free_variable_with_the_name_of_an_else_variable
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}, "other": "none"}
+    modules:
+      - |
+        package test
+        p := input.names[u] if { input.key } else := u if { u := input.other }
+    query: data.test.p
+    want_result: "one"
+
+  - note: v0_else
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p = input.names[u] { u := input.key } else = "none" { true }
+    query: data.test.p
+    want_result: "none"
+
+  # The interpreter takes the value `true` for the second body.
+  - note: v0_chained_bodies
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    input: {"no": false}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p = x { x := 1; input.no } { x := 2 }
+    query: data.test.p
+    want_result: 2
+
+  - note: v0_chained_bodies_with_the_same_variable
+    data: {}
+    input: {"key": "k1", "other": "k2", "names": {"k1": "one", "k2": "two"}}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        p[u] = input.names[u] { u := input.key } { u := input.other }
+    query: data.test.p
+    want_result: {"k1": "one", "k2": "two"}
+
+  # OPA rejects an `else` on a rule with a variable in its head. Here all bodies
+  # share the key, and each has its own value.
+  - note: partial_object_else_with_value
+    data: {}
+    input: {"key": "k3", "names": {"k1": "one"}, "known": {}}
+    modules:
+      - |
+        package test
+        p[k] := input.names[u] if { k := "a"; u := input.key; input.known[u] } else := "none" if { some k in ["b", "c"] }
+    query: data.test.p
+    want_result: {"b": "none", "c": "none"}

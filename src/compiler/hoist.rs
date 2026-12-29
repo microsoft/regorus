@@ -457,13 +457,24 @@ impl LoopHoister {
                     }
                 };
 
+                let is_partial = key_expr.is_some() || matches!(head, RuleHead::Set { .. });
+
                 // Process each rule body (definitions)
                 for body in bodies {
+                    // The plans of an expression are stored once, so plan the head's
+                    // value only with the variables of the bodies that evaluate it. An
+                    // `else` has its own value, or is `true` in a complete rule.
+                    let body_value = match body.assign {
+                        Some(ref assign) => Some(assign.value.clone()),
+                        None if body.is_else && !is_partial => None,
+                        None => value_expr.clone(),
+                    };
+
                     // Create a context with the output expressions (using Rule context type)
                     let mut body_context = context.child_with_output_exprs(
                         ContextType::Rule,
                         key_expr.clone(),
-                        value_expr.clone(),
+                        body_value.clone(),
                     );
                     body_context.current_scope_bound_vars =
                         context.current_scope_bound_vars.clone();
@@ -484,18 +495,9 @@ impl LoopHoister {
                         self.populate_output_expr(module_idx, key, &populated_body_context)?;
                     }
 
-                    // Process the head value expression (if present)
-                    if let Some(ref head_value) = value_expr {
-                        self.populate_output_expr(module_idx, head_value, &populated_body_context)?;
-                    }
-
-                    // Process the value expression if present in the assign
-                    if let Some(ref assign) = body.assign {
-                        self.populate_output_expr(
-                            module_idx,
-                            &assign.value,
-                            &populated_body_context,
-                        )?;
+                    // Process the value of this body (if present)
+                    if let Some(ref value) = body_value {
+                        self.populate_output_expr(module_idx, value, &populated_body_context)?;
                     }
                 }
 
