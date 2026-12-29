@@ -1,0 +1,349 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# In run-to-completion mode, a host call without a queued response fails the query.
+
+cases:
+  - note: negated
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, "id") == true
+        p if not blocked
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: negated_call
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        p if not __builtin_host_await(input.u, "id")
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: value
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        p := __builtin_host_await(input.u, "id")
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: condition
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        p if __builtin_host_await(input.u, "id")
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: with_default
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        default p := "allow"
+        p := "deny" if __builtin_host_await(input.u, "id")
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: with_else
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        p := "deny" if { __builtin_host_await(input.u, "id") } else := "allow"
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: with_second_definition
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        p := 1 if __builtin_host_await(input.u, "id")
+        p := 1 if input.u == 1
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: partial_set
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        deny contains "blocked" if __builtin_host_await(input.u, "id")
+        p if count(deny) == 0
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: partial_object
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        deny[k] := 1 if { k := "k"; __builtin_host_await(input.u, "id") }
+        p if count(deny) == 0
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: function
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        f(x) if __builtin_host_await(x, "id")
+        p if not f(input.u)
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: comprehension
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": [1, 2]}
+    modules:
+      - |
+        package test
+        p := [y | some x in input.u; y := __builtin_host_await(x, "id")]
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: "a"
+    want_error: "HostAwait executed but no response provided"
+
+  - note: every
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": [1, 2]}
+    modules:
+      - |
+        package test
+        p if every x in input.u { __builtin_host_await(x, "id") }
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: true
+    want_error: "HostAwait executed but no response provided"
+
+  - note: loop
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": [1, 2]}
+    modules:
+      - |
+        package test
+        blocked if { some x in input.u; __builtin_host_await(x, "id") }
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: false
+    want_error: "HostAwait executed but no response provided"
+
+  - note: other_identifier
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, "id")
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "other"
+        value: true
+    want_error: "HostAwait executed but no response provided"
+
+  - note: undefined_identifier
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, input.id)
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: true
+    want_error: "HostAwait executed but no response provided"
+
+  - note: queue_used_up
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        first := __builtin_host_await(input.u, "id")
+        blocked if __builtin_host_await(first, "id")
+        p if { first; not blocked }
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: 5
+    want_error: "HostAwait executed but no response provided"
+
+  - note: not_reached
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if { input.u == 2; __builtin_host_await(input.u, "id") }
+        p if not blocked
+    query: data.test.p
+    want_result: true
+
+  - note: response_true
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, "id")
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: true
+    want_result: "#undefined"
+
+  - note: response_false
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, "id")
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: false
+    want_result: true
+
+  - note: response_undefined
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if __builtin_host_await(input.u, "id")
+        p if not blocked
+    query: data.test.p
+    host_await_responses:
+      - id: "id"
+        value: "#undefined"
+    want_result: true
+
+  - note: registered_builtin
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    host_await_builtins:
+      - name: lookup
+        arg_count: 1
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if lookup(input.u)
+        p if not blocked
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: registered_builtin_undefined_argument
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    host_await_builtins:
+      - name: lookup
+        arg_count: 1
+    data: {}
+    input: {"u": 1}
+    modules:
+      - |
+        package test
+        blocked if lookup(input.none)
+        p if not blocked
+    query: data.test.p
+    want_result: true
+
+  - note: package_read
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1, "name": "blocked"}
+    modules:
+      - |
+        package lib
+        blocked if __builtin_host_await(input.u, "id")
+      - |
+        package test
+        p if { x := data.lib; not x.blocked }
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
+
+  - note: package_read_computed_key
+    skip_interpreter: true
+    execution_mode: run-to-completion
+    data: {}
+    input: {"u": 1, "name": "blocked"}
+    modules:
+      - |
+        package lib
+        blocked if __builtin_host_await(input.u, "id")
+      - |
+        package test
+        p if not data.lib[input.name]
+    query: data.test.p
+    want_error: "HostAwait executed but no response provided"
