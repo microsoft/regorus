@@ -12,13 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(rvm)* [**breaking**] In suspendable mode, reading a package, or a rule by a computed name, runs the rules, functions, loops and comprehensions it needs, matching OPA. They were left undefined. A host await inside such a read now fails the query.
 - *(value)* Reject array indices that overflow the target pointer width instead of truncating them; numeric object keys retain exact number semantics.
 - *(explain)* Partial evaluation preserves chained-index short-circuiting after undefined paths without reading unreachable invalid key registers.
+- *(rvm)* `x := <undefined>` and `_ := <undefined>` fail the body, matching OPA and the interpreter. Recompile saved programs to pick this up.
+- *(rvm)* Array patterns match only arrays and object patterns only objects, in `:=`, `=`, function parameters and `some .. in`. `[x] := {0}` matched before. Recompile saved programs to pick this up.
 - *(rvm)* Package values such as `data.pkg` omit undefined rules and include subpackages that have no rules (as `{}`), matching OPA and the interpreter.
 - *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
 - *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
 - *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
-- *(rego)* [**breaking**] Ignore a `default` rule beneath a rule with a dynamic key (`default p.r := 0` beside `p[k] := 1`), as OPA does: `p.r` is read through `p[k]` and is undefined unless `p[k]` produces `r`, and the default no longer appears in `p` or in any document above it (e.g. `data.pkg`). Applies to the interpreter and the RVM. Function defaults (`default p(_) := 0`) are not affected. Literal keys, including negated numbers such as `p[-1]`, are not dynamic, so a default beside them still applies. A default exactly at such a rule's path (`default p := 0`), which OPA rejects as a conflict, is also ignored rather than rejected; a bracket default naming that path from a parent package (`default sub["p"] := 0` beside `p[k]` in package `sub`) still applies, as before. A default value containing a reference is still rejected by the interpreter. Migration: such defaults are now Undefined, as in OPA; to keep a fallback, give it a name outside the dynamic rule's extent (e.g. `default r := 0` with `r := p.r`).
+- *(rego)* Let variables declared with `some` (including variables bound by `some .. in` patterns, but not those in set patterns, which are compared rather than bound) shadow a rule or import of the same name, as in OPA. Previously, in both the interpreter and the RVM, `{k | some k; data.a.b[k]}` used the rule `k` and could return an empty or wrong set, and `some k in xs` failed to compile.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07
 

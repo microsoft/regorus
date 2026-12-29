@@ -29,6 +29,27 @@ impl<'a> Compiler<'a> {
         span: &Span,
         assert_condition: bool,
     ) -> Result<Register> {
+        self.compile_expr(expr, span, assert_condition, false)
+    }
+
+    /// Compile an expression that is a whole statement. Only there may a call
+    /// carry an extra output argument, e.g. `f(1, y)` for `y = f(1)`.
+    pub(super) fn compile_statement_expr(
+        &mut self,
+        expr: &ExprRef,
+        span: &Span,
+        assert_condition: bool,
+    ) -> Result<Register> {
+        self.compile_expr(expr, span, assert_condition, true)
+    }
+
+    fn compile_expr(
+        &mut self,
+        expr: &ExprRef,
+        span: &Span,
+        assert_condition: bool,
+        is_statement: bool,
+    ) -> Result<Register> {
         expr.check_depth()
             .map_err(|error| CompilerError::from(error).at(span))?;
         if let Some(reg) = self.loop_expr_register_map.get(expr).cloned() {
@@ -110,7 +131,7 @@ impl<'a> Compiler<'a> {
                 key, value, query, ..
             } => self.compile_object_comprehension(key, value, query, span)?,
             Expr::Call { fcn, params, .. } => {
-                self.compile_function_call(fcn, params, span.clone())?
+                self.compile_function_call(fcn, params, span.clone(), is_statement)?
             }
             Expr::UnaryExpr { expr, .. } => self.compile_unary_minus(expr, span)?,
             Expr::BinExpr { op, lhs, rhs, .. } => self.compile_bin_expr(lhs, rhs, op, span)?,

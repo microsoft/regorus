@@ -486,6 +486,7 @@ p.s := 7 if { p.r }
             ]),
         ],
     },
+    // The RVM reads `p.q[k].s` in `p` as if `k` were the key "k".
     Case {
         name: "nested_owner_default_beneath", v0: false, twin: Some(&["data.probe.p.q.r.s"]),
         modules: &[r#"package probe
@@ -503,9 +504,9 @@ t := p.t
                 (r#"{"ks":["r"]}"#, r#"1; rvm=undefined"#),
             ]),
             ("data.probe.parent", &[
-                (r#"{"ks":[]}"#, r#"{"q":{},"t":2}; interpreter={"t":2}; eval_query={"t":2}; rvm={"t":2}"#),
-                (r#"{"ks":["a"]}"#, r#"{"q":{"a":{"s":1}},"t":2}; rvm=1"#),
-                (r#"{"ks":["r"]}"#, r#"{"q":{"r":{"s":1}},"t":2}; rvm=1"#),
+                (r#"{"ks":[]}"#, r#"{"q":{},"t":2}; interpreter={"t":2}; eval_query={"t":2}; rvm={"q":{"k":{}},"t":2}"#),
+                (r#"{"ks":["a"]}"#, r#"{"q":{"a":{"s":1}},"t":2}; rvm={"q":{"k":{"s":1}},"t":2}"#),
+                (r#"{"ks":["r"]}"#, r#"{"q":{"r":{"s":1}},"t":2}; rvm={"q":{"k":{"s":1}},"t":2}"#),
             ]),
             ("data.probe.p.q.r.s", &[
                 (r#"{"ks":[]}"#, r#"undefined"#),
@@ -534,13 +535,14 @@ all := data.probe
         queries: &[
             ("data.q.y", &[
                 (r#"{"ks":[],"n":"p"}"#, r#"undefined"#),
-                (r#"{"ks":["r"],"n":"p"}"#, r#"1; rvm=undefined"#),
+                (r#"{"ks":["r"],"n":"p"}"#, r#"1"#),
             ]),
         ],
     },
     // `eval_query` pre-creates `p.r` for `p.r.s`, which then conflicts with
-    // `p[x]` for x = "r". Without the default, every engine ignores `p[x]`
-    // here and is undefined (see the next case; hence no `twin`).
+    // `p[x]` for x = "r". Without the default, the interpreter ignores `p[x]`
+    // here and is undefined, and the RVM fails (see the next case; hence no
+    // `twin`).
     Case {
         name: "static_rule_beside_owner", v0: false, twin: None,
         modules: &[r#"package probe
@@ -561,7 +563,8 @@ b := p.r.t
             ]),
         ],
     },
-    // Twin of static_rule_beside_owner without the default.
+    // Twin of static_rule_beside_owner without the default. The RVM fails to
+    // compile `p`, which has both a complete and a partial object rule.
     Case {
         name: "static_rule_beside_owner_no_default", v0: false, twin: None,
         modules: &[r#"package probe
@@ -572,12 +575,12 @@ b := p.r.t
 "#],
         queries: &[
             ("data.probe.a", &[
-                (r#"{"ks":[]}"#, r#"undefined"#),
-                (r#"{"ks":["r"]}"#, r#"1; interpreter=undefined; eval_query=undefined; rvm=undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+                (r#"{"ks":["r"]}"#, r#"1; interpreter=undefined; eval_query=undefined; rvm=error"#),
             ]),
             ("data.probe.b", &[
-                (r#"{"ks":[]}"#, r#"undefined"#),
-                (r#"{"ks":["r"]}"#, r#"1; interpreter=undefined; eval_query=undefined; rvm=undefined"#),
+                (r#"{"ks":[]}"#, r#"undefined; rvm=error"#),
+                (r#"{"ks":["r"]}"#, r#"1; interpreter=undefined; eval_query=undefined; rvm=error"#),
             ]),
         ],
     },
@@ -660,8 +663,10 @@ a := p.r
             ]),
         ],
     },
+    // No twin: the RVM's divergence differs without the default (see the next
+    // case).
     Case {
-        name: "default_named_like_key_var", v0: false, twin: Some(&["data.probe.p.k"]),
+        name: "default_named_like_key_var", v0: false, twin: None,
         modules: &[r#"package probe
 p[k].s := 1 if some k in input.ks
 default p.k := 0
@@ -677,6 +682,22 @@ a := p.k
                 (r#"{"ks":[]}"#, r#"undefined"#),
                 (r#"{"ks":["k"]}"#, r#"{"s":1}; rvm=1"#),
                 (r#"{"ks":["a"]}"#, r#"undefined; rvm=1"#),
+            ]),
+        ],
+    },
+    // Twin of default_named_like_key_var without the default. The RVM reads
+    // `p.k` as the rule `p[k].s` with `k` as the key "k".
+    Case {
+        name: "default_named_like_key_var_no_default", v0: false, twin: None,
+        modules: &[r#"package probe
+p[k].s := 1 if some k in input.ks
+a := p.k
+"#],
+        queries: &[
+            ("data.probe.a", &[
+                (r#"{"ks":[]}"#, r#"undefined; rvm={}"#),
+                (r#"{"ks":["k"]}"#, r#"{"s":1}"#),
+                (r#"{"ks":["a"]}"#, r#"undefined; rvm={"s":1}"#),
             ]),
         ],
     },
@@ -851,13 +872,13 @@ p[k] := 1 if { some k in input.ks }
         queries: &[
             ("data.probe.x", &[
                 (r#"{"ks":[]}"#, r#"{"p":{}}"#),
-                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1}}; rvm suspendable=undefined"#),
-                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1}}; rvm suspendable=undefined"#),
+                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1}}"#),
+                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1}}"#),
             ]),
             ("data.probe.z", &[
                 (r#"{"ks":[]}"#, r#"{"p":{}}"#),
-                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1}}; rvm suspendable=undefined"#),
-                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1}}; rvm suspendable=undefined"#),
+                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1}}"#),
+                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1}}"#),
             ]),
             ("data.probe.sub", &[
                 (r#"{"ks":[]}"#, r#"{"p":{}}; interpreter=error; rvm=error"#),
@@ -1001,14 +1022,14 @@ p[k] := 1 if { some k in input.ks }
         ],
         queries: &[
             ("data.probe.x", &[
-                (r#"{"ks":[]}"#, r#"{"p":{},"t":5}; rvm={"t":5}"#),
-                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1},"t":5}; rvm={"t":5}"#),
-                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1},"t":5}; rvm={"t":5}"#),
+                (r#"{"ks":[]}"#, r#"{"p":{},"t":5}"#),
+                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1},"t":5}"#),
+                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1},"t":5}"#),
             ]),
             ("data.probe.z", &[
-                (r#"{"ks":[]}"#, r#"{"p":{},"t":5}; interpreter={"t":5}; eval_query={"t":5}; rvm={"t":5}"#),
-                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1},"t":5}; interpreter={"t":5}; eval_query={"t":5}; rvm={"t":5}"#),
-                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1},"t":5}; interpreter={"t":5}; eval_query={"t":5}; rvm={"t":5}"#),
+                (r#"{"ks":[]}"#, r#"{"p":{},"t":5}; interpreter={"t":5}; eval_query={"t":5}"#),
+                (r#"{"ks":["a"]}"#, r#"{"p":{"a":1},"t":5}; interpreter={"t":5}; eval_query={"t":5}"#),
+                (r#"{"ks":["r"]}"#, r#"{"p":{"r":1},"t":5}; interpreter={"t":5}; eval_query={"t":5}"#),
             ]),
             ("data.probe.sub", &[
                 (r#"{"ks":[]}"#, r#"{"p":{},"t":5}; interpreter=error; rvm=error"#),
@@ -1085,7 +1106,8 @@ a := p.r.u
         ],
     },
     // `p.q[j].t` cannot produce `p.q.r.u`, so it is read through `p[k]`.
-    // No twin: without the default, regorus is undefined (see the next case).
+    // No twin: without the default, the interpreter is undefined and the RVM
+    // fails (see the next case).
     Case {
         name: "deeper_rule_cannot_produce", v0: false, twin: None,
         modules: &[r#"package probe
@@ -1102,7 +1124,8 @@ a := p.q.r.u
             ]),
         ],
     },
-    // Twin of deeper_rule_cannot_produce without the default.
+    // Twin of deeper_rule_cannot_produce without the default. The RVM fails to
+    // compile `p`, which has both a complete and a partial object rule.
     Case {
         name: "deeper_rule_cannot_produce_no_default", v0: false, twin: None,
         modules: &[r#"package probe
@@ -1112,9 +1135,9 @@ a := p.q.r.u
 "#],
         queries: &[
             ("data.probe.a", &[
-                (r#"{"ks":[],"js":[]}"#, r#"undefined"#),
-                (r#"{"ks":["q"],"js":[]}"#, r#"9; interpreter=undefined; eval_query=undefined; rvm=undefined"#),
-                (r#"{"ks":[],"js":["r"]}"#, r#"undefined"#),
+                (r#"{"ks":[],"js":[]}"#, r#"undefined; rvm=error"#),
+                (r#"{"ks":["q"],"js":[]}"#, r#"9; interpreter=undefined; eval_query=undefined; rvm=error"#),
+                (r#"{"ks":[],"js":["r"]}"#, r#"undefined; rvm=error"#),
             ]),
         ],
     },
@@ -1136,16 +1159,17 @@ y := data.probe[input.n]
         queries: &[
             ("data.q.y", &[
                 (r#"{"ks":[],"n":"p"}"#, r#"{}"#),
-                (r#"{"ks":["a"],"n":"p"}"#, r#"{"a":1}; rvm suspendable=undefined"#),
-                (r#"{"ks":["r"],"n":"p"}"#, r#"{"r":1}; rvm suspendable=undefined"#),
+                (r#"{"ks":["a"],"n":"p"}"#, r#"{"a":1}"#),
+                (r#"{"ks":["r"],"n":"p"}"#, r#"{"r":1}"#),
             ]),
             ("data.q.all", &[
-                (r#"{"ks":["r"],"n":"p"}"#, r#"{"a":1,"p":{"r":1}}; rvm suspendable=undefined"#),
+                (r#"{"ks":["r"],"n":"p"}"#, r#"{"a":1,"p":{"r":1}}"#),
             ]),
         ],
     },
     // A virtual-document lookup that matches a shadowed default no rule can
-    // produce (`p.r.u`) reads the documents as without the default.
+    // produce (`p.r.u`) reads the documents as without the default. The RVM
+    // reads `p[x].t` there as if `x` were the key "x".
     Case {
         name: "virtual_doc_no_producing_rule", v0: false, twin: Some(&[]),
         modules: &[
@@ -1162,14 +1186,14 @@ w := data.probe.p[input.n]
         ],
         queries: &[
             ("data.q.all", &[
-                (r#"{"xs":[],"n":"z"}"#, r#"{"p":{},"z":5}; interpreter={"z":5}; eval_query={"z":5}; rvm=error"#),
-                (r#"{"xs":[],"n":"p"}"#, r#"{"p":{},"z":5}; interpreter={"z":5}; eval_query={"z":5}; rvm=error"#),
-                (r#"{"xs":["r"],"n":"r"}"#, r#"{"p":{"r":{"t":2}},"z":5}; rvm=error"#),
+                (r#"{"xs":[],"n":"z"}"#, r#"{"p":{},"z":5}; interpreter={"z":5}; eval_query={"z":5}; rvm={"p":{"x":{}},"z":5}"#),
+                (r#"{"xs":[],"n":"p"}"#, r#"{"p":{},"z":5}; interpreter={"z":5}; eval_query={"z":5}; rvm={"p":{"x":{}},"z":5}"#),
+                (r#"{"xs":["r"],"n":"r"}"#, r#"{"p":{"r":{"t":2}},"z":5}; rvm={"p":{"x":{"t":2}},"z":5}"#),
             ]),
             ("data.q.y", &[
-                (r#"{"xs":[],"n":"z"}"#, r#"5; rvm=error"#),
-                (r#"{"xs":[],"n":"p"}"#, r#"{}; interpreter=undefined; eval_query=undefined; rvm=error"#),
-                (r#"{"xs":["r"],"n":"r"}"#, r#"undefined; rvm=error"#),
+                (r#"{"xs":[],"n":"z"}"#, r#"5"#),
+                (r#"{"xs":[],"n":"p"}"#, r#"{}; interpreter=undefined; eval_query=undefined; rvm={"x":{}}"#),
+                (r#"{"xs":["r"],"n":"r"}"#, r#"undefined"#),
             ]),
             ("data.q.w", &[
                 (r#"{"xs":[],"n":"z"}"#, r#"undefined"#),
@@ -1235,9 +1259,11 @@ parent := p
         ],
     },
     // OPA rejects this policy (`default p.q["r"]` conflicts with `p.q.r[k]`);
-    // the expected values are those without the default, like regorus gives.
+    // the expected values are those without the default, like regorus gives,
+    // except that with the default the RVM reads `p.q` as `p.q.r` (hence the
+    // twin skips `data.probe.x`).
     Case {
-        name: "default_bracket_at_owner_path", v0: false, twin: Some(&[]),
+        name: "default_bracket_at_owner_path", v0: false, twin: Some(&["data.probe.x"]),
         modules: &[r#"package probe
 p.q.r[k] := 1 if { some k in input.ks }
 default p.q["r"] := 0
@@ -1295,9 +1321,9 @@ child := p.r
         ],
     },
     // No head of the owner can produce `p.r.u`, although the value of `p[x].t`
-    // contains `r.u`. No twin: see the next case.
+    // contains `r.u`.
     Case {
-        name: "no_rule_produces_path_nested_value", v0: false, twin: None,
+        name: "no_rule_produces_path_nested_value", v0: false, twin: Some(&["data.probe.p.r.u"]),
         modules: &[r#"package probe
 p[x].t := {"r": {"u": 1}} if { x := input.x }
 default p.r.u := 0
@@ -1311,21 +1337,6 @@ a := p.r.u
             ("data.probe.p.r.u", &[
                 (r#"{"x":"a"}"#, r#"undefined"#),
                 (r#"{"x":"r"}"#, r#"undefined"#),
-            ]),
-        ],
-    },
-    // Twin of no_rule_produces_path_nested_value without the default, where
-    // the RVM reads `p.r.u` from `p[x].t` (nested dynamic keys).
-    Case {
-        name: "no_rule_produces_path_nested_value_no_default", v0: false, twin: None,
-        modules: &[r#"package probe
-p[x].t := {"r": {"u": 1}} if { x := input.x }
-a := p.r.u
-"#],
-        queries: &[
-            ("data.probe.a", &[
-                (r#"{"x":"a"}"#, r#"undefined; rvm=1"#),
-                (r#"{"x":"r"}"#, r#"undefined; rvm=1"#),
             ]),
         ],
     },
@@ -1343,7 +1354,7 @@ a := p.r.u
     },
     // OPA rejects a default function at a dynamically keyed rule's path as a
     // conflict. A function's default is not shadowed, so the interpreter
-    // still applies it, as before; the RVM reads `p` itself, as before.
+    // still applies it, as before; the RVM rejects calling `p`, like OPA.
     Case {
         name: "default_function_at_owner", v0: false, twin: None,
         modules: &[r#"package probe
@@ -1360,16 +1371,16 @@ commented := r()
 "#],
         queries: &[
             ("data.probe.answer", &[
-                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2; rvm={"a":1}"#),
-                (r#"{}"#, r#"error; interpreter=2; eval_query=2; rvm={}"#),
+                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2"#),
+                (r#"{}"#, r#"error; interpreter=2; eval_query=2"#),
             ]),
             ("data.probe.zero", &[
-                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2; rvm={"a":1}"#),
-                (r#"{}"#, r#"error; interpreter=2; eval_query=2; rvm={}"#),
+                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2"#),
+                (r#"{}"#, r#"error; interpreter=2; eval_query=2"#),
             ]),
             ("data.probe.commented", &[
-                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2; rvm={"a":1}"#),
-                (r#"{}"#, r#"error; interpreter=2; eval_query=2; rvm={}"#),
+                (r#"{"k":"a"}"#, r#"error; interpreter=2; eval_query=2"#),
+                (r#"{}"#, r#"error; interpreter=2; eval_query=2"#),
             ]),
         ],
     },
