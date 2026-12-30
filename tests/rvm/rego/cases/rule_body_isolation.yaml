@@ -11,6 +11,7 @@ cases:
       s: "a"
       z: 4
     skip_interpreter: true
+    strict_builtin_errors: true
     modules:
       - |
         package test

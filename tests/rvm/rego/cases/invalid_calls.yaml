@@ -749,8 +749,10 @@ cases:
     query: data.test.p
     want_error: "function 'f' has arity 2, got 1 argument(s)"
 
+  # Outside strict mode the interpreter makes the next three calls undefined.
   - note: too_many_for_builtin
     data: {}
+    strict_builtin_errors: true
     modules:
       - |
         package test
@@ -761,6 +763,7 @@ cases:
 
   - note: too_few_for_builtin
     data: {}
+    strict_builtin_errors: true
     modules:
       - |
         package test
@@ -771,6 +774,7 @@ cases:
 
   - note: too_few_for_builtin_under_not
     data: {}
+    strict_builtin_errors: true
     modules:
       - |
         package test
