@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_comparisons_keep_undefined_and_strict_type_errors() -> Result<()> {
+    fn checked_comparisons_keep_undefined_and_accept_different_types() -> Result<()> {
         let _guard = acquire_limits_test_lock();
         for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
             for (instruction, _) in comparisons() {
@@ -725,17 +725,7 @@ mod tests {
                     assert_eq!(vm.execute()?, Value::Undefined);
 
                     vm.set_input(Value::Bool(true));
-                    let result = vm.execute();
-                    if strict
-                        && !matches!(instruction, Instruction::Eq { .. } | Instruction::Ne { .. })
-                    {
-                        assert!(matches!(
-                            result,
-                            Err(VmError::ArithmeticError { pc: 2, .. })
-                        ));
-                    } else {
-                        assert!(matches!(result?, Value::Bool(_)));
-                    }
+                    assert!(matches!(vm.execute()?, Value::Bool(_)));
                 }
             }
         }

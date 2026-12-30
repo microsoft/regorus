@@ -2859,7 +2859,7 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
         program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
         program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
         program.add_instruction(
-            Instruction::Lt {
+            Instruction::Div {
                 dest: 0,
                 left: 0,
                 right: 1,
@@ -2895,7 +2895,7 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
             assert!(matches!(
                 vm.execution_state(),
                 ExecutionState::Error {
-                    error: VmError::ArithmeticError { pc: 4, .. }
+                    error: VmError::InvalidDivision { pc: 4, .. }
                 }
             ));
         }

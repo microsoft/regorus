@@ -3058,38 +3058,32 @@ fn undefined_set_elements_and_object_keys_are_not_emitted() {
 }
 
 #[test]
-fn strict_comparisons_of_different_types_are_undefined_checks() {
-    for (op, operator) in [
-        (">", Operator::Gt),
-        (">=", Operator::Ge),
-        ("<", Operator::Lt),
-        ("<=", Operator::Le),
+fn strict_comparisons_of_different_types_use_type_order() {
+    for (op, operator, holds) in [
+        (">", Operator::Gt, true),
+        (">=", Operator::Ge, true),
+        ("<", Operator::Lt, false),
+        ("<=", Operator::Le, false),
     ] {
-        let policy = format!("package t\nallow if input.x {op} 0\n");
-        let r = run_with(&policy, "data.t.allow", r#"{"x":"text"}"#, true);
-        assert_eq!(r.result.as_ref().unwrap(), &Value::Undefined, "{op}");
-        assert_eq!(
-            r.events(),
-            [
-                Event::Reset,
-                compare(operator, r#""text""#, "0", Undefined),
-                body_end(Failure, None),
-            ],
-            "{op}"
-        );
-
-        let policy = format!("package t\nallow if not input.x {op} 0\n");
-        let r = run_with(&policy, "data.t.allow", r#"{"x":"text"}"#, true);
-        assert_eq!(r.result.as_ref().unwrap(), &Value::Undefined, "not {op}");
-        assert_eq!(
-            r.events(),
-            [
-                Event::Reset,
-                check(Negation, Some(operator), r#""text""#, Some("0"), Failure),
-                body_end(Failure, None),
-            ],
-            "not {op}"
-        );
+        for negated in [false, true] {
+            let succeeds = holds != negated;
+            let prefix = if negated { "not " } else { "" };
+            let policy = format!("package t\nallow if {prefix}input.x {op} 0\n");
+            let r = run_with(&policy, "data.t.allow", r#"{"x":"text"}"#, true);
+            let (result, end) = if succeeds {
+                (Value::from(true), body_end(Success, Some("true")))
+            } else {
+                (Value::Undefined, body_end(Failure, None))
+            };
+            let outcome = if succeeds { Success } else { Failure };
+            let event = if negated {
+                check(Negation, Some(operator), r#""text""#, Some("0"), outcome)
+            } else {
+                compare(operator, r#""text""#, "0", outcome)
+            };
+            assert_eq!(r.result.as_ref().unwrap(), &result, "{prefix}{op}");
+            assert_eq!(r.events(), [Event::Reset, event, end], "{prefix}{op}");
+        }
     }
 }
 
@@ -3127,9 +3121,16 @@ fn strict_comparison_aliases_keep_events_aligned_with_provenance() {
         for (input, a, b, outcome) in [
             (r#"{"a":1,"b":2}"#, "1", "2", Success),
             (r#"{"a":2,"b":1}"#, "2", "1", Failure),
-            (r#"{"a":1,"b":"x"}"#, "1", r#""x""#, Undefined),
+            (r#"{"a":1,"b":"x"}"#, "1", r#""x""#, Success),
+            (r#"{"a":"x","b":1}"#, r#""x""#, "1", Failure),
+            (r#"{"a":1}"#, "1", "", Undefined),
+            (r#"{"b":1}"#, "", "1", Undefined),
         ] {
-            // Execute both modes before asserting, including the pre-write error path.
+            // An undefined operand is covered for the aliased targets only.
+            if outcome == Undefined && target == dest {
+                continue;
+            }
+            // Execute both modes before asserting.
             let runs = MODES.map(|mode| run_program(&altered, input, mode, true));
             for (mode, run) in MODES.into_iter().zip(runs) {
                 let expected_result = if outcome == Success {
@@ -3185,8 +3186,7 @@ fn strict_comparison_aliases_keep_events_aligned_with_provenance() {
     }
 }
 
-/// A comparison whose value is not checked is not reported, even when it
-/// raises an error.
+/// A comparison whose value is not checked is not reported as a comparison.
 #[test]
 fn strict_comparisons_that_are_not_checks_are_not_reported() {
     for (policy, query) in [
@@ -3201,13 +3201,15 @@ fn strict_comparisons_that_are_not_checks_are_not_reported() {
         ),
     ] {
         let r = run_with(policy, query, r#"{"x":"text"}"#, true);
+        assert_eq!(r.result.as_ref().unwrap(), &Value::from(true), "{policy}");
         assert!(
-            !r.events().iter().any(|e| matches!(e, Event::Check { .. })),
-            "{policy}: {:?}",
-            r.events()
-        );
-        assert!(
-            r.events().contains(&body_end(Failure, None)),
+            !r.events().iter().any(|e| matches!(
+                e,
+                Event::Check {
+                    kind: ConditionKind::Comparison,
+                    ..
+                }
+            )),
             "{policy}: {:?}",
             r.events()
         );

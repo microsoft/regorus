@@ -173,3 +173,283 @@ cases:
         }
     query: data.test.main
     want_result: [2, 1, 2]
+
+  - note: mixed_types_every_pair_of_types_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: &mixed_ordering
+      - |
+        package test
+        import rego.v1
+
+        values := [null, false, true, -1, 2.5, "", "a", [], [1], {"a": 1}]
+
+        # Every value is less than the ones after it, whatever their types.
+        correct contains [i, j] if {
+          some i, x in values
+          some j, y in values
+          ordered := [x < y, x <= y, x > y, x >= y]
+          ordered == [i < j, i <= j, i > j, i >= j]
+        }
+        correct_pairs := count(correct)
+
+        set_after_array if {
+          {1} > [1]
+          {1} >= [1]
+          not {1} < [1]
+          not {1} <= [1]
+        }
+
+        greater if input.x > 5
+        less if input.x < 5
+        not_less if not input.x < 5
+        not_greater if not input.x > 5
+
+        any_greater if {
+          some x in input.xs
+          x > 5
+        }
+
+        every_greater if {
+          every x in input.xs { x > 0 }
+        }
+
+        filtered := [x | some x in input.xs; x > 5]
+
+        limit(x) := "over" if x > 5
+        limit(x) := "under" if x <= 5
+
+        called := limit(input.x)
+
+        default level := "none"
+        level := "low" if input.x < 5
+        level := "high" if input.x >= 5
+
+        branch := 1 if {
+          input.x < 5
+        } else := 2 if {
+          input.x > 5
+        }
+
+        missing if input.missing > 5
+
+        assigned := input.x > 5
+    query: data.test.correct_pairs
+    want_result: 100
+
+  - note: mixed_types_set_after_array_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.set_after_array
+    want_result: true
+
+  - note: mixed_types_string_greater_than_number_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.greater
+    want_result: true
+
+  - note: mixed_types_string_less_than_number_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.less
+    want_result: "#undefined"
+
+  - note: mixed_types_negated_less_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.not_less
+    want_result: true
+
+  - note: mixed_types_negated_greater_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.not_greater
+    want_result: "#undefined"
+
+  - note: mixed_types_some_element_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.any_greater
+    want_result: true
+
+  - note: mixed_types_every_element_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.every_greater
+    want_result: true
+
+  - note: mixed_types_comprehension_filter_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.filtered
+    want_result: ["a", 9, [1]]
+
+  - note: mixed_types_function_argument_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.called
+    want_result: "over"
+
+  - note: mixed_types_default_not_used_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.level
+    want_result: "high"
+
+  - note: mixed_types_else_branch_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.branch
+    want_result: 2
+
+  - note: mixed_types_undefined_operand_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.missing
+    want_result: "#undefined"
+
+  - note: mixed_types_comparison_as_value_strict
+    strict_builtin_errors: true
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.assigned
+    want_result: true
+
+  - note: mixed_types_every_pair_of_types_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.correct_pairs
+    want_result: 100
+
+  - note: mixed_types_set_after_array_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.set_after_array
+    want_result: true
+
+  - note: mixed_types_string_greater_than_number_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.greater
+    want_result: true
+
+  - note: mixed_types_string_less_than_number_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.less
+    want_result: "#undefined"
+
+  - note: mixed_types_negated_less_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.not_less
+    want_result: true
+
+  - note: mixed_types_negated_greater_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.not_greater
+    want_result: "#undefined"
+
+  - note: mixed_types_some_element_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.any_greater
+    want_result: true
+
+  - note: mixed_types_every_element_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.every_greater
+    want_result: true
+
+  - note: mixed_types_comprehension_filter_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.filtered
+    want_result: ["a", 9, [1]]
+
+  - note: mixed_types_function_argument_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.called
+    want_result: "over"
+
+  - note: mixed_types_default_not_used_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.level
+    want_result: "high"
+
+  - note: mixed_types_else_branch_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.branch
+    want_result: 2
+
+  - note: mixed_types_undefined_operand_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.missing
+    want_result: "#undefined"
+
+  - note: mixed_types_comparison_as_value_default
+    strict_builtin_errors: false
+    data: {}
+    input: {"x": "a", "xs": [1, "a", 9, [1]]}
+    modules: *mixed_ordering
+    query: data.test.assigned
+    want_result: true
