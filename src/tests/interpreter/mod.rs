@@ -958,6 +958,11 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 }
 
 fn yaml_test(file: &str) -> Result<()> {
+    #[cfg(not(feature = "regex"))]
+    if file.ends_with("globs_match.yaml") {
+        return Ok(());
+    }
+
     #[cfg(not(feature = "rego-extensions"))]
     if file.contains("rego-extensions") {
         return Ok(());

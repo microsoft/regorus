@@ -84,13 +84,15 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
-        if matches!(
-            error,
-            VmError::RuleCallDepthExceeded { .. }
-                | VmError::SerializationDepthExceeded { .. }
-                | VmError::TimeLimitExceeded { .. }
-                | VmError::MemoryLimitExceeded { .. }
-        ) {
+        if self.builtin_limit_exceeded
+            || matches!(
+                error,
+                VmError::RuleCallDepthExceeded { .. }
+                    | VmError::SerializationDepthExceeded { .. }
+                    | VmError::TimeLimitExceeded { .. }
+                    | VmError::MemoryLimitExceeded { .. }
+            )
+        {
             return self.fail_run_to_completion(error);
         }
         if self.active_memory_budget_config.is_none() {
@@ -109,12 +111,14 @@ impl RegoVM {
     pub(super) fn fail_suspendable_execution(&mut self, error: VmError) -> VmError {
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
-        if matches!(
-            error,
-            VmError::RuleCallDepthExceeded { .. }
-                | VmError::SerializationDepthExceeded { .. }
-                | VmError::TimeLimitExceeded { .. }
-        ) {
+        if self.builtin_limit_exceeded
+            || matches!(
+                error,
+                VmError::RuleCallDepthExceeded { .. }
+                    | VmError::SerializationDepthExceeded { .. }
+                    | VmError::TimeLimitExceeded { .. }
+            )
+        {
             return self.fail_run_to_completion(error);
         }
         error
@@ -390,6 +394,25 @@ mod tests {
     use alloc::vec;
     #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
     use core::num::NonZeroU64;
+
+    #[test]
+    fn suspendable_builtin_limit_failure_releases_retained_values() {
+        let mut vm = RegoVM::new();
+        let retained = Value::from("retained");
+        vm.evaluated = retained.clone();
+        vm.registers = vec![retained.clone()];
+        vm.cached_builtin_args = vec![retained];
+        vm.builtin_limit_exceeded = true;
+        let error = VmError::ArithmeticError {
+            message: "regex.globs_match: the globs are too complex to compare".into(),
+            pc: 3,
+        };
+        assert_eq!(vm.fail_suspendable_execution(error.clone()), error);
+        assert!(matches!(vm.evaluated, Value::Undefined));
+        assert!(vm.registers.is_empty());
+        assert!(vm.cached_builtin_args.is_empty());
+        assert_eq!(vm.execution_state, ExecutionState::Error { error });
+    }
 
     #[test]
     fn failed_run_to_completion_releases_retained_values() {
