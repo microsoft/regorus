@@ -70,6 +70,80 @@ cases:
       zero_padded: "Zero padded: 00042"
       decimal_places: "Decimal: 3.14"
 
+  - note: "%s width and precision on strings"
+    data: {}
+    modules:
+      - |
+        package test
+
+        precision := sprintf("%.3s", ["日本語日"])
+        width_and_precision := sprintf("%5.1s|", ["日本"])
+        width := sprintf("%3s|", ["日"])
+        ascii_width := sprintf("%5s|", ["ab"])
+        ascii_precision := sprintf("%.2s|", ["abc"])
+        short_width := sprintf("%2s|", ["abc"])
+        zero_precision := sprintf("%.0s|", ["abc"])
+        zero_padded := sprintf("%05.1s", ["日本"])
+        dynamic := sprintf("%*.*s|", [5, 2, "abc"])
+        bad_precision := sprintf("%.*s", [-1, "abc"])
+    query: data.test
+    want_result:
+      precision: "日本語"
+      width_and_precision: "    日|"
+      width: "  日|"
+      ascii_width: "   ab|"
+      ascii_precision: "ab|"
+      short_width: "abc|"
+      zero_precision: "|"
+      zero_padded: "0000日"
+      dynamic: "   ab|"
+      bad_precision: "%!(BADPREC)abc"
+
+  - note: "%x and %X on strings"
+    data: {}
+    modules:
+      - |
+        package test
+
+        lower := sprintf("%x", ["日"])
+        upper := sprintf("%X", ["日"])
+        precision := sprintf("%.1x", ["日"])
+        precision_two_bytes := sprintf("%.2x", ["é日"])
+        precision_upper := sprintf("%.2X", ["éa"])
+        long_precision := sprintf("%.9x", ["ab"])
+        width := sprintf("%8x|", ["é"])
+        width_and_precision := sprintf("%8.1X|", ["é"])
+        zero_padded := sprintf("%06x", ["é"])
+        low_byte := sprintf("%x", ["\n"])
+        empty := sprintf("%x|", [""])
+        empty_width := sprintf("%4x|", [""])
+        number := sprintf("%x", [255])
+    query: data.test
+    want_result:
+      lower: "e697a5"
+      upper: "E697A5"
+      precision: "e6"
+      precision_two_bytes: "c3a9"
+      precision_upper: "C3A9"
+      long_precision: "6162"
+      width: "    c3a9|"
+      width_and_precision: "      C3|"
+      zero_padded: "00c3a9"
+      low_byte: "0a"
+      empty: "|"
+      empty_width: "    |"
+      number: "ff"
+
+  - note: combined width and precision on numbers
+    data: {}
+    modules:
+      - |
+        package test
+
+        result := sprintf("%8.2f", [3.14159])
+    query: data.test.result
+    error: "sprintf combined width and precision are currently supported only for"
+
   - note: error cases
     data: {}
     modules:

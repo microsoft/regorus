@@ -124,6 +124,12 @@ native `Value`s or using their iterative comparison and output methods.
   Rust's boolean formatting convention rather than OPA's embedded formatter
   diagnostics (such as `%!t(string=true)`).
 
+  `sprintf` applies width and precision to strings for `%s`, `%x` and `%X` like
+  Go. For `%s` both count Unicode code points; `%x` and `%X` print the UTF-8
+  bytes in hex, with precision counted in bytes. For other values, `%s` ignores
+  a width or a precision and rejects both together, and `%x` and `%X` support
+  only integers.
+
   `strings.count` counts non-overlapping matches. An empty needle returns one
   plus the number of Unicode code points, not bytes or grapheme clusters.
 
