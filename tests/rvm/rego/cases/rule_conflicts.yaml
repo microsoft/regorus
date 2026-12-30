@@ -1,0 +1,652 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Definitions of a complete rule, or of a function for the same arguments, must
+# agree on the value.
+
+cases:
+  # Definitions of one rule.
+  - note: two_values
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: first_only
+    data: {}
+    input: {"a": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_result: 1
+
+  - note: second_only
+    data: {}
+    input: {"b": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_result: 2
+
+  - note: neither
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: default_does_not_replace_conflict
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        default p := 0
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: default_when_neither_succeeds
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        default p := 0
+        p := 1 if input.a
+        p := 2 if input.b
+    query: data.test.p
+    want_result: 0
+
+  - note: same_value
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 1 if input.b
+    query: data.test.p
+    want_result: 1
+
+  - note: same_computed_value
+    data: {}
+    input: {"a": 1, "b": 1.0}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_result: 1
+
+  - note: same_object
+    data: {}
+    input: {"a": {"x": [1, null]}, "b": {"x": [1, null]}}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_result: {"x":[1,null]}
+
+  - note: nested_difference
+    data: {}
+    input: {"a": {"x": [1, null]}, "b": {"x": [1, false]}}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: true_and_false
+    data: {}
+    input: {"a": true, "b": false}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: false_and_false
+    data: {}
+    input: {"a": false, "b": false}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_result: false
+
+  - note: null_and_false
+    data: {}
+    input: {"a": null, "b": false}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: number_and_string
+    data: {}
+    input: {"a": 1, "b": "1"}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: undefined_value_does_not_conflict
+    data: {}
+    input: {"b": 7}
+    modules:
+      - |
+        package test
+        p := input.a
+        p := input.b
+    query: data.test.p
+    want_result: 7
+
+  - note: third_definition_conflicts
+    data: {}
+    input: {"a": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a
+        p := 1
+        p := 3 if input.a
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: implicit_true_and_false
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p if true
+        p := false if true
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: else_value_conflicts
+    data: {}
+    input: {"a": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.no else := 2
+        p := 3 if input.a
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: else_value_same
+    data: {}
+    input: {"a": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.no else := 2
+        p := 2 if input.a
+    query: data.test.p
+    want_result: 2
+
+  - note: else_branches_are_exclusive
+    data: {}
+    input: {"a": true}
+    modules:
+      - |
+        package test
+        p := 1 if input.a else := 2 if input.a
+    query: data.test.p
+    want_result: 1
+
+  - note: dotted_rule
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r.x := 1 if input.a
+        r.x := 2 if input.b
+        p := r.x
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: v0_rule
+    rego_v0: true
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        p = 1 { input.a }
+        p = 2 { input.b }
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  # Functions.
+  - note: function
+    data: {}
+    input: {"n": 6}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := f(input.n)
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: function_one_definition
+    data: {}
+    input: {"n": 3}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := f(input.n)
+    query: data.test.p
+    want_result: 1
+
+  - note: function_different_arguments
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f(1) := "a"
+        f(2) := "b"
+        p := [f(1), f(2)]
+    query: data.test.p
+    want_result: ["a","b"]
+
+  - note: function_pattern_arguments_overlap
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f([x, 1]) := "a"
+        f([1, y]) := "b"
+        p := f([1, 1])
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: function_default_does_not_replace_conflict
+    data: {}
+    input: {"n": 6}
+    modules:
+      - |
+        package test
+        default f(_) := 0
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := f(input.n)
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: function_second_call_conflicts
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := [f(1), f(6)]
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: function_called_by_function
+    data: {}
+    input: {"n": 6}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        g(x) := f(x)
+        p := g(input.n)
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  # OPA rejects this call; regorus treats f as a complete rule.
+  - note: function_without_arguments
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        f() := 1 if input.a
+        f() := 2 if input.b
+        p := f()
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  # A conflict fails the query wherever the rule is read.
+  - note: negated
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p if not r
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: negated_field
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := {"x": 1} if input.a
+        r := {"x": 2} if input.b
+        p if not r.x
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: negated_function
+    data: {}
+    input: {"n": 6}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p if not f(input.n)
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: in_body_with_default
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        default p := "deny"
+        p := "allow" if r
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: before_else
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p := 1 if { r } else := 2
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_array_comprehension
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p := [r | some _ in [1, 2]]
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_set_comprehension
+    data: {}
+    input: {"n": [1, 6]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := count({f(x) | some x in input.n})
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: in_object_comprehension
+    data: {}
+    input: {"n": [1, 6]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p := {x: f(x) | some x in input.n}
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: in_every
+    data: {}
+    input: {"n": [1, 6]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p if { every x in input.n { f(x) } }
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: in_loop
+    data: {}
+    input: {"n": [1, 6]}
+    modules:
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 5
+        p if { some x in input.n; f(x) == 3 }
+    query: data.test.p
+    want_error: "functions must not produce multiple outputs for same inputs"
+
+  - note: in_partial_set
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p contains r
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_partial_object
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p[k] := r if some k in ["x"]
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_builtin_argument
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p := to_number(r)
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: through_two_rules
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        s := r
+        p if not s
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_package_value
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package lib
+        r := 1 if input.a
+        r := 2 if input.b
+      - |
+        package test
+        p := data.lib
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: through_computed_key
+    data: {}
+    input: {"a": true, "b": true, "k": "r"}
+    modules:
+      - |
+        package lib
+        r := 1 if input.a
+        r := 2 if input.b
+      - |
+        package test
+        p := data.lib[input.k]
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: in_other_package
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package lib
+        r := 1 if input.a
+        r := 2 if input.b
+      - |
+        package test
+        p if not data.lib.r
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  - note: across_modules
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package lib
+        r := 1 if input.a
+      - |
+        package lib
+        r := 2 if input.b
+      - |
+        package test
+        p := data.lib.r
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  # A conflict in a rule that is not evaluated is not reported.
+  - note: not_reached
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p if { input.no; r }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: not_read
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p := 5
+    query: data.test.p
+    want_result: 5
+
+  - note: else_not_reached
+    data: {}
+    input: {"a": true, "b": true}
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+        p := 1 if { input.a } else := r
+    query: data.test.p
+    want_result: 1
+
+  # OPA stops at the undefined input.no. The RVM evaluates every part of a
+  # value before checking, so it also reaches the conflict.
+  - note: after_an_undefined_operand
+    allow_interpreter_success: true
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := 1 if true
+        r := 2 if true
+        default p := "none"
+        p := {"a": input.no, "b": r}
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
+
+  # OPA evaluates only `allow` in each package. The RVM evaluates every rule
+  # of the packages it iterates over.
+  - note: in_an_unread_rule_of_an_iterated_package
+    data: {}
+    input: {}
+    modules:
+      - |
+        package policies.a
+        allow := true
+        other := 1 if true
+        other := 2 if true
+      - |
+        package test
+        p if { some x; data.policies[x].allow }
+    query: data.test.p
+    want_error: "complete rules must not produce multiple outputs"
