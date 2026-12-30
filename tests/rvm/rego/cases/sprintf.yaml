@@ -46,6 +46,33 @@ cases:
       float_scientific_threshold: "%!q(float64=1e-05)"
       bad_index: "%!q(BADINDEX)"
 
+  - note: sprintf_string_width_precision_and_hex
+    data: {}
+    modules:
+      - |
+        package test
+
+        result := {
+          "strings": [
+            sprintf("%.3s", ["日本語日"]),
+            sprintf("%5.1s|", ["日本"]),
+            sprintf("%3s|", ["日"]),
+            sprintf("%5s|", ["ab"]),
+            sprintf("%05s", ["ab"]),
+          ],
+          "hex": [
+            sprintf("%x", ["日"]),
+            sprintf("%.1x", ["日"]),
+            sprintf("%.2x", ["é日"]),
+            sprintf("%.2X", ["éa"]),
+            sprintf("%8.1x|", ["é"]),
+          ],
+        }
+    query: data.test.result
+    want_result:
+      strings: ["日本語", "    日|", "  日|", "   ab|", "000ab"]
+      hex: ["e697a5", "e6", "c3a9", "C3A9", "      c3|"]
+
   - note: sprintf_boolean_run_to_completion
     data: {}
     modules:

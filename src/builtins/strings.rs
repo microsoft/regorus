@@ -246,6 +246,7 @@ fn apply_width(w: Width, s: String) -> String {
 }
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 fn reserve_sprintf(out: &mut String, additional: usize) -> Result<()> {
     #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -364,6 +365,43 @@ fn append_go_quoted_body(
     }
     out.push(quote);
     enforce_limit()
+}
+
+// Append a string like Go's fmt `%s`. Precision and width both count Unicode
+// scalar values.
+fn append_go_string(out: &mut String, input: &str, spec: FormatSpec) -> Result<()> {
+    let input = spec
+        .precision
+        .map_or(input, |precision| truncate_chars(input, precision));
+    append_left_padding(out, input.chars().count(), spec)?;
+    append_sprintf(out, input)
+}
+
+// Append the UTF-8 bytes of a string like Go's fmt `%x` and `%X`. Precision
+// counts input bytes, while width counts output characters.
+fn append_go_hex(out: &mut String, input: &str, digits: &[u8; 16], spec: FormatSpec) -> Result<()> {
+    let bytes = input.as_bytes();
+    let bytes = spec
+        .precision
+        .and_then(|precision| bytes.get(..precision))
+        .unwrap_or(bytes);
+    let hex_len = bytes
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("sprintf output size overflow"))?;
+    append_left_padding(out, hex_len, spec)?;
+    reserve_sprintf(out, hex_len)?;
+    for byte in bytes {
+        out.push(digits[usize::from(byte >> 4)] as char);
+        out.push(digits[usize::from(byte & 0x0f)] as char);
+        enforce_limit()?;
+    }
+    Ok(())
+}
+
+fn append_left_padding(out: &mut String, content_len: usize, spec: FormatSpec) -> Result<()> {
+    let padding = spec.width.unwrap_or_default().saturating_sub(content_len);
+    append_padding(out, padding, if spec.flags.zero { '0' } else { ' ' })
 }
 
 fn append_padding(out: &mut String, count: usize, padding_char: char) -> Result<()> {
@@ -814,17 +852,20 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
             ));
         }
 
-        if verb != 'q' && spec.width.is_some() && spec.precision.is_some() {
-            bail!(format_span
-                .error("sprintf combined width and precision are currently supported only for %q"));
-        }
-
         if args_idx >= args.len() {
             bail!(args_span
                 .error(format!("no argument specified for format verb {args_idx}").as_str()));
         }
         let arg = &args[args_idx];
         args_idx += 1;
+
+        let combines_width_and_precision =
+            verb == 'q' || matches!((verb, arg), ('s' | 'x' | 'X', Value::String(_)));
+        if !combines_width_and_precision && spec.width.is_some() && spec.precision.is_some() {
+            bail!(format_span.error(
+                "sprintf combined width and precision are currently supported only for %q and for strings with %s, %x and %X"
+            ));
+        }
         let width = spec.legacy_width();
 
         // Handle Golang flags.
@@ -841,7 +882,7 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
         // Handle Golang printing verbs.
         // https://pkg.go.dev/fmt
         match (verb, arg) {
-            ('s', Value::String(sv)) => s += sv.as_ref(),
+            ('s', Value::String(sv)) => append_go_string(&mut s, sv.as_ref(), spec)?,
             ('s', v) => s += &to_string(v, false)?,
 
             ('v', _) => s += &to_string(arg, false)?,
@@ -879,6 +920,8 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                 s += sign;
                 s += apply_width(width, "0o".to_owned() + &v.format_octal()).as_str()
             }
+            ('x', Value::String(sv)) => append_go_hex(&mut s, sv.as_ref(), LOWER_HEX, spec)?,
+            ('X', Value::String(sv)) => append_go_hex(&mut s, sv.as_ref(), UPPER_HEX, spec)?,
             ('x', Value::Number(f)) if f.is_integer() => {
                 let (sign, v) = get_sign_value(f);
                 s += sign;

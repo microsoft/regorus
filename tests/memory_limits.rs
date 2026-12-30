@@ -666,6 +666,12 @@ package limit
 quoted := sprintf("%q", [input])
 "#;
 
+const SPRINTF_HEX_MODULE: &str = r#"
+package limit
+
+hex := sprintf("%x", [input])
+"#;
+
 const RANGE_STEP_MODULE: &str = r#"
 package limit
 
@@ -1052,6 +1058,20 @@ fn sprintf_quote_propagates_memory_limit_errors() {
     let err = engine
         .eval_rule("data.limit.quoted".to_string())
         .expect_err("expected sprintf quoting to hit the memory limit");
+    assert_memory_limit_error(&err);
+}
+
+#[test]
+fn sprintf_hex_propagates_memory_limit_errors() {
+    let mut guard = LimitGuard::lock();
+    let mut engine = new_engine_with_module(SPRINTF_HEX_MODULE);
+    engine.set_input(Value::String("a".repeat(100_000).into()));
+
+    // Every input byte becomes two output bytes.
+    guard.set_with_additional_budget(64 * 1024);
+    let err = engine
+        .eval_rule("data.limit.hex".to_string())
+        .expect_err("expected sprintf hex output to hit the memory limit");
     assert_memory_limit_error(&err);
 }
 
