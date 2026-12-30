@@ -192,6 +192,8 @@ cases:
         value: true
     want_error: "HostAwait executed but no response provided"
 
+  # An undefined argument makes the call undefined without executing it, so
+  # no response is needed.
   - note: undefined_identifier
     skip_interpreter: true
     execution_mode: run-to-completion
@@ -206,7 +208,7 @@ cases:
     host_await_responses:
       - id: "id"
         value: true
-    want_error: "HostAwait executed but no response provided"
+    want_result: true
 
   - note: queue_used_up
     skip_interpreter: true
