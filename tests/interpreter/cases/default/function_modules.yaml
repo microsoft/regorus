@@ -1,0 +1,66 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The value of a default function is evaluated in the module that declares it. The
+# RVM does not support default functions.
+cases:
+  - note: default reads a rule of its package
+    modules:
+      - |
+        package lib
+        import rego.v1
+        k := "lib"
+        default f(_) := [v | v := k]
+        f(1) := ["one"]
+      - |
+        package test
+        import rego.v1
+        k := "test"
+        p := {"one": data.lib.f(1), "two": data.lib.f(2)}
+    query: data.test.p
+    want_result: {"one": ["one"], "two": ["lib"]}
+
+  - note: default reads an import of its module
+    data: {"x": "X", "y": "Y", "cfg": {"key": "a"}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        import data.x as v
+        default f(_) := [w | w := v]
+      - |
+        package test
+        import rego.v1
+        import data.y as v
+        p := {"f": f(1), "v": v}
+    query: data.test.p
+    want_result: {"f": ["X"], "v": "Y"}
+
+  - note: default with several statements
+    modules:
+      - |
+        package lib
+        import rego.v1
+        default f(_) := [x | some x in [1, 2]; x > 1]
+      - |
+        package test
+        import rego.v1
+        p := {"f": data.lib.f(0)}
+    query: data.test.p
+    want_result: {"f": [2]}
+
+  - note: default under a with modifier
+    input: {"n": 1}
+    modules:
+      - |
+        package lib
+        import rego.v1
+        k := input.n
+        default f(_) := {v | v := k}
+      - |
+        package test
+        import rego.v1
+        k := 7
+        p := {"f": x, "k": k} if x := data.lib.f(0) with input.n as 2
+    query: data.test.p
+    want_result: {"f": {set!: [2]}, "k": 7}

@@ -222,6 +222,8 @@ pub(crate) struct CompiledPolicyData {
     pub(crate) imports: BTreeMap<(u32, String), Ref<Expr>>,
     pub(crate) functions: FunctionTable,
     pub(crate) rule_paths: MapSet<String>,
+    // The index of the module that declares a rule.
+    pub(crate) rule_modules: BTreeMap<Ref<Rule>, usize>,
     #[cfg(feature = "azure_policy")]
     pub(crate) target_info: Option<TargetInfo>,
     #[cfg(feature = "azure_policy")]
