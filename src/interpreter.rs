@@ -21,9 +21,9 @@ use crate::utils::limits::{monotonic_now, ExecutionTimer, ExecutionTimerConfig};
 use crate::utils::*;
 #[cfg(not(feature = "std"))]
 use crate::utils::{
-    append_path_component, append_path_value_component, format_path_components, format_string_path,
-    get_extra_arg, get_path_string, get_root_var, get_rule_path_components,
-    split_canonical_path_root, FunctionTable, PathComponent,
+    append_path_component, format_path_components, format_string_path, get_extra_arg,
+    get_path_string, get_rule_path_components, split_canonical_path_root, FunctionTable,
+    PathComponent,
 };
 use crate::value::*;
 use crate::*;
@@ -726,116 +726,65 @@ impl Interpreter {
     }
 
     fn eval_chained_ref_dot_or_brack(&mut self, mut expr: &ExprRef) -> Result<Value> {
-        // Collect a chaing of '.field' or '["field"]'
+        // Collect a chaing of '.field' or '["field"]', and the keys from the first
+        // other index on. Both are in reverse order.
         let mut path = vec![];
-        loop {
+        let mut below: Vec<Value> = vec![];
+        let mut is_data = false;
+        let mut value = loop {
             if let Some(v) = self.get_loop_var_value(expr)? {
                 path.reverse();
-                return Ok(Self::get_value_chained(v.clone(), &path[..]));
+                break Self::get_value_chained(v.clone(), &path[..]);
             }
             match expr.as_ref() {
                 // Stop path collection upon encountering the leading variable.
                 Expr::Var { span, .. } => {
                     path.reverse();
-                    return self.lookup_var(span, &path[..], false);
+                    is_data = span.text() == "data";
+                    let keys: Vec<Value> = below.iter().rev().cloned().collect();
+                    break self.lookup_var(span, &path[..], &keys, false)?;
                 }
                 // Accumulate chained . field accesses.
                 Expr::RefDot { refr, field, .. } => {
                     expr = refr;
                     path.push(field.0.text());
                 }
-                Expr::RefBrack { refr, index, .. } => match index.as_ref() {
-                    // refr["field"] is the same as refr.field
-                    Expr::String { value, .. } => {
-                        expr = refr;
-                        path.push(value.as_string()?.as_ref());
-                    }
-                    // Handle other forms of refr.
-                    // Note, we have the choice to evaluate a non-string index
-                    _ => {
-                        path.reverse();
-
-                        let index = self.eval_expr(index)?;
-
-                        // Handle indexing into data.
-                        if index != Value::Undefined {
-                            if let Ok(ref_components) =
-                                Parser::get_static_string_path_components(refr)
-                            {
-                                if ref_components.first().map(String::as_str) == Some("data") {
-                                    let ref_component_refs: Vec<&str> =
-                                        ref_components.iter().map(String::as_str).collect();
-                                    if let Ok(ref_path) = format_string_path(&ref_component_refs) {
-                                        let mut rule_path =
-                                            append_path_value_component(&ref_path, &index)?;
-                                        for component in &path {
-                                            rule_path =
-                                                append_path_component(&rule_path, component)?;
-                                        }
-                                        self.ensure_rule_evaluated(rule_path)?;
-
-                                        if matches!(&index, Value::Number(_)) {
-                                            let mut string_path = append_path_component(
-                                                &ref_path,
-                                                &index.to_string(),
-                                            )?;
-                                            for component in &path {
-                                                string_path =
-                                                    append_path_component(&string_path, component)?;
-                                            }
-                                            if self.compiled_policy.rules.contains_key(&string_path)
-                                                || self
-                                                    .compiled_policy
-                                                    .default_rules
-                                                    .contains_key(&string_path)
-                                            {
-                                                self.ensure_rule_evaluated(string_path)?;
-                                            }
-                                        }
-
-                                        let index_component = match &index {
-                                            Value::String(value) => {
-                                                Some(value.as_ref().to_string())
-                                            }
-                                            Value::Number(_) => Some(index.to_string()),
-                                            _ => None,
-                                        };
-                                        if let Some(index_component) = index_component {
-                                            let mut module_path = ref_components.clone();
-                                            module_path.push(index_component);
-                                            module_path.extend(
-                                                path.iter()
-                                                    .map(|component| (*component).to_string()),
-                                            );
-                                            self.ensure_module_evaluated(&module_path)?;
-                                        }
-                                    }
-                                }
+                Expr::RefBrack { refr, index, .. } => {
+                    expr = refr;
+                    match index.as_ref() {
+                        // refr["field"] is the same as refr.field
+                        Expr::String { value, .. } | Expr::RawString { value, .. } => {
+                            path.push(value.as_string()?.as_ref());
+                        }
+                        // Evaluate any other index first, to know which document is read.
+                        _ => {
+                            let key = self.eval_expr(index)?;
+                            if key == Value::Undefined {
+                                return Ok(Value::Undefined);
                             }
+                            below.extend(path.drain(..).map(Value::from));
+                            below.push(key);
                         }
-
-                        let obj = self.eval_expr(refr)?;
-
-                        let mut v = obj[&index].clone();
-                        // Qualified references starting with data (e.g data.p.q) can
-                        // be indexed using numbers. The number will be converted to string
-                        // if a matching key exists.
-                        if v == Value::Undefined
-                            && matches!(index, Value::Number(_))
-                            && get_root_var(refr)?.text() == "data"
-                        {
-                            let index = index.to_string();
-                            v = obj[index].clone();
-                        }
-                        return Ok(Self::get_value_chained(v, &path[..]));
                     }
-                },
+                }
                 _ => {
                     path.reverse();
-                    return Ok(Self::get_value_chained(self.eval_expr(expr)?, &path[..]));
+                    break Self::get_value_chained(self.eval_expr(expr)?, &path[..]);
                 }
             }
+        };
+
+        for key in below.iter().rev() {
+            let mut item = value[key].clone();
+            // Qualified references starting with data (e.g data.p.q) can
+            // be indexed using numbers. The number will be converted to string
+            // if a matching key exists.
+            if item == Value::Undefined && is_data && matches!(key, Value::Number(_)) {
+                item = value[key.to_string()].clone();
+            }
+            value = item;
         }
+        Ok(value)
     }
 
     fn eval_bool_expr(
@@ -1851,6 +1800,15 @@ impl Interpreter {
         mut value: Value,
         is_set: bool,
     ) -> Result<()> {
+        // Keep a value from a `with` modifier.
+        let key_path: Vec<&str> = path
+            .iter()
+            .map_while(|key| key.as_string().ok().map(|key| key.as_ref()))
+            .collect();
+        if self.has_explicit_data_with_override_ancestor(&key_path)? {
+            return Ok(());
+        }
+
         // If rule's value already exists in initial document, prefer it.
         {
             let mut init_obj = &self.init_data;
@@ -3412,18 +3370,11 @@ impl Interpreter {
                         if !self.processed.contains(rule) {
                             if let Rule::Default { refr, args, .. } = rule.as_ref() {
                                 if args.is_empty() {
-                                    let refr = match refr.as_ref() {
-                                        Expr::RefBrack { refr, .. } => refr,
-                                        _ => refr,
-                                    };
-                                    let mut rule_path =
-                                        vec![PathComponent::String("data".to_string())];
-                                    rule_path
-                                        .extend(get_rule_path_components(&module.package.refr)?);
-                                    rule_path.extend(get_rule_path_components(refr)?);
-                                    self.ensure_rule_evaluated(format_path_components(
-                                        &rule_path,
-                                    )?)?;
+                                    let document = Self::rule_head_keys(&module, refr)?
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>();
+                                    self.ensure_document_evaluated(&document)?;
                                 }
                             }
                             self.eval_default_rule(rule)?;
@@ -3440,46 +3391,84 @@ impl Interpreter {
         Ok(())
     }
 
-    fn ensure_rule_evaluated(&mut self, path: String) -> Result<()> {
-        self.check_execution_time()?;
-        let mut matched = false;
-        if let Some(rules) = self.compiled_policy.rules.get(&path) {
-            matched = true;
-            for r in rules.clone() {
-                if !self.processed.contains(&r) {
-                    let module = self.get_rule_module(&r)?;
-                    self.eval_rule(&module, &r)?;
+    /// The rules that can define `document` or a part of it. `s[x].v` can define
+    /// `s.a` and `s.a.v`, but not `s.a.w`.
+    fn rules_defining(&mut self, document: &[Value]) -> Result<Vec<Ref<Rule>>> {
+        let heads = &self.compiled_policy.clone().rule_heads;
+        let mut rules = vec![];
+        for len in 1..document.len() {
+            let (prefix, below) = document.split_at(len);
+            for (keys, rule) in heads.get(prefix).into_iter().flatten() {
+                self.check_execution_time()?;
+                let mut pairs = keys.iter().zip(below);
+                if pairs.all(|(key, field)| key.is_none() || key.as_ref() == Some(field)) {
+                    rules.push(rule.clone());
+                    self.memory_check()?;
                 }
             }
         }
-
-        // Evaluate the associated default rules after non-default rules
-        if let Some(rules) = self.compiled_policy.default_rules.get(&path) {
-            matched = true;
-            for (r, _) in rules.clone() {
-                if !self.processed.contains(&r) {
-                    let module = self.get_rule_module(&r)?;
-                    let prev_module = self.set_current_module(Some(module))?;
-                    self.eval_default_rule(&r)?;
-                    self.set_current_module(prev_module)?;
-                }
+        for (_, at_document) in heads
+            .range(document.to_vec()..)
+            .take_while(|(path, _)| path.starts_with(document))
+        {
+            for (_, rule) in at_document {
+                self.check_execution_time()?;
+                rules.push(rule.clone());
+                self.memory_check()?;
             }
         }
+        Ok(rules)
+    }
 
-        if matched {
-            let components = self
-                .compiled_policy
-                .rule_path_components
-                .get(&path)
-                .cloned()
-                .ok_or_else(|| anyhow!("missing components for registered rule path {path}"))?;
-            let comps: Vec<&str> = components.iter().map(String::as_str).collect();
-            let (_, tail) = comps
-                .split_first()
-                .ok_or_else(|| anyhow!("internal error: expected rule path components"))?;
-            self.mark_processed(tail)?;
+    fn eval_rules(&mut self, rules: &[Ref<Rule>]) -> Result<()> {
+        for rule in rules {
+            if matches!(rule.as_ref(), Rule::Spec { .. }) && !self.processed.contains(rule) {
+                let module = self.get_rule_module(rule)?;
+                self.eval_rule(&module, rule)?;
+            }
         }
         Ok(())
+    }
+
+    /// Evaluate the rules that can define `document`, a path that starts with `data`.
+    fn ensure_document_evaluated(&mut self, document: &[Value]) -> Result<()> {
+        self.check_execution_time()?;
+        if document.len() < 2 {
+            // A rule that reads all of `data` sees what is evaluated so far.
+            return Ok(());
+        }
+        let rules = self.rules_defining(document)?;
+        if rules.is_empty() {
+            return Ok(());
+        }
+        self.eval_rules(&rules)?;
+
+        // Evaluate the default rules after the other rules for the same document.
+        for rule in &rules {
+            let Rule::Default { refr, .. } = rule.as_ref() else {
+                continue;
+            };
+            if self.processed.contains(rule) {
+                continue;
+            }
+            let module = self.get_rule_module(rule)?;
+            let keys = Self::rule_head_keys(&module, refr)?;
+            if keys.len() < document.len() {
+                let default_document: Vec<_> = keys.into_iter().flatten().collect();
+                let other_rules = self.rules_defining(&default_document)?;
+                self.eval_rules(&other_rules)?;
+            }
+            let prev_module = self.set_current_module(Some(module))?;
+            self.eval_default_rule(rule)?;
+            self.set_current_module(prev_module)?;
+        }
+
+        let path: Option<Vec<&str>> = document
+            .iter()
+            .skip(1)
+            .map(|key| key.as_string().ok().map(|key| key.as_ref()))
+            .collect();
+        path.map_or(Ok(()), |path| self.mark_processed(&path))
     }
 
     fn is_processed(&self, path: &[&str]) -> Result<bool> {
@@ -3559,7 +3548,7 @@ impl Interpreter {
                     expr = refr;
                 }
                 Expr::RefBrack { refr, index, .. } => match index.as_ref() {
-                    Expr::String { value, .. } => {
+                    Expr::String { value, .. } | Expr::RawString { value, .. } => {
                         fields.push(value.as_string().ok()?.as_ref());
                         expr = refr;
                     }
@@ -3570,7 +3559,15 @@ impl Interpreter {
         }
     }
 
-    fn lookup_var(&mut self, span: &Span, fields: &[&str], no_error: bool) -> Result<Value> {
+    /// The value at `fields`. Of the rules that define it, only those that can define
+    /// the part `below` it, which the caller reads, need to be evaluated.
+    fn lookup_var(
+        &mut self,
+        span: &Span,
+        fields: &[&str],
+        below: &[Value],
+        no_error: bool,
+    ) -> Result<Value> {
         let name = span.source_str();
 
         // Return local variable/argument.
@@ -3593,12 +3590,12 @@ impl Interpreter {
 
         // Ensure that rules are evaluated
         if name.text() == "data" {
-            if self.is_processed(fields)? {
+            if below.is_empty() && self.is_processed(fields)? {
                 return Ok(Self::get_value_chained(self.data.clone(), fields));
             }
 
             // If "data" is used in a query, without any fields, then evaluate all the modules.
-            if fields.is_empty() && self.active_rules.is_empty() {
+            if fields.is_empty() && below.is_empty() && self.active_rules.is_empty() {
                 for module in self.compiled_policy.modules.clone().iter() {
                     for rule in &module.policy {
                         self.eval_rule(module, rule)?;
@@ -3608,26 +3605,25 @@ impl Interpreter {
 
             // With modifiers may be used to specify part of a module that that not yet been
             // evaluated. Therefore ensure that module is evaluated first.
-            let requested_path: Vec<String> = core::iter::once("data".to_string())
-                .chain(fields.iter().map(|field| (*field).to_string()))
+            let document: Vec<Value> = core::iter::once("data")
+                .chain(fields.iter().copied())
+                .map(Value::from)
+                .chain(below.iter().cloned())
+                .collect();
+            // A number can also be the name of a package or rule.
+            let requested_path: Vec<String> = document
+                .iter()
+                .map_while(|key| match key {
+                    Value::String(key) => Some(key.to_string()),
+                    Value::Number(_) => Some(key.to_string()),
+                    _ => None,
+                })
                 .collect();
             self.ensure_module_evaluated(&requested_path)?;
-
-            for i in (1..=fields.len()).rev() {
-                let prefix = fields.iter().take(i).copied().collect::<Vec<_>>();
-                let prefix_components = core::iter::once("data")
-                    .chain(prefix.iter().copied())
-                    .collect::<Vec<_>>();
-                let prefix_path = format_string_path(&prefix_components)?;
-                if self.compiled_policy.rules.contains_key(&prefix_path)
-                    || self
-                        .compiled_policy
-                        .default_rules
-                        .contains_key(&prefix_path)
-                {
-                    self.ensure_rule_evaluated(prefix_path)?;
-                    break;
-                }
+            self.ensure_document_evaluated(&document)?;
+            if below.iter().any(|key| matches!(key, Value::Number(_))) {
+                let named: Vec<Value> = requested_path.into_iter().map(Value::from).collect();
+                self.ensure_document_evaluated(&named)?;
             }
 
             Ok(Self::get_value_chained(self.data.clone(), fields))
@@ -3654,7 +3650,8 @@ impl Interpreter {
 
             // An import alias has no value under the module's path in data.
             // Do not read it from there, even when the module is processed.
-            if import.is_none() && self.is_processed(&module_var_path_refs)? {
+            let field_path = [&module_var_path_refs[..], fields].concat();
+            if import.is_none() && self.is_processed(&field_path)? {
                 let value = Self::get_value_chained(self.data.clone(), &module_var_path_refs);
                 return Ok(Self::get_value_chained(value, fields));
             }
@@ -3672,23 +3669,18 @@ impl Interpreter {
                 )));
             }
 
-            // Find the rule to which the var being looked up corresponds to. This is the prefix for
-            // which rules exist.
-            let mut found = false;
-            for i in (0..=fields.len()).rev() {
-                let comps = fields.iter().take(i).copied().collect::<Vec<_>>();
-                let mut path = rule_path.clone();
-                for component in comps {
-                    path = append_path_component(&path, component)?;
-                }
-
-                if self.compiled_policy.rules.contains_key(&path)
-                    || self.compiled_policy.default_rules.contains_key(&path)
-                {
-                    self.ensure_rule_evaluated(path)?;
-                    found = true;
-                    break;
-                }
+            // All rules below the name are registered at the name too.
+            let found = self.compiled_policy.rules.contains_key(&rule_path)
+                || self.compiled_policy.default_rules.contains_key(&rule_path);
+            if found {
+                let document: Vec<Value> = rule_path_components
+                    .iter()
+                    .copied()
+                    .chain(fields.iter().copied())
+                    .map(Value::from)
+                    .chain(below.iter().cloned())
+                    .collect();
+                self.ensure_document_evaluated(&document)?;
             }
 
             if !found {
@@ -3696,7 +3688,7 @@ impl Interpreter {
                     // Look up the fields as part of the import's ref, so only that part of its target is evaluated.
                     if let Some((root, mut path)) = Self::split_static_ref(&imported_var) {
                         path.extend_from_slice(fields);
-                        return self.lookup_var(root, &path, false);
+                        return self.lookup_var(root, &path, below, false);
                     }
                     return Ok(Self::get_value_chained(
                         self.eval_expr(&imported_var)?,
@@ -4693,6 +4685,62 @@ impl Interpreter {
         Ok(components)
     }
 
+    /// The keys of a rule head, from `data` on. A computed key is `None`.
+    fn rule_head_keys(module: &Module, mut expr: &ExprRef) -> Result<Vec<Option<Value>>> {
+        let mut keys = vec![];
+        loop {
+            expr = match expr.as_ref() {
+                Expr::RefDot { refr, field, .. } => {
+                    keys.push(Some(Value::from(field.0.text())));
+                    refr
+                }
+                Expr::RefBrack { refr, index, .. } => {
+                    keys.push(match index.as_ref() {
+                        Expr::String { value, .. }
+                        | Expr::RawString { value, .. }
+                        | Expr::Number { value, .. }
+                        | Expr::Bool { value, .. }
+                        | Expr::Null { value, .. } => Some(value.clone()),
+                        _ => None,
+                    });
+                    refr
+                }
+                _ => {
+                    keys.push(Some(Value::from(expr.span().text())));
+                    break;
+                }
+            };
+        }
+        for component in get_rule_path_components(&module.package.refr)?.iter().rev() {
+            keys.push(Some(Value::from(component.value())));
+        }
+        keys.push(Some(Value::from("data")));
+        keys.reverse();
+        Ok(keys)
+    }
+
+    fn record_rule_head(&mut self, module: &Module, rule: &Ref<Rule>) -> Result<()> {
+        let mut keys = Self::rule_head_keys(module, Self::get_rule_refr(rule))?.into_iter();
+        let mut path = vec![];
+        let mut computed = vec![];
+        for key in keys.by_ref() {
+            match key {
+                Some(key) => path.push(key),
+                None => {
+                    computed.push(None);
+                    break;
+                }
+            }
+        }
+        computed.extend(keys);
+        self.compiled_policy_mut()
+            .rule_heads
+            .entry(path)
+            .or_default()
+            .push((computed, rule.clone()));
+        Ok(())
+    }
+
     pub fn create_rule_prefixes(&mut self) -> Result<()> {
         for module in self.compiled_policy.modules.clone().iter() {
             let module_path = Self::get_rule_path_components(&module.package.refr)?;
@@ -4827,6 +4875,7 @@ impl Interpreter {
         compiled_policy.default_rules.clear();
         compiled_policy.rule_paths.clear();
         compiled_policy.rule_path_components.clear();
+        compiled_policy.rule_heads.clear();
     }
 
     pub fn process_imports(&mut self) -> Result<()> {
@@ -4919,6 +4968,7 @@ impl Interpreter {
                             self.record_default_rule(refr, rule, index)?;
                             self.memory_check()?;
                         }
+                        self.record_rule_head(module, rule)?;
                     }
                     Ok(())
                 })();
@@ -5115,7 +5165,18 @@ impl Interpreter {
     pub fn eval_rule_in_path(&mut self, path: String) -> Result<Value> {
         self.check_execution_time()?;
         let canonical_path = self.canonical_rule_path(&path)?;
-        self.ensure_rule_evaluated(canonical_path.clone())?;
+        // A path with a key that is not a string is not found by its components.
+        let rules = self.compiled_policy.rules.get(&canonical_path).cloned();
+        self.eval_rules(&rules.unwrap_or_default())?;
+        let document: Vec<Value> = self
+            .compiled_policy
+            .rule_path_components
+            .get(&canonical_path)
+            .into_iter()
+            .flatten()
+            .map(|component| Value::from(component.as_str()))
+            .collect();
+        self.ensure_document_evaluated(&document)?;
         let registered_components = self
             .compiled_policy
             .rule_path_components
